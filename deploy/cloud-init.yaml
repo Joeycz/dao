@@ -1,0 +1,40 @@
+#cloud-config
+# Dao (道) Zero-SSH Cloud-Init Bootstrap for Ubuntu 24.04 LTS
+# Works on Aliyun ECS, Tencent Cloud CVM, Volcengine ECS, Huawei Cloud ECS, DigitalOcean, etc.
+#
+# Paste into the cloud provider's "User Data" field when creating a 2C4G or 4C8G Ubuntu 24.04 server.
+# After 2-3 minutes, inspect /var/log/dao-bootstrap.log (or SSH in) for your one-time dao://connect link.
+
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - jq
+
+runcmd:
+  - |
+    set -euo pipefail
+    exec > >(tee -a /var/log/dao-bootstrap.log) 2>&1
+    echo "[dao] Installing Docker Engine & Compose..."
+    if ! command -v docker >/dev/null 2>&1; then
+      curl -fsSL https://get.docker.com | sh
+      systemctl enable --now docker
+    fi
+    if [ ! -d /opt/dao ]; then
+      git clone https://github.com/Joeycz/dao.git /opt/dao
+    fi
+    cd /opt/dao
+    echo "[dao] Starting Dao control plane + workstation sandbox + Xvfb cloud browser..."
+    docker compose up -d --build --wait
+    PAIR_CODE=$(docker compose exec -T dao node packages/server/main.ts pair cloud-init 60 | head -n 1)
+    cat >/etc/motd <<EOF
+
+    ============================================================
+      Dao (道) Cloud Runtime is ready!
+      One-time pairing code (60m): ${PAIR_CODE}
+      For private mesh setup:
+        cd /opt/dao && ./deploy/mesh/mesh.sh up <your-domain>
+    ============================================================
+    EOF
+    echo "[dao] Bootstrap complete. Pairing code: ${PAIR_CODE}"

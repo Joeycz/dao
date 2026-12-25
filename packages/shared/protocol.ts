@@ -147,6 +147,42 @@ export type MemoryItem = {
   updatedAt: number
 }
 
+export type BlindInputFieldKind = 'username' | 'password' | 'otp' | 'text'
+
+export type BlindInputField = {
+  id: string
+  label: string
+  target?: string
+  kind: BlindInputFieldKind
+  required?: boolean
+}
+
+export type BlindInputRequest = {
+  id: string
+  jobId: string
+  title: string
+  reason: string
+  url: string
+  origin: string
+  sensitive: boolean
+  fields: BlindInputField[]
+  submitTarget?: string | null
+  autoSubmit?: boolean
+  allowSaveToVault?: boolean
+  createdAt: number
+}
+
+export type BrowserTakeoverRequest = {
+  id: string
+  jobId: string
+  reason: string
+  url: string
+  origin: string
+  title: string
+  sensitive: boolean
+  createdAt: number
+}
+
 export type JobsPage = {
   instanceId: string
   executor: string
@@ -159,6 +195,9 @@ export type JobsPage = {
   keyHint: string | null
   providers: ProviderEntry[]
   compactions: CompactionRecord[]
+  browserConfigured: boolean
+  pendingTakeover: BrowserTakeoverRequest | null
+  pendingBlindInput: BlindInputRequest | null
   lastEventId: number
   hasMore: boolean
   nextBefore: number | null
@@ -230,3 +269,7 @@ export type StreamEventPayload =
   | { type: 'approval.decided'; data: { jobId: string; approvalId: string; decision: ApprovalDecision; decidedAt: number } }
   | { type: 'compaction.created'; data: CompactionRecord }
   | { type: 'grants.updated'; data: { count: number } }
+  | { type: 'browser.takeover.requested'; data: BrowserTakeoverRequest }
+  | { type: 'browser.takeover.resolved'; data: { id: string; jobId: string; status: 'completed' | 'cancelled' } }
+  | { type: 'browser.blind_input.requested'; data: BlindInputRequest }
+  | { type: 'browser.blind_input.resolved'; data: { id: string; jobId: string; status: 'filled' | 'cancelled' } }

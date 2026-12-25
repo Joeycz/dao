@@ -212,6 +212,7 @@ test('v0.5 Cloud Browser CDP driver renders ARIA tree, enforces sensitive-site a
     DEEPSEEK_API_KEY: 'llm-key',
     DAO_BASE_URL: `http://127.0.0.1:${llmAddr.port}/v1`,
     DAO_MODEL: 'mock-browser',
+    DAO_EXECUTION_MODE: 'confirm-writes',
     DAO_BROWSER_WS_ENDPOINT: cdp.endpoint,
   })
   const app = createApp(config)

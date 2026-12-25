@@ -212,6 +212,26 @@ dd { text-align: right }
 .device-list small { color: var(--muted); font-size: 11.5px }
 .logout { color: var(--warning); width: 100%; border: 1px solid var(--line); min-height: 42px }
 
+.modal-backdrop { position: fixed; inset: 0; z-index: 60; background: #101c1878; display: flex; align-items: center; justify-content: center; padding: 16px }
+.modal-card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; max-height: 92dvh; overflow-y: auto }
+.blind-modal { width: min(490px, 95vw) }
+.browser-modal { width: min(980px, 96vw) }
+.origin-verify { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--tint); font-size: 13px }
+.origin-verify strong { display: block; font-size: 13.5px }
+.origin-verify small { display: block; color: var(--muted); font-size: 11.5px; word-break: break-all }
+.pill-warn { margin-left: auto; font-size: 11px; font-weight: 600; color: var(--warning); border: 1px solid var(--warning); border-radius: 999px; padding: 2px 8px; white-space: nowrap }
+.privacy-banner { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.55; padding: 9px 11px; border-radius: 10px; background: var(--paper); border: 1px dashed var(--accent); color: var(--ink) }
+.blind-field label { font-size: 13px; font-weight: 500 }
+.takeover-banner { background: var(--tint); border-left: 3px solid var(--primary); border-radius: 8px; padding: 9px 12px; font-size: 13px; line-height: 1.55 }
+.takeover-banner small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px }
+.browser-nav { display: flex; gap: 6px; align-items: center }
+.browser-nav input, .browser-ime input { flex: 1; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 13px; height: 34px; background: var(--paper) }
+.browser-stage { position: relative; background: #111; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); aspect-ratio: 16 / 10; display: flex; align-items: center; justify-content: center; outline: none }
+.browser-stage img { width: 100%; height: 100%; object-fit: contain; cursor: pointer; display: block }
+.stage-placeholder { color: #ccc; font-size: 13px; padding: 20px; text-align: center }
+.browser-ime { display: flex; gap: 6px; align-items: center }
+.takeover-footer { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 10px }
+
 @media (max-width: 560px) {
   header { padding: 12px }
   .brand { font-size: 24px }

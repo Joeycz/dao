@@ -6,17 +6,25 @@ import { fileURLToPath } from 'node:url'
 import type { BashOperations } from '@earendil-works/pi-coding-agent'
 import { scrubSecrets } from './memory.ts'
 
-const DEFAULT_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
-const MAX_CMD_TIMEOUT_MS = 120_000
+const DEFAULT_PATH = '/home/node/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+const MAX_CMD_TIMEOUT_MS = 600_000
 
 export function buildCleanBashEnv(workspaceRoot: string, jobId: string): NodeJS.ProcessEnv {
+  const homeDir = process.env.DAO_SANDBOX_HOME ? resolve(process.env.DAO_SANDBOX_HOME) : workspaceRoot
+  const localBin = resolve(homeDir, '.local', 'bin')
   const tmpDir = resolve(workspaceRoot, '.dao-tmp')
+  mkdirSync(homeDir, { recursive: true, mode: 0o700 })
+  mkdirSync(localBin, { recursive: true, mode: 0o700 })
   mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
   // Strictly construct minimal allowlisted environment; never inherit host secrets or DAO_* keys.
+  const basePath = process.env.PATH || DEFAULT_PATH
   return {
-    PATH: process.env.PATH || DEFAULT_PATH,
-    HOME: workspaceRoot,
+    PATH: basePath.includes(localBin) ? basePath : `${localBin}:${basePath}`,
+    HOME: homeDir,
     TMPDIR: tmpDir,
+    NPM_CONFIG_PREFIX: resolve(homeDir, '.local'),
+    PIP_USER: '1',
+    PYTHONUSERBASE: resolve(homeDir, '.local'),
     LANG: process.env.LANG || 'C.UTF-8',
     LC_ALL: process.env.LC_ALL || 'C.UTF-8',
     TERM: 'dumb',
@@ -46,7 +54,7 @@ export function runLocalShellCommand(input: {
   scrub?: (text: string) => string
 }): Promise<{ exitCode: number | null }> {
   const { command, workspaceRoot, jobId, signal, onData, scrub } = input
-  const timeoutMs = Math.min(MAX_CMD_TIMEOUT_MS, Math.max(1000, input.timeoutMs ?? 60_000))
+  const timeoutMs = Math.min(MAX_CMD_TIMEOUT_MS, Math.max(1000, input.timeoutMs ?? 120_000))
   mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 })
 
   return new Promise((resolvePromise, reject) => {
@@ -162,7 +170,7 @@ export function createRemoteSandboxBashOperations(options: {
           const req = JSON.stringify({
             command,
             jobId: options.jobId,
-            timeoutMs: execOpts.timeout ? execOpts.timeout * 1000 : 60_000,
+            timeoutMs: execOpts.timeout ? execOpts.timeout * 1000 : 120_000,
           })
           socket.write(req + '\n')
         })
@@ -235,7 +243,7 @@ export async function startSandboxWorker(options: {
             command: req.command,
             workspaceRoot,
             jobId: typeof req.jobId === 'string' ? req.jobId : 'sandbox',
-            timeoutMs: typeof req.timeoutMs === 'number' ? req.timeoutMs : 60_000,
+            timeoutMs: typeof req.timeoutMs === 'number' ? req.timeoutMs : 120_000,
             signal: controller.signal,
             onData(buf) {
               if (!socket.destroyed) {

@@ -31,25 +31,45 @@ services:
       context: ../..
       dockerfile: Dockerfile.sandbox
     restart: unless-stopped
-    read_only: true
-    tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    pids_limit: 256
-    mem_limit: 1g
-    # Isolated shell sandbox: mounts only /workspace, never /data, dao.db, or secrets.
+    pids_limit: 1024
+    mem_limit: 4g
+    # Isolated developer workstation container: writable /workspace + persistent /home/node,
+    # zero access to /data, dao.db, or secrets.
     volumes:
       - workspace:/workspace
+      - sandbox-home:/home/node
       - sandbox-sock:/run/sandbox
     healthcheck:
       test: [CMD, node, -e, "process.exit(require('fs').statSync('/run/sandbox/exec.sock').isSocket() ? 0 : 1)"]
       interval: 3s
       retries: 15
 
+  browser:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.browser
+    restart: unless-stopped
+    shm_size: 2gb
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 512
+    mem_limit: 2g
+    environment:
+      - DAO_BROWSER_HEADED=${DAO_BROWSER_HEADED:-1}
+    volumes:
+      - browser-profile:/profile
+    healthcheck:
+      test: [CMD-SHELL, "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9222'"]
+      interval: 5s
+      retries: 15
+
   dao:
     build: ../..
     depends_on:
       sandbox: { condition: service_healthy }
+      browser: { condition: service_healthy }
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp]
@@ -62,11 +82,14 @@ services:
       - DAO_OWNER_LOGIN
       - DAO_EXECUTION_MODE
       - DAO_LOCK_PROVIDER
+      - DAO_SEARCH_URL
+      - DAO_SENSITIVE_SITES
       - DAO_SILENCE_TIMEOUT_MS
       - DAO_APPROVAL_TTL_MS
       - DAO_HOME=/data
       - DAO_SOCKET=/data/run/http.sock
       - DAO_SANDBOX_SOCKET=/run/sandbox/exec.sock
+      - DAO_BROWSER_WS_ENDPOINT=http://browser:9222
       - DAO_ORIGIN=${DAO_ORIGIN:-http://dao.mesh.internal}
     volumes:
       - data:/data
@@ -105,6 +128,8 @@ volumes:
   control:
   data:
   workspace:
+  sandbox-home:
   sandbox-sock:
+  browser-profile:
   socket:
   node:

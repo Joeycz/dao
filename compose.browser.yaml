@@ -1,31 +1,13 @@
-# Optional Browser Use overlay:
-#   docker compose -f compose.yaml -f compose.browser.yaml up -d --build
+# Lightweight headless Chromium override (optional):
+# By default, both compose.yaml and deploy/mesh/compose.yaml already include the Xvfb headed
+# `browser` service. Apply this overlay only if you want minimal headless mode (`--headless=new`)
+# with lower memory footprint on small 2C4G servers:
 #
-# Runs an isolated headless Chromium container with zero access to /data, /workspace, or secrets.
-# Only the Dao control plane connects to its private CDP port over the internal Docker network.
+#   docker compose -f compose.yaml -f compose.browser.yaml up -d
 
 services:
   browser:
-    build:
-      context: .
-      dockerfile: Dockerfile.browser
-    restart: unless-stopped
-    read_only: true
-    tmpfs:
-      - /tmp:size=512m
-    shm_size: 1gb
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    pids_limit: 512
-    mem_limit: 2g
-    healthcheck:
-      test: [CMD-SHELL, "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9222'"]
-      interval: 5s
-      retries: 12
-
-  dao:
-    depends_on:
-      browser: { condition: service_healthy }
     environment:
-      - DAO_BROWSER_WS_ENDPOINT=http://browser:9222
-      - DAO_SENSITIVE_SITES
+      - DAO_BROWSER_HEADED=0
+    shm_size: 1gb
+    mem_limit: 1g

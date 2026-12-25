@@ -2,11 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   ArrowRight, ArrowUp, Brain, CalendarDays, Check, ChevronDown, Clock, Copy, CornerDownRight, Cpu, Eye, EyeOff,
-  FilePenLine, KeyRound, Laptop, Layers, ListChecks, LogOut, Play, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Trash2, WifiOff, X,
+  FilePenLine, Globe, KeyRound, Laptop, Layers, ListChecks, LogOut, Play, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Trash2, WifiOff, X,
 } from 'lucide-react'
 import type {
   AccessLevel, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ProviderRole, ProviderStatus, ScheduleEntry, SecretEntry, SessionInfo,
 } from '../shared/protocol.ts'
+import { BlindInputModal, RemoteBrowserModal } from './BrowserModals.tsx'
 import { requestId, useServer, type ClientState, type GetArtifact, type Post } from './client.ts'
 import { Timeline } from './Timeline.tsx'
 import './style.css'
@@ -489,6 +490,7 @@ function App() {
   const [schedules, setSchedules] = useState<ScheduleEntry[]>([])
   const [newCode, setNewCode] = useState<{ code: string; connectUrl: string; expiresAt: number } | null>(null)
   const [editingModel, setEditingModel] = useState(false)
+  const [browserModalOpen, setBrowserModalOpen] = useState(false)
   const [copied, setCopied] = useState<'idle' | 'ok' | 'fail'>('idle')
   // Multi-provider add form state
   const [pName, setPName] = useState('')
@@ -718,9 +720,16 @@ function App() {
   return <>
     <header>
       <div className="brand"><img src="/dao.svg" width="33" height="33" alt="道" />Dao</div>
-      {state && <button className="connection" onClick={() => void openConnectionDialog()}>
-        {offline ? <><WifiOff size={16} />正在重连</> : <><ShieldCheck size={17} />已连接</>}<ChevronDown size={14} />
-      </button>}
+      {state && <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        {state.browserConfigured && (
+          <button type="button" className="connection" onClick={() => setBrowserModalOpen(true)} title="查看或接管云端远程浏览器">
+            <Globe size={16} />远程浏览器
+          </button>
+        )}
+        <button className="connection" onClick={() => void openConnectionDialog()}>
+          {offline ? <><WifiOff size={16} />正在重连</> : <><ShieldCheck size={17} />已连接</>}<ChevronDown size={14} />
+        </button>
+      </div>}
     </header>
     {state ? (
       needsModelSetup || editingModel
@@ -731,6 +740,16 @@ function App() {
       : phase === 'pair' ? <Pair post={post} />
       : <main className="welcome" role="status">{offline ? '无法连接服务器，正在重试…' : '正在连接…'}</main>}
     {error && <div className="toast" role="alert">{error}<button aria-label="关闭提示" onClick={() => setError('')}><X size={17} /></button></div>}
+    {state?.pendingBlindInput && (
+      <BlindInputModal key={state.pendingBlindInput.id} request={state.pendingBlindInput} post={post} />
+    )}
+    {state && (state.pendingTakeover || browserModalOpen) && (
+      <RemoteBrowserModal
+        takeover={state.pendingTakeover}
+        post={post}
+        onClose={() => setBrowserModalOpen(false)}
+      />
+    )}
     <dialog ref={dialog} aria-label="连接与能力控制台">
       <div className="dialog-title">控制台<button aria-label="关闭" onClick={() => dialog.current?.close()}><X size={20} /></button></div>
       <div className="dialog-tabs" role="tablist">

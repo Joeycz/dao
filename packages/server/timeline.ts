@@ -385,6 +385,16 @@ export function createTimeline(options: {
           onSteerReady(steerFn) {
             state.steerFn = steerFn
           },
+          onWaitStateChange(waiting) {
+            if (signal.aborted) return
+            state.lastActivityAt = Date.now()
+            if (waiting) {
+              flushDelta(true)
+              transition(job, 'waiting', null)
+            } else if (pending.size === 0 && job.status === 'waiting') {
+              transition(job, 'running', null)
+            }
+          },
           onText(delta) {
             if (signal.aborted) return
             state.lastActivityAt = Date.now()
@@ -626,6 +636,7 @@ export function createTimeline(options: {
     steer,
     cancel,
     decide,
+    emit,
     runIdempotent,
     runIdempotentAsync,
     eventsSince,

@@ -527,15 +527,18 @@ function createMemoryTools(memory: MemoryStore, hooks: ExecutorHooks, readOnly =
 }
 
 // No local Pi extensions, instructions, MCP configuration or prompt templates.
-function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false): ResourceLoader {
+function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false, hasBrowser = false): ResourceLoader {
   const runtime = createExtensionRuntime()
+  const browserGuide = hasBrowser
+    ? '你已接入云端远程浏览器（browser_open / snapshot / click / fill / press / scroll / wait / tabs / extract / screenshot / browser_request_secret_input / browser_request_takeover）。浏览网页请先 browser_open 再 browser_snapshot 获取 @eN 元素引用操作；遇到登录账号密码/短信验证码时严禁让用户在聊天框发密码，必须调用 browser_request_secret_input 弹出隐私盲填框（输入内容绝不进入上下文）；遇到扫码登录、滑块验证码或复杂人工校验时调用 browser_request_takeover 让用户直接接管远程浏览器。'
+    : ''
   const systemPrompt = isSubRun
     ? '你是道（Dao）派生的子任务研究代理（独立临时上下文）。请高效检索、分析并返回结构化精简结论（不超过 800 字），避免冗余过程输出。'
     : `你是道（Dao），用户的自部署个人与企业自主助理。默认中文回复。${
       mode === 'autonomous'
-        ? '你可以在工作区 /workspace 内自主使用 ls、find、grep、read、write、edit、bash、memory_* 与 sub_run（用于把大体积代码检索/日志分析隔离到独立上下文）完成任务；仅涉及高危或跨边界操作时才需等待用户审批。'
+        ? '你在工作区 /workspace 与隔离开发沙箱内拥有充分自主执行权限，可直接使用 ls、find、grep、read、write、edit、bash（可自由安装用户态依赖、编译、测试、运行脚本）、memory_*、web_search/web_fetch 与 sub_run 完成任务；仅涉及不可逆高危/资金/越权操作时才需用户审批。'
         : '你可以在工作区 /workspace 内自由使用 ls、find、grep、read、memory_* 与 sub_run；文件修改和 bash 命令需经用户审批后执行。'
-    }遇到值得跨轮次记住的用户偏好、项目约定或关键决策时，主动使用 memory_save 持久化。尊重用户的拒绝决定，如实报告执行结果。`
+    }${browserGuide}遇到值得跨轮次记住的用户偏好、项目约定或关键决策时，主动使用 memory_save 持久化。尊重用户的拒绝决定，如实报告执行结果。`
   return {
     getExtensions: () => ({ runtime, extensions: [], errors: [] }),
     getSkills: () => ({ skills: [], diagnostics: [] }),
@@ -810,13 +813,14 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         customTools.push(...extras)
       }
       const tools = customTools.map(tool => tool.name)
+      const hasBrowser = tools.includes('browser_open')
       const appendPrompt = config.memory?.buildPromptAppendix() ?? []
 
       const { session } = await createAgentSession({
         cwd, agentDir: dir, modelRuntime, model: await configure(modelRuntime, runtimeModelCfg),
         sessionManager: SessionManager.open(pending, dir, cwd),
         settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false } }),
-        resourceLoader: resources(appendPrompt, mode, false), customTools, tools,
+        resourceLoader: resources(appendPrompt, mode, false, hasBrowser), customTools, tools,
       })
       session.agent.toolExecution = 'sequential'
       session.agent.beforeToolCall = async ({ toolCall, args }) => {

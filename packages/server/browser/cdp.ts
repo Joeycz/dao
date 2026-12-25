@@ -1,5 +1,6 @@
-import { recordAudit } from '../db.ts'
 import type { DatabaseSync } from 'node:sqlite'
+import type { BlindInputField } from '../../shared/protocol.ts'
+import { recordAudit } from '../db.ts'
 import { classifySensitiveUrl } from './sensitive-sites.ts'
 
 export interface AriaRefEntry {
@@ -21,8 +22,34 @@ export interface BrowserStatus {
   configured: boolean
   connected: boolean
   currentUrl: string | null
+  currentTitle: string | null
   sensitiveOriginsCount: number
+  retainUntil: number | null
+  screencastViewers: number
   lastActivityAt: number | null
+}
+
+export interface ScreencastFrameEvent {
+  data: string
+  width: number
+  height: number
+  url: string
+  title: string
+  timestamp: number
+}
+
+export type HumanBrowserInput =
+  | { kind: 'mouse'; action: 'move' | 'down' | 'up' | 'click' | 'wheel'; x: number; y: number; button?: 'left' | 'right' | 'middle'; deltaX?: number; deltaY?: number }
+  | { kind: 'key'; action: 'down' | 'up' | 'press'; key: string; code?: string; modifiers?: number }
+  | { kind: 'text'; text: string }
+  | { kind: 'nav'; action: 'goto' | 'back' | 'forward' | 'reload'; url?: string }
+
+export interface BlindFillResult {
+  ok: boolean
+  origin: string
+  filledFields: string[]
+  submitted: boolean
+  error?: string
 }
 
 interface CdpMessage {
@@ -53,6 +80,24 @@ const MEANINGFUL_ROLES = new Set([
   'heading', 'main', 'navigation', 'form', 'dialog', 'alert', 'status',
   'table', 'row', 'cell', 'listitem', 'article', 'region', 'StaticText', 'paragraph',
 ])
+
+const KEY_CODE_MAP: Record<string, { code: string; keyCode: number; text?: string }> = {
+  Enter: { code: 'Enter', keyCode: 13, text: '\r' },
+  Tab: { code: 'Tab', keyCode: 9 },
+  Escape: { code: 'Escape', keyCode: 27 },
+  Backspace: { code: 'Backspace', keyCode: 8 },
+  Delete: { code: 'Delete', keyCode: 46 },
+  ArrowUp: { code: 'ArrowUp', keyCode: 38 },
+  ArrowDown: { code: 'ArrowDown', keyCode: 40 },
+  ArrowLeft: { code: 'ArrowLeft', keyCode: 37 },
+  ArrowRight: { code: 'ArrowRight', keyCode: 39 },
+  Home: { code: 'Home', keyCode: 36 },
+  End: { code: 'End', keyCode: 35 },
+  PageUp: { code: 'PageUp', keyCode: 33 },
+  PageDown: { code: 'PageDown', keyCode: 34 },
+  ' ': { code: 'Space', keyCode: 32, text: ' ' },
+  Space: { code: 'Space', keyCode: 32, text: ' ' },
+}
 
 export function formatAxTree(nodes: AxNode[], maxLines = 180): { treeText: string; refs: AriaRefEntry[] } {
   const byId = new Map<string, AxNode>()
@@ -100,6 +145,79 @@ export function formatAxTree(nodes: AxNode[], maxLines = 180): { treeText: strin
   }
 }
 
+// Executed inside a CDP Isolated World (invisible to page scripts). Re-checks origin before writing values,
+// uses native HTMLInputElement setter for React/Vue/Angular compatibility, marks secret inputs for screenshot masking,
+// and NEVER returns any entered secret value.
+const ISOLATED_BLIND_FILL_SCRIPT = `function(payload) {
+  var origin = location.origin || '';
+  if (payload.expectedOrigin && origin !== payload.expectedOrigin) {
+    return { ok: false, origin: origin, filledFields: [], submitted: false, error: '页面域名已变化，已中止盲填防钓鱼' };
+  }
+  var vis = function(e) {
+    if (!e || e.disabled || e.readOnly) return false;
+    var r = e.getBoundingClientRect ? e.getBoundingClientRect() : { width: 1, height: 1 };
+    var s = typeof getComputedStyle === 'function' ? getComputedStyle(e) : { visibility: 'visible', display: 'block' };
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+  };
+  var inputs = Array.prototype.slice.call(document.querySelectorAll('input, textarea')).filter(vis);
+  var desc = function(e) {
+    return [e.name, e.id, e.getAttribute('aria-label'), e.placeholder, e.getAttribute('autocomplete')].join(' ').toLowerCase();
+  };
+  var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value') && Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  var taSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value') && Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+  var put = function(el, val, isSecret) {
+    el.focus && el.focus();
+    if (el.tagName === 'TEXTAREA' && taSetter) taSetter.call(el, val);
+    else if (setter) setter.call(el, val);
+    else el.value = val;
+    if (isSecret) el.setAttribute('data-dao-blind-filled', '1');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  var filled = [];
+  var lastEl = null;
+  for (var i = 0; i < payload.entries.length; i++) {
+    var item = payload.entries[i];
+    if (item.value === undefined || item.value === null || item.value === '') continue;
+    var el = null;
+    if (item.selector) el = document.querySelector(item.selector);
+    if (!el) {
+      if (item.kind === 'password') {
+        el = inputs.find(function(x) { return x.type === 'password'; }) || null;
+      } else if (item.kind === 'otp') {
+        el = inputs.find(function(x) { return x.autocomplete === 'one-time-code' || /otp|code|verif|captcha|短信|验证/.test(desc(x)); }) || null;
+      } else if (item.kind === 'username') {
+        el = inputs.find(function(x) { return x.type === 'email' || x.autocomplete === 'username' || x.autocomplete === 'email' || /user|email|phone|mobile|login|account|账号|手机|邮箱/.test(desc(x)); }) || null;
+      } else {
+        el = inputs.find(function(x) { return x.type !== 'password' && x.type !== 'hidden'; }) || null;
+      }
+    }
+    if (el) {
+      put(el, String(item.value), item.kind === 'password' || item.kind === 'otp');
+      filled.push(item.id);
+      lastEl = el;
+    }
+  }
+  var submitted = false;
+  if (payload.submit && filled.length > 0) {
+    var btn = payload.submitSelector ? document.querySelector(payload.submitSelector) : null;
+    var form = lastEl && lastEl.form ? lastEl.form : null;
+    if (!btn) {
+      btn = (form || document).querySelector('button[type="submit"], input[type="submit"]') || (form ? form.querySelector('button:not([type="button"])') : null);
+    }
+    var actionAttr = (btn && btn.getAttribute('formaction')) || (form && form.getAttribute('action')) || '';
+    var safeAction = true;
+    if (actionAttr && /^https?:\\/\\//i.test(actionAttr)) {
+      try { safeAction = new URL(actionAttr).origin === origin; } catch (e) { safeAction = false; }
+    }
+    if (btn && safeAction) {
+      btn.click();
+      submitted = true;
+    }
+  }
+  return { ok: filled.length > 0, origin: origin, filledFields: filled, submitted: submitted };
+}`
+
 export function createCdpBrowserManager(options: {
   endpoint?: string
   db?: DatabaseSync
@@ -114,12 +232,18 @@ export function createCdpBrowserManager(options: {
   let nextId = 1
   const inflight = new Map<number, { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>()
   let currentUrl: string | null = null
+  let currentTitle: string | null = null
   let lastActivityAt: number | null = null
+  let retainUntil: number | null = null
   const sensitiveOrigins = new Set<string>()
+  const ephemeralSecrets = new Set<string>()
   const refMap = new Map<string, AriaRefEntry>()
+  const screencastListeners = new Set<(frame: ScreencastFrameEvent) => void>()
+  let screencastActive = false
 
   const idleTimer = setInterval(() => {
     if (!lastActivityAt || !ws) return
+    if (retainUntil && Date.now() < retainUntil) return
     if (Date.now() - lastActivityAt >= idleScrubMs && sensitiveOrigins.size > 0) {
       void scrubSensitiveState('idle-timeout').catch(() => {})
     }
@@ -129,7 +253,6 @@ export function createCdpBrowserManager(options: {
   async function resolveWsUrl(): Promise<string> {
     if (!endpoint) throw new Error('未配置云端浏览器（DAO_BROWSER_WS_ENDPOINT）')
     if (endpoint.startsWith('ws://') || endpoint.startsWith('wss://')) return endpoint
-    // Discover page target via Chrome DevTools HTTP JSON endpoint (e.g. http://browser:9222).
     const base = endpoint.replace(/\/+$/, '')
     const listRes = await fetch(`${base}/json/list`, { signal: AbortSignal.timeout(5_000) })
     if (listRes.ok) {
@@ -151,6 +274,12 @@ export function createCdpBrowserManager(options: {
       entry.reject(new Error(reason))
       inflight.delete(id)
     }
+  }
+
+  function sendFireAndForget(method: string, params: Record<string, unknown> = {}) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return
+    const id = nextId++
+    ws.send(JSON.stringify({ id, method, params }))
   }
 
   async function ensureConnected(): Promise<void> {
@@ -175,7 +304,10 @@ export function createCdpBrowserManager(options: {
       }, { once: true })
 
       socket.addEventListener('close', () => {
-        if (ws === socket) ws = null
+        if (ws === socket) {
+          ws = null
+          screencastActive = false
+        }
         rejectAllInflight('浏览器 CDP 连接已关闭')
       })
 
@@ -192,14 +324,41 @@ export function createCdpBrowserManager(options: {
             } else {
               pending.resolve(msg.result ?? {})
             }
+            return
+          }
+          if (msg.method === 'Page.screencastFrame' && msg.params) {
+            const sessionId = Number(msg.params.sessionId ?? 0)
+            const data = String(msg.params.data || '')
+            const meta = (msg.params.metadata ?? {}) as { deviceWidth?: number; deviceHeight?: number }
+            sendFireAndForget('Page.screencastFrameAck', { sessionId })
+            if (data && screencastListeners.size > 0) {
+              const frame: ScreencastFrameEvent = {
+                data,
+                width: Number(meta.deviceWidth || 1280),
+                height: Number(meta.deviceHeight || 800),
+                url: currentUrl || 'about:blank',
+                title: currentTitle || '',
+                timestamp: Date.now(),
+              }
+              for (const fn of screencastListeners) {
+                try { fn(frame) } catch { /* ignore */ }
+              }
+            }
           }
         } catch { /* ignore malformed frame */ }
       })
     })
 
+    // Never call Runtime.enable (bot checks detect it).
     await send('Page.enable').catch(() => {})
     await send('Accessibility.enable').catch(() => {})
     await send('DOM.enable').catch(() => {})
+    await send('Emulation.setDeviceMetricsOverride', {
+      width: 1280,
+      height: 800,
+      deviceScaleFactor: 1,
+      mobile: false,
+    }).catch(() => {})
   }
 
   async function send(method: string, params: Record<string, unknown> = {}, timeoutMs = 15_000): Promise<Record<string, unknown>> {
@@ -217,55 +376,62 @@ export function createCdpBrowserManager(options: {
     })
   }
 
+  async function getPageMeta(): Promise<{ url: string; origin: string; title: string; readyState: string }> {
+    const evalRes = await send('Runtime.evaluate', {
+      expression: 'JSON.stringify({ url: location.href, origin: location.origin || "", title: document.title || "", readyState: document.readyState || "complete" })',
+      returnByValue: true,
+    })
+    const raw = (evalRes.result as { value?: string } | undefined)?.value
+    let url = currentUrl || 'about:blank'
+    let origin = ''
+    let title = currentTitle || ''
+    let readyState = 'complete'
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as { url?: string; origin?: string; title?: string; readyState?: string }
+        if (parsed.url) url = parsed.url
+        if (parsed.origin) origin = parsed.origin
+        if (parsed.title !== undefined) title = parsed.title
+        if (parsed.readyState) readyState = parsed.readyState
+      } catch { /* keep defaults */ }
+    }
+    if (!origin && /^https?:\/\//i.test(url)) {
+      try { origin = new URL(url).origin } catch { /* ignore */ }
+    }
+    currentUrl = url
+    currentTitle = title
+    return { url, origin, title, readyState }
+  }
+
   async function open(url: string): Promise<{ url: string; title: string; sensitive: boolean }> {
     const check = classifySensitiveUrl(url, sensitiveSites)
     if (check.sensitive) sensitiveOrigins.add(check.origin)
     await send('Page.navigate', { url })
-    // Brief settle wait + query document title/url
-    const evalRes = await send('Runtime.evaluate', {
-      expression: 'JSON.stringify({ url: location.href, title: document.title || "" })',
-      returnByValue: true,
-    })
-    const raw = (evalRes.result as { value?: string } | undefined)?.value
-    let finalUrl = url
-    let title = ''
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as { url?: string; title?: string }
-        if (parsed.url) finalUrl = parsed.url
-        if (parsed.title) title = parsed.title
-      } catch { /* keep defaults */ }
+
+    // Wait briefly for readyState === 'complete' on real pages (instant on mocks).
+    let meta = await getPageMeta()
+    const deadline = Date.now() + 5_000
+    while (meta.readyState !== 'complete' && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 150))
+      meta = await getPageMeta()
     }
-    currentUrl = finalUrl
-    const afterCheck = classifySensitiveUrl(finalUrl, sensitiveSites)
-    if (afterCheck.sensitive) sensitiveOrigins.add(afterCheck.origin)
+    const finalUrl = meta.url || url
+    const afterCheck = /^https?:\/\//i.test(finalUrl)
+      ? classifySensitiveUrl(finalUrl, sensitiveSites)
+      : { sensitive: false, origin: '' }
+    if (afterCheck.sensitive && afterCheck.origin) sensitiveOrigins.add(afterCheck.origin)
     refMap.clear()
-    return { url: finalUrl, title, sensitive: check.sensitive || afterCheck.sensitive }
+    return { url: finalUrl, title: meta.title, sensitive: check.sensitive || afterCheck.sensitive }
   }
 
   async function snapshot(): Promise<BrowserSnapshot> {
-    const metaRes = await send('Runtime.evaluate', {
-      expression: 'JSON.stringify({ url: location.href, title: document.title || "" })',
-      returnByValue: true,
-    })
-    let url = currentUrl || ''
-    let title = ''
-    const raw = (metaRes.result as { value?: string } | undefined)?.value
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as { url?: string; title?: string }
-        url = parsed.url || url
-        title = parsed.title || ''
-      } catch { /* ignore */ }
-    }
-    currentUrl = url
-
+    const meta = await getPageMeta()
     const ax = await send('Accessibility.getFullAXTree')
     const nodes = Array.isArray(ax.nodes) ? ax.nodes as AxNode[] : []
     const formatted = formatAxTree(nodes)
     refMap.clear()
     for (const r of formatted.refs) refMap.set(r.ref, r)
-    return { url, title, treeText: formatted.treeText, refs: formatted.refs }
+    return { url: meta.url, title: meta.title, treeText: formatted.treeText, refs: formatted.refs }
   }
 
   async function click(target: string): Promise<{ clicked: string }> {
@@ -292,7 +458,7 @@ export function createCdpBrowserManager(options: {
     return { clicked: target }
   }
 
-  async function fill(target: string, value: string): Promise<{ filled: string }> {
+  async function fill(target: string, value: string, markSecret = false): Promise<{ filled: string }> {
     const entry = refMap.get(target)
     if (entry?.backendDOMNodeId) {
       const resolved = await send('DOM.resolveNode', { backendNodeId: entry.backendDOMNodeId })
@@ -300,21 +466,111 @@ export function createCdpBrowserManager(options: {
       if (objectId) {
         await send('Runtime.callFunctionOn', {
           objectId,
-          arguments: [{ value }],
-          functionDeclaration: 'function(v) { this.focus?.(); this.value = v; this.dispatchEvent(new Event("input", { bubbles: true })); this.dispatchEvent(new Event("change", { bubbles: true })); }',
+          arguments: [{ value }, { value: markSecret }],
+          functionDeclaration: `function(v, secret) {
+            this.focus?.();
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+            if (setter && this.tagName === "INPUT") setter.call(this, v);
+            else this.value = v;
+            if (secret) this.setAttribute("data-dao-blind-filled", "1");
+            this.dispatchEvent(new Event("input", { bubbles: true }));
+            this.dispatchEvent(new Event("change", { bubbles: true }));
+          }`,
           returnByValue: true,
         })
         return { filled: `${target} (${entry.role} "${entry.name}")` }
       }
     }
     const res = await send('Runtime.evaluate', {
-      expression: `(() => { const el = document.querySelector(${JSON.stringify(target)}); if (!el) return "NOT_FOUND"; el.focus?.(); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return "OK"; })()`,
+      expression: `(() => {
+        const el = document.querySelector(${JSON.stringify(target)});
+        if (!el) return "NOT_FOUND";
+        el.focus?.();
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        if (setter && el.tagName === "INPUT") setter.call(el, ${JSON.stringify(value)});
+        else el.value = ${JSON.stringify(value)};
+        ${markSecret ? 'el.setAttribute("data-dao-blind-filled", "1");' : ''}
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return "OK";
+      })()`,
       returnByValue: true,
     })
     if ((res.result as { value?: string } | undefined)?.value === 'NOT_FOUND') {
       throw new Error(`找不到可输入元素：${target}`)
     }
     return { filled: target }
+  }
+
+  async function pressKey(key: string): Promise<void> {
+    const spec = KEY_CODE_MAP[key] ?? { code: key.length === 1 ? `Key${key.toUpperCase()}` : key, keyCode: key.length === 1 ? key.charCodeAt(0) : 0, text: key.length === 1 ? key : undefined }
+    await send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: key === 'Space' ? ' ' : key,
+      code: spec.code,
+      windowsVirtualKeyCode: spec.keyCode,
+      ...(spec.text ? { text: spec.text } : {}),
+    })
+    await send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: key === 'Space' ? ' ' : key,
+      code: spec.code,
+      windowsVirtualKeyCode: spec.keyCode,
+    })
+  }
+
+  async function scroll(direction: 'up' | 'down' | 'top' | 'bottom', pixels = 600): Promise<void> {
+    const expr = direction === 'top'
+      ? 'window.scrollTo(0, 0)'
+      : direction === 'bottom'
+        ? 'window.scrollTo(0, document.body.scrollHeight || 99999)'
+        : `window.scrollBy(0, ${direction === 'up' ? -Math.abs(pixels) : Math.abs(pixels)})`
+    await send('Runtime.evaluate', { expression: expr, returnByValue: true })
+  }
+
+  async function waitFor(opts: { ms?: number; text?: string; urlContains?: string; timeoutMs?: number }): Promise<{ matched: boolean; url: string; title: string }> {
+    if (opts.ms && !opts.text && !opts.urlContains) {
+      await new Promise(r => setTimeout(r, Math.min(10_000, Math.max(50, opts.ms!))))
+      const meta = await getPageMeta()
+      return { matched: true, url: meta.url, title: meta.title }
+    }
+    const deadline = Date.now() + Math.min(15_000, Math.max(500, opts.timeoutMs ?? 6_000))
+    while (Date.now() <= deadline) {
+      const meta = await getPageMeta()
+      const urlOk = !opts.urlContains || meta.url.includes(opts.urlContains)
+      let textOk = true
+      if (opts.text) {
+        const ext = await extract()
+        textOk = ext.text.includes(opts.text)
+      }
+      if (urlOk && textOk) return { matched: true, url: meta.url, title: meta.title }
+      await new Promise(r => setTimeout(r, 250))
+    }
+    const meta = await getPageMeta()
+    return { matched: false, url: meta.url, title: meta.title }
+  }
+
+  async function tabs(action: 'list' | 'new' | 'activate' | 'close', arg?: string): Promise<Record<string, unknown>> {
+    if (action === 'list') {
+      const res = await send('Target.getTargets')
+      const infos = Array.isArray(res.targetInfos)
+        ? (res.targetInfos as Array<{ targetId?: string; type?: string; title?: string; url?: string }>).filter(t => t.type === 'page')
+        : []
+      return { tabs: infos.map(t => ({ id: t.targetId, title: t.title || '', url: t.url || '' })) }
+    }
+    if (action === 'new') {
+      const url = arg && /^https?:\/\//i.test(arg) ? arg : 'about:blank'
+      const res = await send('Target.createTarget', { url })
+      return { createdTargetId: res.targetId ?? null, url }
+    }
+    if (action === 'activate') {
+      if (!arg) throw new Error('切换标签页需要 targetId')
+      await send('Target.activateTarget', { targetId: arg })
+      return { activated: arg }
+    }
+    if (!arg) throw new Error('关闭标签页需要 targetId')
+    await send('Target.closeTarget', { targetId: arg })
+    return { closed: arg }
   }
 
   async function extract(selector?: string): Promise<{ url: string; title: string; text: string }> {
@@ -332,14 +588,231 @@ export function createCdpBrowserManager(options: {
   }
 
   async function screenshot(): Promise<{ base64Png: string }> {
-    const res = await send('Page.captureScreenshot', { format: 'png' })
-    const data = String(res.data || '')
-    if (!data) throw new Error('页面截图失败')
-    return { base64Png: data }
+    // Mask any blind-filled secret fields visually right before capturing PNG so secret pixels cannot leak.
+    await send('Runtime.evaluate', {
+      expression: '(() => { document.querySelectorAll("[data-dao-blind-filled], input[type=password]").forEach(el => { el.dataset.daoPrevFilter = el.style.filter || ""; el.style.filter = "blur(8px)"; }); })()',
+      returnByValue: true,
+    }).catch(() => {})
+    try {
+      const res = await send('Page.captureScreenshot', { format: 'png' })
+      const data = String(res.data || '')
+      if (!data) throw new Error('页面截图失败')
+      return { base64Png: data }
+    } finally {
+      await send('Runtime.evaluate', {
+        expression: '(() => { document.querySelectorAll("[data-dao-blind-filled], input[type=password]").forEach(el => { el.style.filter = el.dataset.daoPrevFilter || ""; delete el.dataset.daoPrevFilter; }); })()',
+        returnByValue: true,
+      }).catch(() => {})
+    }
+  }
+
+  /**
+   * Out-of-Band Blind Fill inside a CDP Isolated World:
+   * - Never logs or returns secret values
+   * - Re-checks authoritative origin before writing DOM
+   * - Supports both explicit @eN refs (via DOM.resolveNode) and CSS/semantic input matching
+   */
+  async function blindFillInIsolatedWorld(input: {
+    expectedOrigin: string
+    fields: BlindInputField[]
+    values: Record<string, string>
+    submitTarget?: string | null
+    submit?: boolean
+  }): Promise<BlindFillResult> {
+    const meta = await getPageMeta()
+    if (input.expectedOrigin && meta.origin && meta.origin !== input.expectedOrigin) {
+      return {
+        ok: false,
+        origin: meta.origin,
+        filledFields: [],
+        submitted: false,
+        error: '页面域名已变更，出于防钓鱼保护已中止盲填',
+      }
+    }
+
+    const filledViaRef: string[] = []
+    const remainingEntries: Array<{ id: string; kind: string; selector?: string; value: string }> = []
+
+    for (const field of input.fields) {
+      const val = input.values[field.id]
+      if (!val) continue
+      const isSecret = field.kind === 'password' || field.kind === 'otp'
+      if (field.target && refMap.has(field.target)) {
+        try {
+          await fill(field.target, val, isSecret)
+          filledViaRef.push(field.id)
+          continue
+        } catch {
+          // Fall through to isolated-world semantic fallback
+        }
+      }
+      remainingEntries.push({
+        id: field.id,
+        kind: field.kind,
+        selector: field.target && !field.target.startsWith('@e') ? field.target : undefined,
+        value: val,
+      })
+    }
+
+    let isolatedResult: BlindFillResult = {
+      ok: filledViaRef.length > 0,
+      origin: meta.origin || input.expectedOrigin,
+      filledFields: [...filledViaRef],
+      submitted: false,
+    }
+
+    if (remainingEntries.length > 0 || (input.submit && !input.submitTarget)) {
+      const payload = {
+        expectedOrigin: input.expectedOrigin,
+        entries: remainingEntries,
+        submit: !!input.submit && !(input.submitTarget && refMap.has(input.submitTarget)),
+        submitSelector: input.submitTarget && !input.submitTarget.startsWith('@e') ? input.submitTarget : undefined,
+      }
+      // Prefer CDP Isolated World so page JS cannot inspect the injection code.
+      let executionContextId: number | undefined
+      try {
+        const tree = await send('Page.getFrameTree')
+        const frameId = (tree.frameTree as { frame?: { id?: string } } | undefined)?.frame?.id
+        if (frameId) {
+          const world = await send('Page.createIsolatedWorld', {
+            frameId,
+            worldName: 'dao-blind-fill',
+            grantUniveralAccess: false,
+          })
+          if (typeof world.executionContextId === 'number') {
+            executionContextId = world.executionContextId
+          }
+        }
+      } catch { /* fallback to standard evaluate if CDP server doesn't expose isolated worlds */ }
+
+      const evalRes = await send('Runtime.evaluate', {
+        expression: `(${ISOLATED_BLIND_FILL_SCRIPT})(${JSON.stringify(payload)})`,
+        ...(executionContextId !== undefined ? { contextId: executionContextId } : {}),
+        returnByValue: true,
+      })
+      const val = (evalRes.result as { value?: BlindFillResult } | undefined)?.value
+      if (val && typeof val === 'object') {
+        isolatedResult = {
+          ok: val.ok || filledViaRef.length > 0,
+          origin: val.origin || meta.origin || input.expectedOrigin,
+          filledFields: Array.from(new Set([...filledViaRef, ...(val.filledFields ?? [])])),
+          submitted: !!val.submitted,
+          error: val.error,
+        }
+      }
+    }
+
+    if (input.submit && input.submitTarget && refMap.has(input.submitTarget) && isolatedResult.ok) {
+      await click(input.submitTarget)
+      isolatedResult.submitted = true
+    }
+
+    return isolatedResult
+  }
+
+  async function subscribeScreencast(listener: (frame: ScreencastFrameEvent) => void): Promise<() => void> {
+    await ensureConnected()
+    screencastListeners.add(listener)
+    if (!screencastActive) {
+      screencastActive = true
+      await send('Page.startScreencast', {
+        format: 'jpeg',
+        quality: 65,
+        maxWidth: 1280,
+        maxHeight: 800,
+        everyNthFrame: 1,
+      }).catch(() => {})
+      // Push an initial snapshot frame immediately so viewer isn't blank while idle.
+      void screenshot().then(s => {
+        if (!screencastListeners.has(listener)) return
+        listener({
+          data: s.base64Png,
+          width: 1280,
+          height: 800,
+          url: currentUrl || 'about:blank',
+          title: currentTitle || '',
+          timestamp: Date.now(),
+        })
+      }).catch(() => {})
+    }
+    return () => {
+      screencastListeners.delete(listener)
+      if (screencastListeners.size === 0 && screencastActive) {
+        screencastActive = false
+        void send('Page.stopScreencast').catch(() => {})
+      }
+    }
+  }
+
+  async function dispatchHumanInput(input: HumanBrowserInput): Promise<{ url: string; title: string }> {
+    await ensureConnected()
+    if (input.kind === 'mouse') {
+      const button = input.button ?? 'left'
+      if (input.action === 'move') {
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: input.x, y: input.y })
+      } else if (input.action === 'down') {
+        await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: input.x, y: input.y, button, clickCount: 1 })
+      } else if (input.action === 'up') {
+        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: input.x, y: input.y, button, clickCount: 1 })
+      } else if (input.action === 'click') {
+        await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: input.x, y: input.y, button, clickCount: 1 })
+        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: input.x, y: input.y, button, clickCount: 1 })
+      } else if (input.action === 'wheel') {
+        await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: input.x, y: input.y, deltaX: input.deltaX ?? 0, deltaY: input.deltaY ?? 0 })
+      }
+    } else if (input.kind === 'key') {
+      if (input.action === 'press') {
+        await pressKey(input.key)
+      } else {
+        const spec = KEY_CODE_MAP[input.key]
+        await send('Input.dispatchKeyEvent', {
+          type: input.action === 'down' ? 'keyDown' : 'keyUp',
+          key: input.key,
+          code: input.code ?? spec?.code ?? input.key,
+          windowsVirtualKeyCode: spec?.keyCode ?? 0,
+          modifiers: input.modifiers ?? 0,
+        })
+      }
+    } else if (input.kind === 'text') {
+      if (input.text) {
+        await send('Input.insertText', { text: input.text })
+      }
+    } else if (input.kind === 'nav') {
+      if (input.action === 'goto' && input.url) {
+        await open(input.url)
+      } else if (input.action === 'back') {
+        await send('Runtime.evaluate', { expression: 'history.back()', returnByValue: true })
+      } else if (input.action === 'forward') {
+        await send('Runtime.evaluate', { expression: 'history.forward()', returnByValue: true })
+      } else if (input.action === 'reload') {
+        await send('Page.reload', {})
+      }
+    }
+    const meta = await getPageMeta()
+    return { url: meta.url, title: meta.title }
+  }
+
+  function registerEphemeralSecret(value: string) {
+    if (value && value.length >= 4) ephemeralSecrets.add(value)
+  }
+
+  function getEphemeralSecrets(): string[] {
+    return Array.from(ephemeralSecrets)
+  }
+
+  function setSensitiveRetention(retainMs: number) {
+    if (retainMs <= 0) {
+      retainUntil = null
+    } else {
+      const bounded = Math.min(4 * 60 * 60 * 1000, retainMs)
+      retainUntil = Date.now() + bounded
+    }
   }
 
   async function scrubSensitiveState(reason = 'turn-end'): Promise<{ scrubbedOrigins: string[] }> {
     const origins = Array.from(sensitiveOrigins)
+    retainUntil = null
+    ephemeralSecrets.clear()
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       sensitiveOrigins.clear()
       return { scrubbedOrigins: origins }
@@ -358,6 +831,9 @@ export function createCdpBrowserManager(options: {
   }
 
   async function onTurnFinished() {
+    // Always wipe turn-scoped blind-fill ephemeral secrets from memory at end of turn!
+    ephemeralSecrets.clear()
+    if (retainUntil && Date.now() < retainUntil) return
     if (sensitiveOrigins.size > 0) {
       await scrubSensitiveState('turn-end')
     }
@@ -368,7 +844,10 @@ export function createCdpBrowserManager(options: {
       configured: !!endpoint,
       connected: !!ws && ws.readyState === WebSocket.OPEN,
       currentUrl,
+      currentTitle,
       sensitiveOriginsCount: sensitiveOrigins.size,
+      retainUntil: retainUntil && retainUntil > Date.now() ? retainUntil : null,
+      screencastViewers: screencastListeners.size,
       lastActivityAt,
     }
   }
@@ -379,6 +858,9 @@ export function createCdpBrowserManager(options: {
 
   async function close() {
     clearInterval(idleTimer)
+    screencastListeners.clear()
+    screencastActive = false
+    ephemeralSecrets.clear()
     if (sensitiveOrigins.size > 0) {
       await scrubSensitiveState('shutdown').catch(() => {})
     }
@@ -393,13 +875,24 @@ export function createCdpBrowserManager(options: {
   return {
     configured: () => !!endpoint,
     status,
+    getPageMeta,
     getRef,
     open,
     snapshot,
     click,
     fill,
+    pressKey,
+    scroll,
+    waitFor,
+    tabs,
     extract,
     screenshot,
+    blindFillInIsolatedWorld,
+    subscribeScreencast,
+    dispatchHumanInput,
+    registerEphemeralSecret,
+    getEphemeralSecrets,
+    setSensitiveRetention,
     scrubSensitiveState,
     onTurnFinished,
     close,

@@ -79,6 +79,10 @@ dao/
 - **`v0.6.0` — 受控 Desktop Computer Use（`cua-driver`）**
   - [x] Desktop 反向控制通道（`DeviceChannel`）+ `computer-guard.cjs` 本地硬开关守卫（默认关闭、本地限时授权、服务端永不可静默开启、本地与远端双向急停）；
   - [x] 接入 `cua-driver` 无障碍树工具集与高敏本机应用二次审批；预留 `RealtimeStreamDriver` 接口以承接未来 Skydive 类 WebRTC 实时视觉模型。
+- **`v0.7.0` — 远程浏览器实时接管、隐私盲填弹框与持久化开发工位沙箱**
+  - [x] `Dockerfile.browser` 升级为默认 Xvfb 有头 Chromium（SwiftShader WebGL + 正常桌面 UA + 持久化 Profile），默认纳入 `compose.yaml` 与 `deploy/mesh/compose.yaml`；
+  - [x] 补齐 Agent 12 项完整浏览器工具与系统提示词指引（自主模式仅不可逆高危动作审批），落地 CDP Isolated World 隐私盲填（`browser_request_secret_input` + 回合临时脱敏防回显）与 CDP Screencast 实时接管画布（`browser_request_takeover` + 中文 IME 转发 + 登录态保留选项）；
+  - [x] `Dockerfile.sandbox` 升级为可写用户态开发工位（持久化 `/home/node` 支持自由 `npm/pip/venv` 与编译工具链，保持零 `/data`/零密钥隔离）并新增 `deploy/cloud-init.yaml`。
 
 ### 下一阶段演进（`v0.7+`）
 

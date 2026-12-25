@@ -17,7 +17,7 @@
 
 ---
 
-## 核心能力矩阵（`v0.6.0` 已完整落地）
+## 核心能力矩阵（`v0.7.0` 已完整落地）
 
 | 版本里程碑 | 核心能力 | 关键安全与工程机制 |
 | --- | --- | --- |
@@ -27,8 +27,9 @@
 | **`v0.4.0`** | 外部连接器、凭证金库与主动巡检 | **标准 MCP Host**（`@modelcontextprotocol/sdk`，Stdio & Streamable HTTP）、内置 **`web_fetch` / `web_search`**、**三级凭证金库**（`auto` / `ask` / `never` + `credential://` 出站边界注入 + **Live Accesses 一键急停**）、**Cron 定时调度 + 确定性 Cheap Gate**（无变化 0 Token 跳过） |
 | **`v0.5.0`** | 云端隔离浏览器（Browser Use） | 独立 `dao-browser` 容器（`Dockerfile.browser` + `compose.browser.yaml`）、纯 Node 24 原生 WebSocket CDP 驱动 + **ARIA 无障碍元素树快照（`@eN`）**、敏感站点（云控制台/银行/支付/登录）强制审批与**每轮结束 / 30m 空闲自动清空 Cookies 与 Storage**、截图归档 `artifacts` 预览 |
 | **`v0.6.0`** | 本机桌面操控（Computer Use） | Desktop 反向控制通道（`DeviceChannel`）+ **`cua-driver` 无障碍树操控**、**Dreamshift 式本地硬开关守卫（Local Guard）**：默认关闭、仅人类在 Desktop 本地确认开启限时租约、**服务端永不可远程静默开启**、`Cmd/Ctrl+Shift+K` 与远端双向一键急停；高敏应用（钥匙串/系统设置/终端）二次审批；预留 `RealtimeStreamDriver` 接口以平滑对接未来 Skydive 类 WebRTC 实时视觉模型 |
+| **`v0.7.0`** | 可接管远程浏览器、隐私盲填与全能开发沙箱 | **Xvfb 有头云端浏览器容器**（SwiftShader WebGL、去 `HeadlessChrome` UA、`--disable-blink-features=AutomationControlled`、默认编排开箱即用）；**Agent 完整 12 项浏览器工具**（含 `press/scroll/wait/tabs` + 自主模式低打断，仅不可逆高危点击审批）；**隐私盲填弹框**（`browser_request_secret_input`，CDP Isolated World 校验权威域名直填、绝不入模入库、自动擦除页面回显、支持一键存金库）；**远程浏览器实时接管**（`browser_request_takeover` + 右上角随时接管，CDP Screencast 实时画面 + 鼠标/滚轮/中文 IME 转发 + 保留登录态 30m 选项）；**持久化开发工位沙箱**（`Dockerfile.sandbox` 开放 `/home/node` 自由装 `npm/pip/venv` 与常用研发工具链，仍保持零 `/data`/零密钥物理隔离）+ `deploy/cloud-init.yaml` 零 SSH 云主机初始化 |
 
-- ✅ **自动化验证**：**32 项**覆盖存储迁移、配对限流、沙箱隔离、进程防伪、多模型故障转移、预压缩刷新、`sub_run`、实时插话、真实 Stdio MCP Server、三级金库与急停、Cheap Gate、CDP ARIA 浏览器与清痕、Desktop Local Guard 及 Web 端到端的回归测试全部通过。
+- ✅ **自动化验证**：**34 项**覆盖存储迁移、配对限流、沙箱隔离、进程防伪、多模型故障转移、预压缩刷新、`sub_run`、实时插话、真实 Stdio MCP Server、三级金库与急停、Cheap Gate、CDP ARIA 浏览器、Isolated World 隐私盲填、实时 Screencast 接管与中文输入、Desktop Local Guard 及 Web 端到端的回归测试全部通过。
 
 ---
 
@@ -46,13 +47,12 @@ cp .env.example .env
 node packages/server/main.ts pair
 ```
 
-### Docker 双容器沙箱启动（可选叠加云端浏览器）
+### Docker 三容器完整启动（控制面 + 开发工位沙箱 + Xvfb 云端浏览器）
 ```bash
-# 基础版：控制面 dao + 隔离执行沙箱 dao-sandbox
+# 默认一键拉起 dao 控制面 + dao-sandbox 持久化开发沙箱 + dao-browser (Xvfb 有头浏览器)
 ./install.sh docker
 
-# 完整版：额外挂载隔离云端浏览器 dao-browser（Browser Use）
-docker compose -f compose.yaml -f compose.browser.yaml up -d --build
+# 新购 Ubuntu 24.04 云主机零 SSH 初始化：直接将 deploy/cloud-init.yaml 贴入云厂商 User Data
 ```
 
 ### 自建 Headscale 零信任私网部署

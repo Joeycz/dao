@@ -1,0 +1,244 @@
+import { randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
+import type { BlindInputField, BlindInputRequest, BrowserTakeoverRequest, StreamEventPayload } from '../../shared/protocol.ts'
+import { recordAudit } from '../db.ts'
+import type { ExecutorHooks } from '../executors/types.ts'
+import type { SecretsVault } from '../secrets.ts'
+import type { BlindFillResult, CdpBrowserManager } from './cdp.ts'
+import { classifySensitiveUrl } from './sensitive-sites.ts'
+
+interface PendingTakeover {
+  request: BrowserTakeoverRequest
+  resolve: (result: { completed: boolean; note?: string; url: string; title: string }) => void
+}
+
+interface PendingBlindInput {
+  request: BlindInputRequest
+  resolve: (result: { cancelled: boolean; fillResult?: BlindFillResult; savedSecretNames?: string[] }) => void
+}
+
+export function createBrowserInteractions(options: {
+  db: DatabaseSync
+  browser: CdpBrowserManager
+  secrets: SecretsVault
+  sensitiveSites?: string[]
+  emit: (event: StreamEventPayload) => void
+}) {
+  const { db, browser, secrets, sensitiveSites, emit } = options
+  let activeTakeover: PendingTakeover | null = null
+  let activeBlindInput: PendingBlindInput | null = null
+
+  async function requestTakeover(input: {
+    jobId: string
+    reason: string
+    hooks: ExecutorHooks
+  }): Promise<{ completed: boolean; note?: string; url: string; title: string }> {
+    if (activeTakeover) throw new Error('已有进行中的远程浏览器接管请求')
+    const meta = await browser.getPageMeta()
+    const check = /^https?:\/\//i.test(meta.url)
+      ? classifySensitiveUrl(meta.url, sensitiveSites)
+      : { sensitive: false, origin: meta.origin }
+
+    const req: BrowserTakeoverRequest = {
+      id: randomUUID(),
+      jobId: input.jobId,
+      reason: input.reason.slice(0, 300),
+      url: meta.url,
+      origin: meta.origin || check.origin,
+      title: meta.title,
+      sensitive: check.sensitive,
+      createdAt: Date.now(),
+    }
+
+    input.hooks.onWaitStateChange?.(true)
+    recordAudit(db, 'agent', 'browser.takeover_requested', { id: req.id, origin: req.origin }, { jobId: input.jobId })
+    emit({ type: 'browser.takeover.requested', data: req })
+
+    return await new Promise(resolve => {
+      const finish = (res: { completed: boolean; note?: string; url: string; title: string }) => {
+        if (activeTakeover?.request.id === req.id) activeTakeover = null
+        input.hooks.signal.removeEventListener('abort', onAbort)
+        input.hooks.onWaitStateChange?.(false)
+        resolve(res)
+      }
+      const onAbort = () => {
+        emit({ type: 'browser.takeover.resolved', data: { id: req.id, jobId: req.jobId, status: 'cancelled' } })
+        finish({ completed: false, note: '任务已中止', url: req.url, title: req.title })
+      }
+      input.hooks.signal.addEventListener('abort', onAbort, { once: true })
+      activeTakeover = { request: req, resolve: finish }
+    })
+  }
+
+  async function resolveTakeover(
+    id: string,
+    input: { completed: boolean; retainLoginMinutes?: number; note?: string },
+    actor = 'owner',
+  ): Promise<boolean> {
+    if (!activeTakeover || activeTakeover.request.id !== id) return false
+    const current = activeTakeover
+    activeTakeover = null
+
+    if (input.completed && input.retainLoginMinutes && input.retainLoginMinutes > 0) {
+      browser.setSensitiveRetention(input.retainLoginMinutes * 60 * 1000)
+    }
+
+    let url = current.request.url
+    let title = current.request.title
+    try {
+      const meta = await browser.getPageMeta()
+      url = meta.url
+      title = meta.title
+    } catch { /* keep previous */ }
+
+    const status = input.completed ? 'completed' : 'cancelled'
+    recordAudit(db, actor, 'browser.takeover_resolved', {
+      id,
+      status,
+      retainLoginMinutes: input.retainLoginMinutes ?? 0,
+    }, { jobId: current.request.jobId })
+    emit({ type: 'browser.takeover.resolved', data: { id, jobId: current.request.jobId, status } })
+    current.resolve({ completed: input.completed, note: input.note, url, title })
+    return true
+  }
+
+  async function requestBlindInput(input: {
+    jobId: string
+    title: string
+    reason: string
+    fields: BlindInputField[]
+    submitTarget?: string | null
+    autoSubmit?: boolean
+    allowSaveToVault?: boolean
+    hooks: ExecutorHooks
+  }): Promise<{ cancelled: boolean; fillResult?: BlindFillResult; savedSecretNames?: string[] }> {
+    if (activeBlindInput) throw new Error('已有等待中的隐私盲填弹框')
+    const meta = await browser.getPageMeta()
+    const check = /^https?:\/\//i.test(meta.url)
+      ? classifySensitiveUrl(meta.url, sensitiveSites)
+      : { sensitive: false, origin: meta.origin }
+
+    const req: BlindInputRequest = {
+      id: randomUUID(),
+      jobId: input.jobId,
+      title: input.title.slice(0, 120),
+      reason: input.reason.slice(0, 300),
+      url: meta.url, // Authoritative CDP URL, never trusted from LLM!
+      origin: meta.origin || check.origin,
+      sensitive: check.sensitive,
+      fields: input.fields.slice(0, 8),
+      submitTarget: input.submitTarget ?? null,
+      autoSubmit: input.autoSubmit ?? true,
+      allowSaveToVault: input.allowSaveToVault ?? true,
+      createdAt: Date.now(),
+    }
+
+    input.hooks.onWaitStateChange?.(true)
+    recordAudit(db, 'agent', 'browser.blind_input_requested', {
+      id: req.id,
+      origin: req.origin,
+      fieldCount: req.fields.length,
+    }, { jobId: input.jobId })
+    emit({ type: 'browser.blind_input.requested', data: req })
+
+    return await new Promise(resolve => {
+      const finish = (res: { cancelled: boolean; fillResult?: BlindFillResult; savedSecretNames?: string[] }) => {
+        if (activeBlindInput?.request.id === req.id) activeBlindInput = null
+        input.hooks.signal.removeEventListener('abort', onAbort)
+        input.hooks.onWaitStateChange?.(false)
+        resolve(res)
+      }
+      const onAbort = () => {
+        emit({ type: 'browser.blind_input.resolved', data: { id: req.id, jobId: req.jobId, status: 'cancelled' } })
+        finish({ cancelled: true })
+      }
+      input.hooks.signal.addEventListener('abort', onAbort, { once: true })
+      activeBlindInput = { request: req, resolve: finish }
+    })
+  }
+
+  async function submitBlindInput(
+    id: string,
+    input: {
+      cancelled?: boolean
+      values?: Record<string, string>
+      submit?: boolean
+      retainLoginMinutes?: number
+      saveToVaultPrefix?: string
+    },
+    actor = 'owner',
+  ): Promise<{ ok: boolean; result?: BlindFillResult }> {
+    if (!activeBlindInput || activeBlindInput.request.id !== id) return { ok: false }
+    const current = activeBlindInput
+    activeBlindInput = null
+
+    if (input.cancelled) {
+      recordAudit(db, actor, 'browser.blind_input_cancelled', { id, origin: current.request.origin }, { jobId: current.request.jobId })
+      emit({ type: 'browser.blind_input.resolved', data: { id, jobId: current.request.jobId, status: 'cancelled' } })
+      current.resolve({ cancelled: true })
+      return { ok: true }
+    }
+
+    const values = input.values ?? {}
+    // Register EVERY submitted field value in turn-scoped ephemeral scrubSecrets BEFORE filling,
+    // so even if the webpage echoes the value into DOM / ARIA / extract, it is scrubbed to [REDACTED]!
+    const savedSecretNames: string[] = []
+    for (const field of current.request.fields) {
+      const v = values[field.id]
+      if (!v) continue
+      if (field.kind === 'password' || field.kind === 'otp' || v.length >= 6) {
+        browser.registerEphemeralSecret(v)
+      }
+      if (input.saveToVaultPrefix && (field.kind === 'password' || field.kind === 'username')) {
+        const safePrefix = input.saveToVaultPrefix.trim().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 40)
+        if (safePrefix) {
+          const secretName = `${safePrefix}_${field.kind}`.slice(0, 64)
+          try {
+            secrets.upsert({
+              name: secretName,
+              value: v,
+              level: 'ask',
+              description: `盲填保存 (${current.request.origin})`,
+            }, actor)
+            savedSecretNames.push(secretName)
+          } catch { /* ignore invalid name */ }
+        }
+      }
+    }
+
+    if (input.retainLoginMinutes && input.retainLoginMinutes > 0) {
+      browser.setSensitiveRetention(input.retainLoginMinutes * 60 * 1000)
+    }
+
+    const fillResult = await browser.blindFillInIsolatedWorld({
+      expectedOrigin: current.request.origin,
+      fields: current.request.fields,
+      values,
+      submitTarget: current.request.submitTarget,
+      submit: input.submit ?? current.request.autoSubmit ?? true,
+    })
+
+    // Never log plaintext values; record only field names & authoritative origin.
+    recordAudit(db, actor, 'browser.blind_input_filled', {
+      id,
+      origin: fillResult.origin,
+      filledFields: fillResult.filledFields,
+      submitted: fillResult.submitted,
+      savedToVault: savedSecretNames,
+    }, { jobId: current.request.jobId })
+    emit({ type: 'browser.blind_input.resolved', data: { id, jobId: current.request.jobId, status: 'filled' } })
+    current.resolve({ cancelled: false, fillResult, savedSecretNames })
+    return { ok: true, result: fillResult }
+  }
+
+  return {
+    getPendingTakeover: () => activeTakeover?.request ?? null,
+    getPendingBlindInput: () => activeBlindInput?.request ?? null,
+    requestTakeover,
+    resolveTakeover,
+    requestBlindInput,
+    submitBlindInput,
+  }
+}
+
+export type BrowserInteractions = ReturnType<typeof createBrowserInteractions>

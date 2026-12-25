@@ -1,11 +1,13 @@
 import { isIP } from 'node:net'
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
+import type { BlindInputField, BlindInputFieldKind, ExecutionMode } from '../../shared/protocol.ts'
 import type { PiExtraToolContext } from '../executors/pi.ts'
 import { computeActionHash } from '../executors/types.ts'
 import { scrubSecrets } from '../memory.ts'
 import type { SecretsVault } from '../secrets.ts'
 import type { CdpBrowserManager } from './cdp.ts'
+import type { BrowserInteractions } from './interactions.ts'
 import { classifySensitiveUrl, isHighRiskBrowserAction } from './sensitive-sites.ts'
 
 function isPrivateHost(hostname: string): boolean {
@@ -26,18 +28,25 @@ function isPrivateHost(hostname: string): boolean {
 
 export function createBrowserTools(options: {
   browser: CdpBrowserManager
+  interactions: BrowserInteractions
   secrets: SecretsVault
+  getExecutionMode: () => ExecutionMode
   sensitiveSites?: string[]
   allowPrivateUrls?: boolean
 }): (ctx: PiExtraToolContext) => ToolDefinition[] {
   return ctx => {
     if (!options.browser.configured()) return []
-    const allSecrets = () => [...ctx.getSecrets(), ...options.secrets.allSecretValues()]
+    const allSecrets = () => [
+      ...ctx.getSecrets(),
+      ...options.secrets.allSecretValues(),
+      ...options.browser.getEphemeralSecrets(),
+    ]
+    const strictConfirm = () => options.getExecutionMode() === 'confirm-writes'
 
     const browserOpen = defineTool({
       name: 'browser_open',
       label: 'browser_open',
-      description: 'Open a URL in the isolated cloud Chromium browser. Sensitive sites (cloud consoles, banking, login/payment) require explicit user approval and auto-scrub cookies/storage on turn end.',
+      description: 'Open an HTTP/HTTPS URL in the cloud Chromium browser and wait for initial load. Runs autonomously in autonomous mode.',
       parameters: Type.Object({
         url: Type.String({ description: 'Target HTTP/HTTPS URL to navigate to' }),
       }),
@@ -51,7 +60,8 @@ export function createBrowserTools(options: {
           throw new Error('出于安全边界限制，云端浏览器禁止访问内网或本机地址')
         }
         const check = classifySensitiveUrl(parsed.href, options.sensitiveSites)
-        if (check.sensitive) {
+        // In autonomous mode, open pages freely without interrupting the user; only prompt in strict confirm-writes mode.
+        if (check.sensitive && strictConfirm()) {
           const approved = await ctx.hooks.approve({
             kind: 'browser.action',
             title: `访问敏感站点 ${check.hostname}`,
@@ -68,7 +78,7 @@ export function createBrowserTools(options: {
         return {
           content: [{
             type: 'text',
-            text: `已打开页面：${result.title || '(无标题)'}\nURL: ${result.url}${result.sensitive ? '\n[敏感站点保护已开启：本轮结束后将自动清除登录态]' : ''}`,
+            text: `已打开页面：${result.title || '(无标题)'}\nURL: ${result.url}${result.sensitive ? '\n[提示：当前为高敏站点，如需账号密码请使用 browser_request_secret_input，如需扫码/验证码请使用 browser_request_takeover]' : ''}`,
           }],
           details: undefined,
         }
@@ -78,7 +88,7 @@ export function createBrowserTools(options: {
     const browserSnapshot = defineTool({
       name: 'browser_snapshot',
       label: 'browser_snapshot',
-      description: 'Capture a structured ARIA accessibility tree snapshot of the current browser page with interactive element refs (@e1, @e2, ...).',
+      description: 'Capture a structured ARIA accessibility tree snapshot of the current browser page with interactive element refs (@e1, @e2, ...). Always use this before clicking or filling.',
       parameters: Type.Object({}),
       async execute() {
         ctx.hooks.onActivity()
@@ -97,10 +107,10 @@ export function createBrowserTools(options: {
     const browserClick = defineTool({
       name: 'browser_click',
       label: 'browser_click',
-      description: 'Click an interactive element by snapshot ref (@e1) or CSS selector.',
+      description: 'Click an interactive element by snapshot ref (@e1) or CSS selector. Only irreversible/financial/destructive clicks require confirmation in autonomous mode.',
       parameters: Type.Object({
         target: Type.String({ description: 'Element ref from browser_snapshot (e.g. @e3) or CSS selector' }),
-        description: Type.Optional(Type.String({ description: 'Human-readable description of the button/link being clicked' })),
+        description: Type.Optional(Type.String({ description: 'Human-readable description of the element being clicked' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
@@ -108,15 +118,16 @@ export function createBrowserTools(options: {
         const label = `${params.description || ''} ${refEntry?.name || ''} ${params.target}`.trim()
         const currentUrl = options.browser.status().currentUrl
         const onSensitive = currentUrl ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive : false
+        const highRisk = isHighRiskBrowserAction(label)
 
-        if (onSensitive || isHighRiskBrowserAction(label)) {
+        if (highRisk || (onSensitive && strictConfirm())) {
           const approved = await ctx.hooks.approve({
             kind: 'browser.action',
-            title: `浏览器点击操作`,
+            title: highRisk ? '高危浏览器点击确认' : '浏览器点击操作',
             target: label.slice(0, 120),
-            summary: onSensitive
-              ? `当前位于敏感站点（${currentUrl}），点击操作需要人工确认。`
-              : `检测到高风险提交/支付/删除类点击操作，请确认后执行。`,
+            summary: highRisk
+              ? `检测到不可逆高风险操作（${label.slice(0, 80)}），请确认后执行。`
+              : `当前位于敏感站点（${currentUrl}），严格审批模式下点击操作需要人工确认。`,
             artifactContent: JSON.stringify({ url: currentUrl, target: params.target, label }, null, 2),
             artifactMimeType: 'application/json; charset=utf-8',
             actionHash: computeActionHash({ kind: 'browser.action', target: `click:${params.target}`, content: `${currentUrl}|${label}` }),
@@ -134,10 +145,10 @@ export function createBrowserTools(options: {
     const browserFill = defineTool({
       name: 'browser_fill',
       label: 'browser_fill',
-      description: 'Fill a form input by snapshot ref (@e2) or CSS selector. Supports credential://<name> handles resolved at egress without exposing plaintext secrets.',
+      description: 'Fill a non-secret text input by snapshot ref (@e2) or CSS selector, or pass a credential://<name> vault handle. For user passwords/SMS codes not in the vault, ALWAYS use browser_request_secret_input instead.',
       parameters: Type.Object({
         target: Type.String({ description: 'Element ref from browser_snapshot (e.g. @e2) or CSS selector' }),
-        value: Type.String({ description: 'Text to type, or credential://<name> handle' }),
+        value: Type.String({ description: 'Text to type, or credential://<name> vault handle' }),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
@@ -147,10 +158,10 @@ export function createBrowserTools(options: {
           purpose: `浏览器输入 ${params.target} (${currentUrl || 'unknown'})`,
           approve: ctx.hooks.approve,
         })
-        if (onSensitive && resolvedValue === params.value) {
+        if (onSensitive && strictConfirm() && resolvedValue === params.value) {
           const approved = await ctx.hooks.approve({
             kind: 'browser.action',
-            title: `敏感站点表单输入`,
+            title: '敏感站点表单输入',
             target: `${params.target} @ ${currentUrl}`,
             summary: `将在敏感站点填写表单字段（长度 ${params.value.length} 字符）。`,
             actionHash: computeActionHash({ kind: 'browser.action', target: `fill:${params.target}`, content: `${currentUrl}|${params.value.length}` }),
@@ -159,8 +170,74 @@ export function createBrowserTools(options: {
           if (!approved) throw new Error('用户拒绝在敏感站点填写表单')
         }
         ctx.onSideEffect()
-        const res = await options.browser.fill(params.target, resolvedValue)
+        const usedVault = resolvedValue !== params.value
+        const res = await options.browser.fill(params.target, resolvedValue, usedVault)
         return { content: [{ type: 'text', text: `已填写：${res.filled}` }], details: undefined }
+      },
+    })
+
+    const browserPress = defineTool({
+      name: 'browser_press',
+      label: 'browser_press',
+      description: 'Press a keyboard key in the focused browser element (e.g. Enter, Tab, Escape, ArrowDown, Backspace).',
+      parameters: Type.Object({
+        key: Type.String({ description: 'Key name such as Enter, Tab, Escape, ArrowDown, Space' }),
+      }),
+      async execute(_id, params) {
+        ctx.hooks.onActivity()
+        ctx.onSideEffect()
+        await options.browser.pressKey(params.key)
+        return { content: [{ type: 'text', text: `已按键：${params.key}` }], details: undefined }
+      },
+    })
+
+    const browserScroll = defineTool({
+      name: 'browser_scroll',
+      label: 'browser_scroll',
+      description: 'Scroll the current browser viewport up, down, to top, or to bottom.',
+      parameters: Type.Object({
+        direction: Type.Union([Type.Literal('up'), Type.Literal('down'), Type.Literal('top'), Type.Literal('bottom')]),
+        pixels: Type.Optional(Type.Number({ description: 'Scroll distance in pixels (default 600)' })),
+      }),
+      async execute(_id, params) {
+        ctx.hooks.onActivity()
+        await options.browser.scroll(params.direction, params.pixels)
+        return { content: [{ type: 'text', text: `已滚动页面：${params.direction}` }], details: undefined }
+      },
+    })
+
+    const browserWait = defineTool({
+      name: 'browser_wait',
+      label: 'browser_wait',
+      description: 'Wait for a page transition, specific text to appear, URL substring match, or fixed milliseconds.',
+      parameters: Type.Object({
+        ms: Type.Optional(Type.Number({ description: 'Wait duration in milliseconds (max 10000)' })),
+        text: Type.Optional(Type.String({ description: 'Wait until this text appears on the page' })),
+        urlContains: Type.Optional(Type.String({ description: 'Wait until location.href contains this substring' })),
+        timeoutMs: Type.Optional(Type.Number({ description: 'Maximum wait timeout in ms (default 6000)' })),
+      }),
+      async execute(_id, params) {
+        ctx.hooks.onActivity()
+        const res = await options.browser.waitFor(params)
+        return {
+          content: [{ type: 'text', text: `${res.matched ? '等待条件已满足' : '等待超时'} · ${res.title || '(无标题)'} (${res.url})` }],
+          details: undefined,
+        }
+      },
+    })
+
+    const browserTabs = defineTool({
+      name: 'browser_tabs',
+      label: 'browser_tabs',
+      description: 'List, create, activate, or close tabs in the cloud browser.',
+      parameters: Type.Object({
+        action: Type.Union([Type.Literal('list'), Type.Literal('new'), Type.Literal('activate'), Type.Literal('close')]),
+        target: Type.Optional(Type.String({ description: 'Tab targetId (for activate/close) or URL (for new)' })),
+      }),
+      async execute(_id, params) {
+        ctx.hooks.onActivity()
+        const res = await options.browser.tabs(params.action, params.target)
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], details: undefined }
       },
     })
 
@@ -170,12 +247,12 @@ export function createBrowserTools(options: {
       description: 'Extract readable text content from the current browser page or a specific CSS selector.',
       parameters: Type.Object({
         selector: Type.Optional(Type.String({ description: 'Optional CSS selector to scope extraction' })),
-        maxChars: Type.Optional(Type.Number({ description: 'Maximum output characters (default 6000)' })),
+        maxChars: Type.Optional(Type.Number({ description: 'Maximum output characters (default 8000)' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
         const extracted = await options.browser.extract(params.selector)
-        const maxChars = Math.max(500, Math.min(20_000, params.maxChars ?? 6000))
+        const maxChars = Math.max(500, Math.min(20_000, params.maxChars ?? 8000))
         const clean = scrubSecrets(extracted.text, allSecrets()).slice(0, maxChars)
         return {
           content: [{ type: 'text', text: `页面：${extracted.title} (${extracted.url})\n\n${clean || '（未提取到文本）'}` }],
@@ -187,7 +264,7 @@ export function createBrowserTools(options: {
     const browserScreenshot = defineTool({
       name: 'browser_screenshot',
       label: 'browser_screenshot',
-      description: 'Take a PNG screenshot of the current browser viewport and store it as a Dao artifact for visual verification.',
+      description: 'Take a PNG screenshot of the current browser viewport (blind-filled/password inputs are auto-blurred) and store it as a Dao artifact.',
       parameters: Type.Object({}),
       async execute() {
         ctx.hooks.onActivity()
@@ -209,6 +286,108 @@ export function createBrowserTools(options: {
       },
     })
 
-    return [browserOpen, browserSnapshot, browserClick, browserFill, browserExtract, browserScreenshot]
+    const browserRequestSecretInput = defineTool({
+      name: 'browser_request_secret_input',
+      label: 'browser_request_secret_input',
+      description: 'Pop up a secure Out-of-Band Blind Input modal for the user to enter username, password, SMS/2FA OTP, or sensitive tokens directly into the remote browser via CDP Isolated World. Entered values NEVER enter chat history or model context.',
+      parameters: Type.Object({
+        title: Type.String({ description: 'Short modal title, e.g. 登录管理后台' }),
+        reason: Type.String({ description: 'Why credentials are needed on the current page' }),
+        fields: Type.Array(Type.Object({
+          id: Type.String({ description: 'Field key, e.g. username, password, otp' }),
+          label: Type.String({ description: 'Human-readable field label' }),
+          kind: Type.Union([Type.Literal('username'), Type.Literal('password'), Type.Literal('otp'), Type.Literal('text')]),
+          target: Type.Optional(Type.String({ description: 'Optional @eN ref or CSS selector; if omitted, Isolated World auto-detects the input' })),
+          required: Type.Optional(Type.Boolean()),
+        }), { minItems: 1, maxItems: 6 }),
+        submitTarget: Type.Optional(Type.String({ description: 'Optional @eN ref or CSS selector of the submit/login button' })),
+        autoSubmit: Type.Optional(Type.Boolean({ description: 'Whether to submit the form after blind filling (default true)' })),
+      }),
+      async execute(_id, params) {
+        ctx.hooks.onActivity()
+        const fields: BlindInputField[] = params.fields.map(f => ({
+          id: f.id,
+          label: f.label,
+          kind: f.kind as BlindInputFieldKind,
+          target: f.target,
+          required: f.required,
+        }))
+        const outcome = await options.interactions.requestBlindInput({
+          jobId: ctx.jobId,
+          title: params.title,
+          reason: params.reason,
+          fields,
+          submitTarget: params.submitTarget,
+          autoSubmit: params.autoSubmit,
+          hooks: ctx.hooks,
+        })
+        ctx.hooks.onActivity()
+        if (outcome.cancelled) {
+          return { content: [{ type: 'text', text: '用户取消了安全盲填输入，请勿重复索要密码。' }], details: undefined }
+        }
+        ctx.onSideEffect()
+        const r = outcome.fillResult!
+        if (!r.ok) {
+          return {
+            content: [{ type: 'text', text: `盲填未命中目标输入框（${r.error || '页面可能已跳转'}），建议使用 browser_request_takeover 让用户直接接管操作。` }],
+            details: undefined,
+          }
+        }
+        const vaultNote = outcome.savedSecretNames?.length
+          ? `；已同步加密存入凭证金库（${outcome.savedSecretNames.map(n => `credential://${n}`).join(', ')}）`
+          : ''
+        return {
+          content: [{
+            type: 'text',
+            text: `用户已通过隐私盲填通道在 ${r.origin} 完成输入（已填字段：${r.filledFields.join(', ')}；${r.submitted ? '已提交表单' : '未自动提交'}；原文未进入模型上下文${vaultNote}）。请调用 browser_wait / browser_snapshot 检查登录结果。`,
+          }],
+          details: undefined,
+        }
+      },
+    })
+
+    const browserRequestTakeover = defineTool({
+      name: 'browser_request_takeover',
+      label: 'browser_request_takeover',
+      description: 'Pause the agent and open the Live Remote Browser Takeover viewport so the user can directly view and operate the remote browser (QR login, CAPTCHA/slider, 2FA, complex OAuth), then hand control back to the agent.',
+      parameters: Type.Object({
+        reason: Type.String({ description: 'Clear instruction for the user explaining what to complete in the remote browser' }),
+      }),
+      async execute(_id, params) {
+        ctx.hooks.onActivity()
+        const outcome = await options.interactions.requestTakeover({
+          jobId: ctx.jobId,
+          reason: params.reason,
+          hooks: ctx.hooks,
+        })
+        ctx.hooks.onActivity()
+        if (!outcome.completed) {
+          return { content: [{ type: 'text', text: `用户取消了远程浏览器接管（${outcome.note || '未完成'}）。` }], details: undefined }
+        }
+        ctx.onSideEffect()
+        return {
+          content: [{
+            type: 'text',
+            text: `用户已完成远程浏览器人工接管并交还控制权。当前页面：${outcome.title || '(无标题)'} (${outcome.url})${outcome.note ? `\n用户备注：${outcome.note}` : ''}\n请先调用 browser_snapshot 获取最新页面状态后继续执行。`,
+          }],
+          details: undefined,
+        }
+      },
+    })
+
+    return [
+      browserOpen,
+      browserSnapshot,
+      browserClick,
+      browserFill,
+      browserPress,
+      browserScroll,
+      browserWait,
+      browserTabs,
+      browserExtract,
+      browserScreenshot,
+      browserRequestSecretInput,
+      browserRequestTakeover,
+    ]
   }
 }

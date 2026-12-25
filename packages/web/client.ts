@@ -3,6 +3,8 @@ import type {
   Approval,
   ApprovalDecision,
   ArtifactPayload,
+  BlindInputRequest,
+  BrowserTakeoverRequest,
   CompactionRecord,
   ExecutionMode,
   Job,
@@ -48,6 +50,9 @@ export interface ClientState {
   keyHint: string | null
   providers: ProviderEntry[]
   compactions: CompactionRecord[]
+  browserConfigured: boolean
+  pendingTakeover: BrowserTakeoverRequest | null
+  pendingBlindInput: BlindInputRequest | null
   hasMore: boolean
   nextBefore: number | null
   jobs: Job[]
@@ -134,6 +139,9 @@ export function useServer() {
         keyHint: page.keyHint,
         providers: page.providers ?? [],
         compactions: page.compactions ?? [],
+        browserConfigured: !!page.browserConfigured,
+        pendingTakeover: page.pendingTakeover ?? null,
+        pendingBlindInput: page.pendingBlindInput ?? null,
         hasMore: page.hasMore,
         nextBefore: page.nextBefore,
         jobs: page.jobs,
@@ -242,6 +250,30 @@ export function useServer() {
           if (current.compactions.some(c => c.id === record.id)) return current
           return { ...current, compactions: [...current.compactions, record] }
         })
+      })
+
+      events.addEventListener('browser.takeover.requested', event => {
+        alive(event)
+        const req = JSON.parse((event as MessageEvent).data) as BrowserTakeoverRequest
+        setState(current => current ? { ...current, pendingTakeover: req } : current)
+      })
+
+      events.addEventListener('browser.takeover.resolved', event => {
+        alive(event)
+        const { id } = JSON.parse((event as MessageEvent).data) as { id: string }
+        setState(current => current && current.pendingTakeover?.id === id ? { ...current, pendingTakeover: null } : current)
+      })
+
+      events.addEventListener('browser.blind_input.requested', event => {
+        alive(event)
+        const req = JSON.parse((event as MessageEvent).data) as BlindInputRequest
+        setState(current => current ? { ...current, pendingBlindInput: req } : current)
+      })
+
+      events.addEventListener('browser.blind_input.resolved', event => {
+        alive(event)
+        const { id } = JSON.parse((event as MessageEvent).data) as { id: string }
+        setState(current => current && current.pendingBlindInput?.id === id ? { ...current, pendingBlindInput: null } : current)
       })
 
       events.addEventListener('job.status', event => {

@@ -11,6 +11,7 @@ import { listAuditEvents, openDatabase, recordAudit } from './db.ts'
 import { createPiAdapter } from './executors/pi.ts'
 import type { ExecutorAdapter } from './executors/types.ts'
 import { createCdpBrowserManager } from './browser/cdp.ts'
+import { createBrowserInteractions } from './browser/interactions.ts'
 import { createBrowserTools } from './browser/tools.ts'
 import { createComputerTools } from './computer-tools.ts'
 import { createDeviceChannel } from './device-channel.ts'
@@ -72,6 +73,10 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/schedules$/,
   /^\/api\/schedules\/[^/]+\/(delete|run)$/,
   /^\/api\/browser\/scrub$/,
+  /^\/api\/browser\/input$/,
+  /^\/api\/browser\/retention$/,
+  /^\/api\/browser\/takeover\/[^/]+\/complete$/,
+  /^\/api\/browser\/blind-fill\/[^/]+$/,
   /^\/api\/devices\/computer\/[^/]+\/revoke$/,
 ]
 
@@ -107,9 +112,19 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
 
   const clients = new Set<StreamClient>()
   let broadcastGrants: ((count: number) => void) | undefined
+  let emitStreamEvent: ((ev: import('../shared/protocol.ts').StreamEventPayload) => void) | undefined
   const secrets = createSecretsVault(db, auth.sessionSecret, count => broadcastGrants?.(count))
   const mcpHost = createMcpHost(db, secrets)
-  const allSecrets = () => [...provider.allSecrets(), ...secrets.allSecretValues()]
+  const browser = createCdpBrowserManager({
+    endpoint: config.browserWsEndpoint,
+    db,
+    sensitiveSites: config.sensitiveSites,
+  })
+  const allSecrets = () => [
+    ...provider.allSecrets(),
+    ...secrets.allSecretValues(),
+    ...browser.getEphemeralSecrets(),
+  ]
 
   const memory = createMemoryStore(db, dataDir, allSecrets)
   const notify = options.notify ?? createAuditNotificationSink(db)
@@ -118,14 +133,18 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     allowPrivateUrls: options.allowPrivateWebFetch,
     searchEndpoint: config.searchEndpoint,
   })
-  const browser = createCdpBrowserManager({
-    endpoint: config.browserWsEndpoint,
+  const browserInteractions = createBrowserInteractions({
     db,
+    browser,
+    secrets,
     sensitiveSites: config.sensitiveSites,
+    emit: ev => emitStreamEvent?.(ev),
   })
   const browserToolsFactory = createBrowserTools({
     browser,
+    interactions: browserInteractions,
     secrets,
+    getExecutionMode: () => provider.get().executionMode,
     sensitiveSites: config.sensitiveSites,
     allowPrivateUrls: options.allowPrivateWebFetch,
   })
@@ -257,6 +276,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     },
   })
 
+  emitStreamEvent = ev => timeline.emit(ev)
   broadcastGrants = count => {
     const ev: NumberedStreamEvent = { id: timeline.lastEventId(), type: 'grants.updated', data: { count } }
     for (const client of Array.from(clients)) {
@@ -331,7 +351,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     const payload: HealthStatus = {
       ok: true,
       service: 'dao',
-      version: '0.6.0',
+      version: '0.7.0',
       instanceId: auth.instanceId,
       executor: executor.displayName,
       configured: p.configured,
@@ -648,8 +668,118 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       return ok
     })
 
-    // --- Cloud Browser Use Status & Manual Wipe ---
-    api.get('/browser/status', async () => browser.status())
+    // --- Cloud Browser Use Status, Live Takeover Stream, Blind Secret Fill & Manual Wipe ---
+    api.get('/browser/status', async () => ({
+      ...browser.status(),
+      pendingTakeover: browserInteractions.getPendingTakeover(),
+      pendingBlindInput: browserInteractions.getPendingBlindInput(),
+    }))
+
+    api.get('/browser/stream', async (_req, reply) => {
+      if (!browser.configured()) throw new RequestError(503, '未配置云端浏览器')
+      reply.hijack()
+      const stream = reply.raw
+      stream.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, no-transform',
+        'X-Accel-Buffering': 'no',
+      })
+      let closed = false
+      let unsubscribe: (() => void) | null = null
+      const heartbeat = setInterval(() => {
+        if (!closed && !stream.writableNeedDrain) stream.write('event: ping\ndata: {}\n\n')
+      }, 15_000)
+      heartbeat.unref?.()
+      const cleanup = () => {
+        if (closed) return
+        closed = true
+        clearInterval(heartbeat)
+        unsubscribe?.()
+        try { stream.end() } catch { /* ignore */ }
+      }
+      stream.on('close', cleanup)
+      try {
+        unsubscribe = await browser.subscribeScreencast(frame => {
+          if (closed || stream.writableNeedDrain) return
+          stream.write(`event: frame\ndata: ${JSON.stringify(frame)}\n\n`)
+        })
+        if (!closed) {
+          stream.write(`event: ready\ndata: ${JSON.stringify(browser.status())}\n\n`)
+        }
+      } catch (err) {
+        if (!closed) {
+          stream.write(`event: error\ndata: ${JSON.stringify({ error: err instanceof Error ? err.message : '浏览器流连接失败' })}\n\n`)
+          cleanup()
+        }
+      }
+    })
+
+    api.post('/browser/input', async req => {
+      if (!browser.configured()) throw new RequestError(503, '未配置云端浏览器')
+      const body = z.discriminatedUnion('kind', [
+        z.object({
+          kind: z.literal('mouse'),
+          action: z.enum(['move', 'down', 'up', 'click', 'wheel']),
+          x: z.number().min(0).max(4000),
+          y: z.number().min(0).max(4000),
+          button: z.enum(['left', 'right', 'middle']).optional(),
+          deltaX: z.number().optional(),
+          deltaY: z.number().optional(),
+        }),
+        z.object({
+          kind: z.literal('key'),
+          action: z.enum(['down', 'up', 'press']),
+          key: z.string().min(1).max(32),
+          code: z.string().max(32).optional(),
+          modifiers: z.number().int().min(0).max(15).optional(),
+        }),
+        z.object({
+          kind: z.literal('text'),
+          text: z.string().max(2000),
+        }),
+        z.object({
+          kind: z.literal('nav'),
+          action: z.enum(['goto', 'back', 'forward', 'reload']),
+          url: z.string().url().optional(),
+        }),
+      ]).parse(req.body)
+      const state = await browser.dispatchHumanInput(body)
+      return { ok: true, ...state }
+    })
+
+    api.post('/browser/retention', async req => {
+      const body = z.object({ minutes: z.number().int().min(0).max(240) }).parse(req.body)
+      browser.setSensitiveRetention(body.minutes * 60 * 1000)
+      return { ok: true, status: browser.status() }
+    })
+
+    api.post('/browser/takeover/:id/complete', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      const body = z.object({
+        completed: z.boolean().default(true),
+        retainLoginMinutes: z.number().int().min(0).max(240).optional(),
+        note: z.string().max(1000).optional(),
+      }).parse(req.body ?? {})
+      const found = await browserInteractions.resolveTakeover(id, body, session.deviceName)
+      if (!found) throw new RequestError(404, '接管请求不存在或已结束')
+      return ok
+    })
+
+    api.post('/browser/blind-fill/:id', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      const body = z.object({
+        cancelled: z.boolean().optional(),
+        values: z.record(z.string(), z.string().max(2048)).optional(),
+        submit: z.boolean().optional(),
+        retainLoginMinutes: z.number().int().min(0).max(240).optional(),
+        saveToVaultPrefix: z.string().max(40).optional(),
+      }).parse(req.body ?? {})
+      const res = await browserInteractions.submitBlindInput(id, body, session.deviceName)
+      if (!res.ok) throw new RequestError(404, '盲填请求不存在或已结束')
+      return { ok: true, result: res.result }
+    })
 
     api.post('/browser/scrub', async req => {
       const session = reqSessions.get(req)!
@@ -767,6 +897,9 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         keyHint: p.keyHint,
         providers: provider.list(),
         compactions: memory.listCompactions(50),
+        browserConfigured: browser.configured(),
+        pendingTakeover: browserInteractions.getPendingTakeover(),
+        pendingBlindInput: browserInteractions.getPendingBlindInput(),
         lastEventId: timeline.lastEventId(),
         hasMore: paged.hasMore,
         nextBefore: paged.nextBefore,
@@ -913,5 +1046,5 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     db.close()
   })
 
-  return Object.assign(app, { dao: { auth, browser, db, deviceChannel, llmProxy, mcpHost, memory, provider, scheduler, secrets, timeline } })
+  return Object.assign(app, { dao: { auth, browser, browserInteractions, db, deviceChannel, llmProxy, mcpHost, memory, provider, scheduler, secrets, timeline } })
 }

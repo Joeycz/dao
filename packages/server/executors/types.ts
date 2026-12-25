@@ -20,6 +20,7 @@ export interface ExecutorHooks {
   onCompaction?: (record: CompactionRecord) => void
   onSaveArtifact?: (artifact: { content: string; mimeType?: string }) => string
   onSteerReady?: (steerFn: ((note: string) => Promise<void>) | null) => void
+  onWaitStateChange?: (waiting: boolean) => void
   approve: (request: ActionRequest) => Promise<boolean>
   onCheckpoint: (note: string) => void
 }
