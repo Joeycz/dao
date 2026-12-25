@@ -1,6 +1,6 @@
 import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
-  Archive, ArrowDown, Check, CircleStop, Code2, CornerDownRight, Eye, FileText, Globe, History, ShieldQuestion, Terminal, X,
+  Archive, ArrowDown, Check, CircleStop, Code2, CornerDownRight, Eye, FileText, Globe, History, ShieldQuestion, X,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -171,6 +171,18 @@ const time = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 })
 
+function runningStatusText(activities: ToolActivity[]): string {
+  const latest = activities.findLast(a => a.status === 'running') ?? activities.at(-1)
+  if (!latest) return statusLabels.running
+  const name = latest.tool.toLowerCase()
+  if (name.startsWith('browser_')) return '正在浏览网页'
+  if (name === 'web_search' || name === 'web_fetch') return '正在检索资料'
+  if (name.startsWith('computer_')) return '正在操作桌面'
+  if (name.startsWith('memory_')) return '正在整理记忆'
+  if (name === 'sub_run') return '正在处理子任务'
+  return statusLabels.running
+}
+
 const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, onOpenBrowserPreview }: {
   job: Job
   activities: ToolActivity[]
@@ -190,6 +202,7 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
   }
   const approvalArtifactIds = new Set(job.approvals.map(a => a.artifactId).filter(Boolean))
   const previewArtifacts = (job.mediaArtifacts ?? []).filter(a => !approvalArtifactIds.has(a.id))
+  const statusText = job.status === 'running' ? runningStatusText(activities) : statusLabels[job.status]
 
   return <article>
     <time dateTime={new Date(job.createdAt).toISOString()}>{time.format(job.createdAt)}</time>
@@ -202,18 +215,9 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
     <div className="turn-head">
       <img src="/dao.svg" width="24" height="24" alt="道" />
       <strong>Dao</strong>
-      <span className={job.status}>{statusLabels[job.status]}</span>
+      <span className={job.status}>{statusText}</span>
       {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
     </div>
-    {activities.length > 0 && <div className="tool-strip" aria-label="工具执行步骤">
-      {activities.map(step => (
-        <span key={step.id} className={`tool-pill ${step.status}`}>
-          <Terminal size={12} />
-          <b>{step.tool}</b>
-          <span>{step.summary}</span>
-        </span>
-      ))}
-    </div>}
     {job.output && <Reply text={job.output} />}
     {previewArtifacts.length > 0 && <div className="browser-card-grid">
       {previewArtifacts.map(art => (
