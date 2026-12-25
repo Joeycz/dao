@@ -4,7 +4,7 @@ import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
 import serveStatic from '@fastify/static'
 import { z } from 'zod'
-import type { HealthStatus, JobsPage, MemoryCategory, ProviderRole } from '../shared/protocol.ts'
+import type { AccessLevel, HealthStatus, JobsPage, MemoryCategory, ProviderRole } from '../shared/protocol.ts'
 import { AuthError, createAuthService, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS } from './auth.ts'
 import type { Config } from './config.ts'
 import { listAuditEvents, openDatabase, recordAudit } from './db.ts'
@@ -12,10 +12,14 @@ import { createPiAdapter } from './executors/pi.ts'
 import type { ExecutorAdapter } from './executors/types.ts'
 import { createLlmProxy } from './llm-proxy.ts'
 import { createLocalCallerInspector, type LocalCallerInspector } from './localcaller.ts'
+import { createMcpHost } from './mcp.ts'
 import { createMemoryStore } from './memory.ts'
 import { createAuditNotificationSink, type NotificationSink } from './notify.ts'
 import { createProviderStore } from './provider.ts'
+import { createScheduler } from './scheduler.ts'
+import { createSecretsVault } from './secrets.ts'
 import { createTimeline, RequestError, type NumberedStreamEvent } from './timeline.ts'
+import { createWebTools } from './web-tools.ts'
 
 const ok = { ok: true }
 const SSE_DRAIN_TIMEOUT_MS = 5_000
@@ -36,6 +40,7 @@ export interface CreateAppOptions {
   executor?: ExecutorAdapter
   notify?: NotificationSink
   localCaller?: LocalCallerInspector
+  allowPrivateWebFetch?: boolean
   rateLimit?: {
     rateWindowMs?: number
     maxAttemptsPerWindow?: number
@@ -54,6 +59,14 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/approvals\/[^/]+$/,
   /^\/api\/memories$/,
   /^\/api\/memories\/[^/]+\/forget$/,
+  /^\/api\/secrets$/,
+  /^\/api\/secrets\/[^/]+\/delete$/,
+  /^\/api\/grants\/[^/]+\/revoke$/,
+  /^\/api\/grants\/revoke-all$/,
+  /^\/api\/mcp$/,
+  /^\/api\/mcp\/[^/]+\/(delete|reconnect)$/,
+  /^\/api\/schedules$/,
+  /^\/api\/schedules\/[^/]+\/(delete|run)$/,
 ]
 
 async function probeProviderConnection(baseUrl: string, apiKey: string) {
@@ -85,22 +98,37 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   const provider = createProviderStore(db, config, auth.sessionSecret)
   const llmProxy = createLlmProxy(provider)
   const localCaller = options.localCaller ?? createLocalCallerInspector({ enabled: config.localCallerGuard })
-  const memory = createMemoryStore(db, dataDir, () => provider.allSecrets())
+
+  const clients = new Set<StreamClient>()
+  let broadcastGrants: ((count: number) => void) | undefined
+  const secrets = createSecretsVault(db, auth.sessionSecret, count => broadcastGrants?.(count))
+  const mcpHost = createMcpHost(db, secrets)
+  const allSecrets = () => [...provider.allSecrets(), ...secrets.allSecretValues()]
+
+  const memory = createMemoryStore(db, dataDir, allSecrets)
   const notify = options.notify ?? createAuditNotificationSink(db)
+  const webToolsFactory = createWebTools({
+    secrets,
+    allowPrivateUrls: options.allowPrivateWebFetch,
+    searchEndpoint: config.searchEndpoint,
+  })
+
   const executor = options.executor ?? createPiAdapter({
     dataDir,
     sandboxSocket: config.sandboxSocket,
     llmProxy,
     resolveProviders: (role, overrideId) => provider.resolveRole(role, overrideId),
     getExecutionMode: () => provider.get().executionMode,
-    getAllSecrets: () => provider.allSecrets(),
+    getAllSecrets: allSecrets,
+    extraTools: ctx => [
+      ...(config.orgPolicy.denyActionKinds.includes('http.request') ? [] : webToolsFactory(ctx)),
+      ...(config.orgPolicy.denyActionKinds.includes('mcp.call') ? [] : mcpHost.buildAgentTools(ctx)),
+    ],
     compactThresholdBytes: config.compactThresholdBytes,
     retryDelaysMs: config.retryDelaysMs,
     orgPolicy: config.orgPolicy,
     memory,
   })
-
-  const clients = new Set<StreamClient>()
 
   function formatSse(event: NumberedStreamEvent): string {
     return `id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`
@@ -123,7 +151,6 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     if (client.closed) return
     if (client.expiresAt <= Date.now()) return closeClient(client)
 
-    // Coalesce consecutive job.delta events while waiting for slow-client drain.
     if (client.draining || client.stream.writableNeedDrain) {
       const prev = client.backlog.at(-1)
       if (
@@ -206,6 +233,22 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     },
   })
 
+  broadcastGrants = count => {
+    const ev: NumberedStreamEvent = { id: timeline.lastEventId(), type: 'grants.updated', data: { count } }
+    for (const client of Array.from(clients)) {
+      pushToClient(client, ev)
+    }
+  }
+
+  const scheduler = createScheduler({
+    db,
+    dataDir,
+    sandboxSocket: config.sandboxSocket,
+    timeline,
+    getSecrets: allSecrets,
+    isConfigured: () => provider.get().configured,
+  })
+
   function extractToken(req: { headers: Record<string, string | string[] | undefined>; cookies: Record<string, string | undefined> }): string | undefined {
     const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : ''
     if (authHeader.startsWith('Bearer ')) return authHeader.slice(7).trim()
@@ -259,13 +302,12 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     return reply.code(code).send({ error: code < 500 ? '请求格式无效' : '服务端操作失败' })
   })
 
-  // Unauthenticated connectivity probe for Desktop / Mobile onboarding (never exposes business data or secrets).
   app.get('/api/health', async () => {
     const p = provider.get()
     const payload: HealthStatus = {
       ok: true,
       service: 'dao',
-      version: '0.3.0',
+      version: '0.4.0',
       instanceId: auth.instanceId,
       executor: executor.displayName,
       configured: p.configured,
@@ -362,13 +404,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       }
 
       const effectiveKey = body.apiKey && body.apiKey.trim() !== '' ? body.apiKey.trim() : provider.get().apiKey
-      if (!effectiveKey) {
-        throw new RequestError(400, '请填写有效的 API Key')
-      }
-
-      if (body.testConnection) {
-        await probeProviderConnection(body.baseUrl, effectiveKey)
-      }
+      if (!effectiveKey) throw new RequestError(400, '请填写有效的 API Key')
+      if (body.testConnection) await probeProviderConnection(body.baseUrl, effectiveKey)
 
       try {
         provider.update(
@@ -404,19 +441,14 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         testConnection: z.boolean().optional(),
       }).parse(req.body)
 
-      if (provider.get().locked) {
-        throw new RequestError(403, '服务端已锁定模型配置')
-      }
+      if (provider.get().locked) throw new RequestError(403, '服务端已锁定模型配置')
 
       const existingMatch = body.id ? provider.resolveRole('primary', body.id).find(p => p.id === body.id) : undefined
       const effectiveKey = body.apiKey && body.apiKey.trim() !== ''
         ? body.apiKey.trim()
         : (existingMatch?.apiKey || provider.get().apiKey)
       if (!effectiveKey) throw new RequestError(400, '请填写有效的 API Key')
-
-      if (body.testConnection) {
-        await probeProviderConnection(body.baseUrl, effectiveKey)
-      }
+      if (body.testConnection) await probeProviderConnection(body.baseUrl, effectiveKey)
 
       try {
         const saved = provider.upsert({
@@ -432,9 +464,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         timeline.start()
         return { ok: true, entry: saved, provider: provider.status(executor.displayName) }
       } catch (err) {
-        if (err instanceof Error && err.message === 'LOCKED') {
-          throw new RequestError(403, '服务端已锁定模型配置')
-        }
+        if (err instanceof Error && err.message === 'LOCKED') throw new RequestError(403, '服务端已锁定模型配置')
         throw new RequestError(400, err instanceof Error ? err.message : '模型配置无效')
       }
     })
@@ -463,6 +493,138 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       return { ok: true, provider: provider.status(executor.displayName) }
     })
 
+    // --- 3-Tier Secrets Vault & Live Accesses ---
+    api.get('/secrets', async () => ({
+      secrets: secrets.list(),
+      grants: secrets.listGrants(),
+    }))
+
+    api.post('/secrets', async req => {
+      const session = reqSessions.get(req)!
+      const body = z.object({
+        name: z.string().trim().min(1).max(64),
+        value: z.string().max(4096).optional(),
+        level: z.enum(['auto', 'ask', 'never']),
+        description: z.string().max(200).optional(),
+      }).parse(req.body)
+      try {
+        const saved = secrets.upsert({
+          name: body.name,
+          value: body.value,
+          level: body.level as AccessLevel,
+          description: body.description,
+        }, session.deviceName)
+        return { ok: true, secret: saved }
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : '凭证保存失败')
+      }
+    })
+
+    api.post('/secrets/:name/delete', async req => {
+      const session = reqSessions.get(req)!
+      const { name } = z.object({ name: z.string().trim().min(1).max(64) }).parse(req.params)
+      if (!secrets.remove(name, session.deviceName)) throw new RequestError(404, '凭证不存在')
+      return ok
+    })
+
+    api.get('/grants', async () => ({ grants: secrets.listGrants() }))
+
+    api.post('/grants/:id/revoke', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      if (!secrets.revokeGrant(id, session.deviceName)) throw new RequestError(404, '授权租约不存在或已过期')
+      return ok
+    })
+
+    api.post('/grants/revoke-all', async req => {
+      const session = reqSessions.get(req)!
+      const revoked = secrets.revokeAllGrants(session.deviceName)
+      return { ok: true, revoked }
+    })
+
+    // --- Standard MCP Host ---
+    api.get('/mcp', async () => ({ servers: mcpHost.list() }))
+
+    api.post('/mcp', async req => {
+      const session = reqSessions.get(req)!
+      const body = z.object({
+        id: z.string().trim().min(1).max(64).optional(),
+        name: z.string().trim().min(1).max(64),
+        transport: z.enum(['stdio', 'http']),
+        command: z.string().trim().max(256).optional(),
+        args: z.array(z.string().max(256)).max(32).optional(),
+        env: z.record(z.string(), z.string()).optional(),
+        url: z.string().trim().url().optional(),
+        headers: z.record(z.string(), z.string()).optional(),
+        level: z.enum(['auto', 'ask', 'never']).optional(),
+        enabled: z.boolean().optional(),
+      }).parse(req.body)
+      try {
+        const entry = await mcpHost.upsert(body, session.deviceName)
+        return { ok: true, server: entry }
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : 'MCP 连接器保存失败')
+      }
+    })
+
+    api.post('/mcp/:id/reconnect', async req => {
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      try {
+        const entry = await mcpHost.connect(id)
+        return { ok: true, server: entry }
+      } catch (err) {
+        throw new RequestError(404, err instanceof Error ? err.message : '重连失败')
+      }
+    })
+
+    api.post('/mcp/:id/delete', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      const removed = await mcpHost.remove(id, session.deviceName)
+      if (!removed) throw new RequestError(404, 'MCP 连接器不存在')
+      return ok
+    })
+
+    // --- Proactive Cron Scheduler with Cheap Gate ---
+    api.get('/schedules', async () => ({ schedules: scheduler.list() }))
+
+    api.post('/schedules', async req => {
+      const session = reqSessions.get(req)!
+      const body = z.object({
+        id: z.string().trim().min(1).max(64).optional(),
+        name: z.string().trim().min(1).max(64),
+        cronExpr: z.string().trim().min(9).max(64),
+        gateCommand: z.string().max(1000).nullable().optional(),
+        prompt: z.string().trim().min(1).max(4000),
+        enabled: z.boolean().optional(),
+      }).parse(req.body)
+      try {
+        const entry = scheduler.upsert(body, session.deviceName)
+        return { ok: true, schedule: entry }
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : '定时任务保存失败')
+      }
+    })
+
+    api.post('/schedules/:id/run', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      try {
+        const outcome = await scheduler.runSchedule(id, session.deviceName)
+        return { ok: true, ...outcome }
+      } catch (err) {
+        throw new RequestError(404, err instanceof Error ? err.message : '定时任务执行失败')
+      }
+    })
+
+    api.post('/schedules/:id/delete', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      if (!scheduler.remove(id, session.deviceName)) throw new RequestError(404, '定时任务不存在')
+      return ok
+    })
+
+    // --- Long-Term Memories ---
     api.get('/memories', async req => {
       const query = z.object({
         category: z.enum(['user', 'project', 'decision', 'archive', 'general']).optional(),
@@ -491,8 +653,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
 
     api.post('/memories/:slug/forget', async req => {
       const { slug } = z.object({ slug: z.string().trim().min(1).max(64) }).parse(req.params)
-      const removed = memory.forgetMemory(slug)
-      if (!removed) throw new RequestError(404, '记忆条目不存在')
+      if (!memory.forgetMemory(slug)) throw new RequestError(404, '记忆条目不存在')
       return ok
     })
 
@@ -643,15 +804,21 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   }, { prefix: '/api' })
 
   app.register(serveStatic, { root: resolve(import.meta.dirname, '../web/dist') })
-  app.addHook('onListen', async () => timeline.start())
+  app.addHook('onListen', async () => {
+    void mcpHost.syncAll().catch(() => {})
+    scheduler.start()
+    timeline.start()
+  })
   app.addHook('preClose', async () => {
+    scheduler.stop()
     for (const client of Array.from(clients)) closeClient(client)
     await timeline.stop()
   })
   app.addHook('onClose', async () => {
+    await mcpHost.close()
     await llmProxy.close()
     db.close()
   })
 
-  return Object.assign(app, { dao: { auth, db, llmProxy, memory, provider, timeline } })
+  return Object.assign(app, { dao: { auth, db, llmProxy, mcpHost, memory, provider, scheduler, secrets, timeline } })
 }

@@ -1,6 +1,6 @@
 {
   "name": "dao",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -20,6 +20,7 @@
     "@earendil-works/pi-coding-agent": "1.11.0",
     "@fastify/cookie": "11.1.6",
     "@fastify/static": "11.0.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "fastify": "5.12.10",
     "zod": "4.6.7"
   },

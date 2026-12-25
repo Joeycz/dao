@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -179,6 +179,43 @@ function migrateToV2(db: DatabaseSync) {
   }
 }
 
+function migrateToV3(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS secrets (
+      name TEXT PRIMARY KEY,
+      level TEXT NOT NULL CHECK (level IN ('auto', 'ask', 'never')),
+      value_enc TEXT NOT NULL,
+      key_hint TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS mcp_servers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      transport TEXT NOT NULL CHECK (transport IN ('stdio', 'http')),
+      config_json TEXT NOT NULL,
+      level TEXT NOT NULL CHECK (level IN ('auto', 'ask', 'never')),
+      enabled INTEGER NOT NULL DEFAULT 1,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS schedules (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      cron_expr TEXT NOT NULL,
+      gate_command TEXT,
+      prompt TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      last_run_at INTEGER,
+      last_status TEXT,
+      last_gate_skipped INTEGER NOT NULL DEFAULT 0,
+      next_run_at INTEGER,
+      updated_at INTEGER NOT NULL
+    );
+  `)
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -199,6 +236,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
     try {
       if (currentVersion < 1) migrateToV1(db)
       if (currentVersion < 2) migrateToV2(db)
+      if (currentVersion < 3) migrateToV3(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

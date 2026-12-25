@@ -9,9 +9,13 @@ import type {
   JobsPage,
   JobStatus,
   JobUsage,
+  LiveGrant,
+  McpServerEntry,
   MemoryItem,
   ProviderEntry,
   ProviderStatus,
+  ScheduleEntry,
+  SecretEntry,
   SessionInfo,
   ToolActivity,
 } from '../shared/protocol.ts'
@@ -399,6 +403,39 @@ export function useServer() {
     }
   }, [])
 
+  const listVaultAndMcp = useCallback(async (): Promise<{
+    secrets: SecretEntry[]
+    grants: LiveGrant[]
+    servers: McpServerEntry[]
+  }> => {
+    try {
+      const [sRes, mRes] = await Promise.all([
+        fetch('/api/secrets', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
+        fetch('/api/mcp', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
+      ])
+      const sData = sRes.ok ? await sRes.json() as { secrets: SecretEntry[]; grants: LiveGrant[] } : { secrets: [], grants: [] }
+      const mData = mRes.ok ? await mRes.json() as { servers: McpServerEntry[] } : { servers: [] }
+      return { secrets: sData.secrets, grants: sData.grants, servers: mData.servers }
+    } catch {
+      return { secrets: [], grants: [], servers: [] }
+    }
+  }, [])
+
+  const listSchedules = useCallback(async (): Promise<ScheduleEntry[]> => {
+    try {
+      const response = await fetch('/api/schedules', {
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok) return []
+      const payload = await response.json() as { schedules: ScheduleEntry[] }
+      return payload.schedules
+    } catch {
+      return []
+    }
+  }, [])
+
   const applyProvider = useCallback((p: ProviderStatus) => {
     setState(current => current ? {
       ...current,
@@ -414,7 +451,7 @@ export function useServer() {
     } : current)
   }, [])
 
-  return { state, phase, error, setError, post, loadMore, loadingMore, getArtifact, listSessions, listMemories, applyProvider }
+  return { state, phase, error, setError, post, loadMore, loadingMore, getArtifact, listSessions, listMemories, listVaultAndMcp, listSchedules, applyProvider }
 }
 
 export type Post = ReturnType<typeof useServer>['post']

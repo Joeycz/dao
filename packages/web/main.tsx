@@ -1,10 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  ArrowRight, ArrowUp, Brain, CalendarDays, Check, ChevronDown, Copy, CornerDownRight, Cpu, Eye, EyeOff,
-  FilePenLine, KeyRound, Laptop, Layers, ListChecks, LogOut, Plus, Settings2, ShieldCheck, Trash2, WifiOff, X,
+  ArrowRight, ArrowUp, Brain, CalendarDays, Check, ChevronDown, Clock, Copy, CornerDownRight, Cpu, Eye, EyeOff,
+  FilePenLine, KeyRound, Laptop, Layers, ListChecks, LogOut, Play, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Trash2, WifiOff, X,
 } from 'lucide-react'
-import type { MemoryCategory, MemoryItem, ProviderRole, ProviderStatus, SessionInfo } from '../shared/protocol.ts'
+import type {
+  AccessLevel, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ProviderRole, ProviderStatus, ScheduleEntry, SecretEntry, SessionInfo,
+} from '../shared/protocol.ts'
 import { requestId, useServer, type ClientState, type GetArtifact, type Post } from './client.ts'
 import { Timeline } from './Timeline.tsx'
 import './style.css'
@@ -474,11 +476,15 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact }: {
 }
 
 function App() {
-  const { state, phase, post, error, setError, loadMore, loadingMore, getArtifact, listSessions, listMemories, applyProvider } = useServer()
+  const { state, phase, post, error, setError, loadMore, loadingMore, getArtifact, listSessions, listMemories, listVaultAndMcp, listSchedules, applyProvider } = useServer()
   const dialog = useRef<HTMLDialogElement>(null)
-  const [dialogTab, setDialogTab] = useState<'overview' | 'providers' | 'memory'>('overview')
+  const [dialogTab, setDialogTab] = useState<'overview' | 'providers' | 'memory' | 'connectors' | 'schedules'>('overview')
   const [sessions, setSessions] = useState<SessionInfo[]>([])
   const [memories, setMemories] = useState<MemoryItem[]>([])
+  const [secretsList, setSecretsList] = useState<SecretEntry[]>([])
+  const [grants, setGrants] = useState<LiveGrant[]>([])
+  const [mcpServers, setMcpServers] = useState<McpServerEntry[]>([])
+  const [schedules, setSchedules] = useState<ScheduleEntry[]>([])
   const [newCode, setNewCode] = useState<{ code: string; connectUrl: string; expiresAt: number } | null>(null)
   const [editingModel, setEditingModel] = useState(false)
   const [copied, setCopied] = useState<'idle' | 'ok' | 'fail'>('idle')
@@ -493,6 +499,22 @@ function App() {
   const [mSlug, setMSlug] = useState('')
   const [mCat, setMCat] = useState<MemoryCategory>('user')
   const [mContent, setMContent] = useState('')
+  // Secret vault form state
+  const [sName, setSName] = useState('')
+  const [sLevel, setSLevel] = useState<AccessLevel>('ask')
+  const [sValue, setSValue] = useState('')
+  const [sDesc, setSDesc] = useState('')
+  // MCP connector form state
+  const [mcpName, setMcpName] = useState('')
+  const [mcpTransport, setMcpTransport] = useState<McpTransport>('http')
+  const [mcpEndpoint, setMcpEndpoint] = useState('')
+  const [mcpArgs, setMcpArgs] = useState('')
+  const [mcpLevel, setMcpLevel] = useState<AccessLevel>('ask')
+  // Schedule form state
+  const [scName, setScName] = useState('')
+  const [scCron, setScCron] = useState('0 9 * * 1-5')
+  const [scGate, setScGate] = useState('')
+  const [scPrompt, setScPrompt] = useState('')
   const offline = phase === 'offline'
 
   async function openConnectionDialog() {
@@ -503,13 +525,19 @@ function App() {
     setSessions(await listSessions())
   }
 
-  async function switchDialogTab(tab: 'overview' | 'providers' | 'memory') {
+  async function refreshConnectors() {
+    const data = await listVaultAndMcp()
+    setSecretsList(data.secrets)
+    setGrants(data.grants)
+    setMcpServers(data.servers)
+  }
+
+  async function switchDialogTab(tab: 'overview' | 'providers' | 'memory' | 'connectors' | 'schedules') {
     setDialogTab(tab)
     if (tab === 'overview') setSessions(await listSessions())
-    if (tab === 'memory') {
-      const data = await listMemories()
-      setMemories(data.memories)
-    }
+    if (tab === 'memory') setMemories((await listMemories()).memories)
+    if (tab === 'connectors') await refreshConnectors()
+    if (tab === 'schedules') setSchedules(await listSchedules())
   }
 
   async function handleIssueCode() {
@@ -575,6 +603,96 @@ function App() {
     }
   }
 
+  async function handleAddSecret(event: React.FormEvent) {
+    event.preventDefault()
+    if (!sName.trim() || !sValue.trim()) return
+    const res = await post('/secrets', { name: sName.trim(), level: sLevel, value: sValue, description: sDesc.trim() })
+    if (res.status === 'ok') {
+      setSName('')
+      setSValue('')
+      setSDesc('')
+      await refreshConnectors()
+    }
+  }
+
+  async function handleDeleteSecret(name: string) {
+    const res = await post(`/secrets/${encodeURIComponent(name)}/delete`)
+    if (res.status === 'ok') await refreshConnectors()
+  }
+
+  async function handleRevokeGrant(id: string) {
+    const res = await post(`/grants/${encodeURIComponent(id)}/revoke`)
+    if (res.status === 'ok') await refreshConnectors()
+  }
+
+  async function handleRevokeAllGrants() {
+    const res = await post('/grants/revoke-all')
+    if (res.status === 'ok') await refreshConnectors()
+  }
+
+  async function handleAddMcp(event: React.FormEvent) {
+    event.preventDefault()
+    if (!mcpName.trim() || !mcpEndpoint.trim()) return
+    const payload = mcpTransport === 'stdio'
+      ? {
+          name: mcpName.trim(),
+          transport: 'stdio',
+          command: mcpEndpoint.trim(),
+          args: mcpArgs.trim() ? mcpArgs.trim().split(/\s+/) : [],
+          level: mcpLevel,
+        }
+      : {
+          name: mcpName.trim(),
+          transport: 'http',
+          url: mcpEndpoint.trim(),
+          level: mcpLevel,
+        }
+    const res = await post('/mcp', payload)
+    if (res.status === 'ok') {
+      setMcpName('')
+      setMcpEndpoint('')
+      setMcpArgs('')
+      await refreshConnectors()
+    }
+  }
+
+  async function handleReconnectMcp(id: string) {
+    const res = await post(`/mcp/${encodeURIComponent(id)}/reconnect`)
+    if (res.status === 'ok') await refreshConnectors()
+  }
+
+  async function handleDeleteMcp(id: string) {
+    const res = await post(`/mcp/${encodeURIComponent(id)}/delete`)
+    if (res.status === 'ok') await refreshConnectors()
+  }
+
+  async function handleAddSchedule(event: React.FormEvent) {
+    event.preventDefault()
+    if (!scName.trim() || !scCron.trim() || !scPrompt.trim()) return
+    const res = await post('/schedules', {
+      name: scName.trim(),
+      cronExpr: scCron.trim(),
+      gateCommand: scGate.trim() || null,
+      prompt: scPrompt.trim(),
+    })
+    if (res.status === 'ok') {
+      setScName('')
+      setScGate('')
+      setScPrompt('')
+      setSchedules(await listSchedules())
+    }
+  }
+
+  async function handleRunSchedule(id: string) {
+    const res = await post(`/schedules/${encodeURIComponent(id)}/run`)
+    if (res.status === 'ok') setSchedules(await listSchedules())
+  }
+
+  async function handleDeleteSchedule(id: string) {
+    const res = await post(`/schedules/${encodeURIComponent(id)}/delete`)
+    if (res.status === 'ok') setSchedules(await listSchedules())
+  }
+
   const needsModelSetup = !!state && !state.configured && !state.providerLocked
 
   useEffect(() => {
@@ -612,7 +730,15 @@ function App() {
         </button>
         <button type="button" role="tab" aria-selected={dialogTab === 'memory'}
           className={dialogTab === 'memory' ? 'active' : ''} onClick={() => void switchDialogTab('memory')}>
-          <Brain size={14} />长期记忆
+          <Brain size={14} />记忆
+        </button>
+        <button type="button" role="tab" aria-selected={dialogTab === 'connectors'}
+          className={dialogTab === 'connectors' ? 'active' : ''} onClick={() => void switchDialogTab('connectors')}>
+          <Plug size={14} />连接与金库
+        </button>
+        <button type="button" role="tab" aria-selected={dialogTab === 'schedules'}
+          className={dialogTab === 'schedules' ? 'active' : ''} onClick={() => void switchDialogTab('schedules')}>
+          <Clock size={14} />定时巡检
         </button>
       </div>
 
@@ -725,6 +851,118 @@ function App() {
           </div>
           <textarea rows={2} required placeholder="要长期记住的事实或偏好…" value={mContent} onChange={e => setMContent(e.target.value)} />
           <button type="submit" className="primary full-btn"><Plus size={15} />保存长期记忆</button>
+        </form>
+      </div>}
+
+      {dialogTab === 'connectors' && <div className="tab-pane">
+        <div className="dialog-subtitle">
+          <span><ShieldAlert size={13} /> 生效中授权 ({grants.length})</span>
+          {grants.length > 0 && (
+            <button type="button" className="mini danger" onClick={() => void handleRevokeAllGrants()}>一键急停全部</button>
+          )}
+        </div>
+        <ul className="device-list">
+          {grants.length === 0 && <li><small>当前无生效中的限时授权租约。</small></li>}
+          {grants.map(g => <li key={g.id}>
+            <div>
+              <strong>[{g.kind}] {g.target}</strong>
+              <small>过期时间：{new Date(g.expiresAt).toLocaleTimeString('zh-CN')}</small>
+            </div>
+            <button type="button" className="mini danger" onClick={() => void handleRevokeGrant(g.id)}>撤销</button>
+          </li>)}
+        </ul>
+
+        <div className="dialog-subtitle"><span>凭证金库（credential:// 句柄）</span></div>
+        <ul className="device-list">
+          {secretsList.length === 0 && <li><small>暂无已托管凭证，支持 auto / ask / never 三级策略。</small></li>}
+          {secretsList.map(s => <li key={s.name}>
+            <div>
+              <strong><code>credential://{s.name}</code> · [{s.level}]</strong>
+              <small>{s.keyHint}{s.description ? ` · ${s.description}` : ''}</small>
+            </div>
+            <button type="button" className="mini danger" onClick={() => void handleDeleteSecret(s.name)}><Trash2 size={13} /></button>
+          </li>)}
+        </ul>
+        <form className="inline-form" onSubmit={e => void handleAddSecret(e)}>
+          <div className="inline-grid">
+            <input required placeholder="凭证名（如 github_token）" value={sName} onChange={e => setSName(e.target.value)} />
+            <select value={sLevel} onChange={e => setSLevel(e.target.value as AccessLevel)}>
+              <option value="ask">ask（需逐次审批+15m租约）</option>
+              <option value="auto">auto（出站边界自动注入）</option>
+              <option value="never">never（硬拒绝调用）</option>
+            </select>
+          </div>
+          <div className="inline-grid">
+            <input type="password" required placeholder="凭证密文值" value={sValue} onChange={e => setSValue(e.target.value)} />
+            <input placeholder="备注说明（可选）" value={sDesc} onChange={e => setSDesc(e.target.value)} />
+          </div>
+          <button type="submit" className="secondary full-btn"><Plus size={14} />存入凭证金库</button>
+        </form>
+
+        <div className="dialog-subtitle"><span>MCP 连接器 ({mcpServers.length})</span></div>
+        <ul className="device-list">
+          {mcpServers.length === 0 && <li><small>暂无 MCP Server（支持 Stdio 与 Streamable HTTP）。</small></li>}
+          {mcpServers.map(m => <li key={m.id}>
+            <div>
+              <strong>{m.name} · [{m.level}] · {m.connected ? `已连 (${m.tools.length} 工具)` : '未连接'}</strong>
+              <small>{m.transport === 'http' ? m.url : `${m.command} ${(m.args ?? []).join(' ')}`}{m.lastError ? ` · 错误: ${m.lastError}` : ''}</small>
+            </div>
+            <div style={{ display: 'flex', gap: 4 }}>
+              <button type="button" className="mini" onClick={() => void handleReconnectMcp(m.id)} title="重连"><RefreshCw size={12} /></button>
+              <button type="button" className="mini danger" onClick={() => void handleDeleteMcp(m.id)} title="删除"><Trash2 size={12} /></button>
+            </div>
+          </li>)}
+        </ul>
+        <form className="inline-form" onSubmit={e => void handleAddMcp(e)}>
+          <div className="inline-grid">
+            <input required placeholder="连接器名称（如 feishu）" value={mcpName} onChange={e => setMcpName(e.target.value)} />
+            <select value={mcpTransport} onChange={e => setMcpTransport(e.target.value as McpTransport)}>
+              <option value="http">Streamable HTTP</option>
+              <option value="stdio">本地 Stdio 命令</option>
+            </select>
+          </div>
+          <input required placeholder={mcpTransport === 'http' ? 'https://.../mcp' : '命令路径（如 npx / node）'}
+            value={mcpEndpoint} onChange={e => setMcpEndpoint(e.target.value)} />
+          <div className="inline-grid">
+            {mcpTransport === 'stdio'
+              ? <input placeholder="参数（空格分隔）" value={mcpArgs} onChange={e => setMcpArgs(e.target.value)} />
+              : <span style={{ fontSize: 12, color: 'var(--muted)', alignSelf: 'center' }}>权限分级</span>}
+            <select value={mcpLevel} onChange={e => setMcpLevel(e.target.value as AccessLevel)}>
+              <option value="ask">ask（需审批）</option>
+              <option value="auto">auto（自动）</option>
+              <option value="never">never（禁用）</option>
+            </select>
+          </div>
+          <button type="submit" className="primary full-btn"><Plus size={14} />添加并连接 MCP</button>
+        </form>
+      </div>}
+
+      {dialogTab === 'schedules' && <div className="tab-pane">
+        <p className="tab-hint">标准 5 段 Cron 调度。填写「Cheap Gate 检测命令」后，仅在命令输出非空或返回非 0 时才唤醒模型（无变化 0 Token 消耗）。</p>
+        <ul className="device-list">
+          {schedules.length === 0 && <li><small>暂无定时巡检任务。</small></li>}
+          {schedules.map(sc => <li key={sc.id}>
+            <div>
+              <strong>{sc.name} · <code>{sc.cronExpr}</code></strong>
+              <small>
+                {sc.lastStatus === 'gate_skipped' ? '上次跳过（0 Token）' : sc.lastStatus ? `上次：${sc.lastStatus}` : '尚未运行'}
+                {sc.gateCommand ? ` · Gate: ${sc.gateCommand.slice(0, 40)}` : ''}
+              </small>
+            </div>
+            <div style={{ display: 'flex', gap: 4 }}>
+              <button type="button" className="mini" onClick={() => void handleRunSchedule(sc.id)} title="立即试跑"><Play size={12} /></button>
+              <button type="button" className="mini danger" onClick={() => void handleDeleteSchedule(sc.id)} title="删除"><Trash2 size={12} /></button>
+            </div>
+          </li>)}
+        </ul>
+        <form className="inline-form" onSubmit={e => void handleAddSchedule(e)}>
+          <div className="inline-grid">
+            <input required placeholder="任务名称（如 每日仓库巡检）" value={scName} onChange={e => setScName(e.target.value)} />
+            <input required placeholder="Cron（如 0 9 * * 1-5）" value={scCron} onChange={e => setScCron(e.target.value)} />
+          </div>
+          <input placeholder="Cheap Gate 命令（可选，例如 git status --porcelain）" value={scGate} onChange={e => setScGate(e.target.value)} />
+          <textarea rows={2} required placeholder="触发后发送给 Dao 的任务指令…" value={scPrompt} onChange={e => setScPrompt(e.target.value)} />
+          <button type="submit" className="primary full-btn"><Plus size={14} />保存定时任务</button>
         </form>
       </div>}
     </dialog>

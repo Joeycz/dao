@@ -9,6 +9,8 @@ export type ActionKind =
 
 export type ExecutionMode = 'autonomous' | 'confirm-writes'
 
+export type AccessLevel = 'auto' | 'ask' | 'never'
+
 export type ProviderRole = 'primary' | 'fast' | 'vision'
 
 export type ProviderEntry = {
@@ -21,6 +23,61 @@ export type ProviderEntry = {
   priority: number
   enabled: boolean
   createdAt: number
+  updatedAt: number
+}
+
+export type SecretEntry = {
+  name: string
+  level: AccessLevel
+  keyHint: string
+  description: string
+  updatedAt: number
+}
+
+export type LiveGrant = {
+  id: string
+  kind: 'secret' | 'mcp' | 'computer'
+  target: string
+  grantedBy: string
+  createdAt: number
+  expiresAt: number
+}
+
+export type McpTransport = 'stdio' | 'http'
+
+export type McpToolSummary = {
+  name: string
+  description: string
+}
+
+export type McpServerEntry = {
+  id: string
+  name: string
+  transport: McpTransport
+  command?: string
+  args?: string[]
+  url?: string
+  headers?: Record<string, string>
+  env?: Record<string, string>
+  level: AccessLevel
+  enabled: boolean
+  connected: boolean
+  tools: McpToolSummary[]
+  lastError: string | null
+  updatedAt: number
+}
+
+export type ScheduleEntry = {
+  id: string
+  name: string
+  cronExpr: string
+  gateCommand: string | null
+  prompt: string
+  enabled: boolean
+  lastRunAt: number | null
+  lastStatus: string | null
+  lastGateSkipped: boolean
+  nextRunAt: number | null
   updatedAt: number
 }
 
@@ -172,3 +229,4 @@ export type StreamEventPayload =
   | { type: 'approval.created'; data: Approval }
   | { type: 'approval.decided'; data: { jobId: string; approvalId: string; decision: ApprovalDecision; decidedAt: number } }
   | { type: 'compaction.created'; data: CompactionRecord }
+  | { type: 'grants.updated'; data: { count: number } }

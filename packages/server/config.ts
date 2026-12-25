@@ -6,7 +6,7 @@ import type { ActionKind, ExecutionMode } from '../shared/protocol.ts'
 const orgPolicySchema = z.object({
   maxFileBytes: z.number().int().positive().max(2 * 1024 * 1024).optional(),
   blockedPathPrefixes: z.array(z.string().min(1)).optional(),
-  denyActionKinds: z.array(z.enum(['file.write', 'file.edit', 'shell.exec', 'http.request', 'mcp.call', 'browser.action'])).optional(),
+  denyActionKinds: z.array(z.enum(['file.write', 'file.edit', 'shell.exec', 'http.request', 'mcp.call', 'browser.action', 'computer.action'])).optional(),
   requireWriteApproval: z.boolean().optional(),
 }).strict()
 
@@ -28,7 +28,7 @@ function loadOrgPolicy(path?: string): OrgPolicy {
   const defaults: OrgPolicy = {
     maxFileBytes: 2 * 1024 * 1024,
     blockedPathPrefixes: [],
-    denyActionKinds: ['http.request', 'mcp.call', 'browser.action'],
+    denyActionKinds: [],
     requireWriteApproval: false,
   }
   if (!path) return defaults
@@ -87,6 +87,8 @@ export function configuration(env: NodeJS.ProcessEnv) {
     maxSsePerSession: positiveInt(env.DAO_MAX_SSE_PER_SESSION, 5, 'DAO_MAX_SSE_PER_SESSION'),
     compactThresholdBytes: positiveInt(env.DAO_COMPACT_THRESHOLD_BYTES, 180 * 1024, 'DAO_COMPACT_THRESHOLD_BYTES'),
     retryDelaysMs: [2000, 5000, 10000],
+    searchEndpoint: env.DAO_SEARCH_URL?.trim() || undefined,
+    browserWsEndpoint: env.DAO_BROWSER_WS_ENDPOINT?.trim() || undefined,
     orgPolicy,
   }
 }
