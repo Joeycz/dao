@@ -1,10 +1,10 @@
 import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
-  Archive, ArrowDown, Check, CircleStop, Code2, CornerDownRight, Eye, FileText, History, ShieldQuestion, Terminal, X,
+  Archive, ArrowDown, Check, CircleStop, Code2, CornerDownRight, Eye, FileText, Globe, History, ShieldQuestion, Terminal, X,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import type { Approval, CompactionRecord, Job, ToolActivity } from '../shared/protocol.ts'
+import type { Approval, CompactionRecord, Job, JobMediaArtifact, ToolActivity } from '../shared/protocol.ts'
 import { requestId, type GetArtifact, type Post, type SteerNote } from './client.ts'
 
 const statusLabels = {
@@ -32,6 +32,56 @@ function CompactionDivider({ record }: { record: CompactionRecord }) {
     </summary>
     <div className="compaction-body"><Reply text={record.summary} /></div>
   </details>
+}
+
+function BrowserPreviewCard({ artifact, active, getArtifact, onOpenBrowserPreview }: {
+  artifact: JobMediaArtifact
+  active: boolean
+  getArtifact: GetArtifact
+  onOpenBrowserPreview?: () => void
+}) {
+  const [src, setSrc] = useState<string | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    void getArtifact(artifact.id).then(res => {
+      if (cancelled) return
+      if (res && res.content.startsWith('data:image/')) {
+        setSrc(res.content)
+      } else {
+        setFailed(true)
+      }
+    })
+    return () => { cancelled = true }
+  }, [artifact.id, getArtifact])
+
+  return <div className="browser-card">
+    <div className="browser-card-head">
+      <span className="browser-card-badge" aria-hidden="true"><Globe size={16} /></span>
+      <div className="browser-card-meta">
+        <strong>Browser</strong>
+        <span>{active ? '执行中' : '已完成'}{artifact.label ? ` · ${artifact.label}` : ' · 页面截图预览'}</span>
+      </div>
+    </div>
+    <div
+      className={`browser-card-thumb ${expanded ? 'expanded' : ''}`}
+      onClick={() => onOpenBrowserPreview ? onOpenBrowserPreview() : setExpanded(v => !v)}
+      title={onOpenBrowserPreview ? '点击打开远程浏览器实时预览' : '点击切换大图'}
+    >
+      {src
+        ? <img src={src} alt="远程浏览器页面预览" loading="lazy" />
+        : <div className="browser-card-skeleton">{failed ? '预览图不可用' : '加载页面预览…'}</div>}
+    </div>
+    <button
+      type="button"
+      className="browser-card-btn"
+      onClick={() => onOpenBrowserPreview ? onOpenBrowserPreview() : setExpanded(v => !v)}
+    >
+      {onOpenBrowserPreview ? '打开预览' : (expanded ? '收起大图' : '查看完整截图')}
+    </button>
+  </div>
 }
 
 function Permission({ item, waiting, post, getArtifact }: {
@@ -121,12 +171,13 @@ const time = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 })
 
-const Turn = memo(function Turn({ job, activities, steers, post, getArtifact }: {
+const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, onOpenBrowserPreview }: {
   job: Job
   activities: ToolActivity[]
   steers: SteerNote[]
   post: Post
   getArtifact: GetArtifact
+  onOpenBrowserPreview?: () => void
 }) {
   const [busy, setBusy] = useState(false)
   const cancelKeyRef = useRef<string | null>(null)
@@ -137,6 +188,9 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact }: 
     await post('/jobs/' + job.id + '/cancel', {}, cancelKeyRef.current)
     setBusy(false)
   }
+  const approvalArtifactIds = new Set(job.approvals.map(a => a.artifactId).filter(Boolean))
+  const previewArtifacts = (job.mediaArtifacts ?? []).filter(a => !approvalArtifactIds.has(a.id))
+
   return <article>
     <time dateTime={new Date(job.createdAt).toISOString()}>{time.format(job.createdAt)}</time>
     <div className="question">{job.prompt}</div>
@@ -161,6 +215,17 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact }: 
       ))}
     </div>}
     {job.output && <Reply text={job.output} />}
+    {previewArtifacts.length > 0 && <div className="browser-card-grid">
+      {previewArtifacts.map(art => (
+        <BrowserPreviewCard
+          key={art.id}
+          artifact={art}
+          active={active}
+          getArtifact={getArtifact}
+          onOpenBrowserPreview={onOpenBrowserPreview}
+        />
+      ))}
+    </div>}
     {job.approvals.map(item =>
       <Permission key={item.id} item={item} waiting={job.status === 'waiting'} post={post} getArtifact={getArtifact} />,
     )}
@@ -177,7 +242,7 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact }: 
   </article>
 })
 
-export function Timeline({ jobs, activities, steers, compactions, hasMore, loadingMore, loadMore, post, getArtifact }: {
+export function Timeline({ jobs, activities, steers, compactions, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview }: {
   jobs: Job[]
   activities: Record<string, ToolActivity[]>
   steers: Record<string, SteerNote[]>
@@ -187,6 +252,7 @@ export function Timeline({ jobs, activities, steers, compactions, hasMore, loadi
   loadMore: () => void
   post: Post
   getArtifact: GetArtifact
+  onOpenBrowserPreview?: () => void
 }) {
   const scroll = useRef<HTMLDivElement>(null)
   const [paused, setPaused] = useState(false)
@@ -220,6 +286,7 @@ export function Timeline({ jobs, activities, steers, compactions, hasMore, loadi
               steers={steers[job.id] ?? []}
               post={post}
               getArtifact={getArtifact}
+              onOpenBrowserPreview={onOpenBrowserPreview}
             />
             {(compactionsBySeq.get(job.seq) ?? []).map(c => <CompactionDivider key={c.id} record={c} />)}
           </Fragment>

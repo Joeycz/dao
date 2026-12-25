@@ -351,7 +351,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     const payload: HealthStatus = {
       ok: true,
       service: 'dao',
-      version: '0.7.0',
+      version: '0.8.0',
       instanceId: auth.instanceId,
       executor: executor.displayName,
       configured: p.configured,

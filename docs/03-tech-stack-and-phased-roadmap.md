@@ -56,7 +56,7 @@ dao/
 
 ## 3. 分阶段交付路线图
 
-### 已完成里程碑（`v0.1.0 → v0.6.0`）
+### 已完成里程碑（`v0.1.0 → v0.8.0`）
 
 - **`v0.1.0` — 稳固内核闭环与云端引导**
   - [x] SQLite WAL + `PRAGMA user_version` 迁移、三权解耦配对与单设备吊销、分页 + `artifacts` 懒加载 + 增量 SSE、全局幂等与 `actionHash` 强校验、90s 看门狗 + 24h 审批 TTL；
@@ -83,8 +83,12 @@ dao/
   - [x] `Dockerfile.browser` 升级为默认 Xvfb 有头 Chromium（SwiftShader WebGL + 正常桌面 UA + 持久化 Profile），默认纳入 `compose.yaml` 与 `deploy/mesh/compose.yaml`；
   - [x] 补齐 Agent 12 项完整浏览器工具与系统提示词指引（自主模式仅不可逆高危动作审批），落地 CDP Isolated World 隐私盲填（`browser_request_secret_input` + 回合临时脱敏防回显）与 CDP Screencast 实时接管画布（`browser_request_takeover` + 中文 IME 转发 + 登录态保留选项）；
   - [x] `Dockerfile.sandbox` 升级为可写用户态开发工位（持久化 `/home/node` 支持自由 `npm/pip/venv` 与编译工具链，保持零 `/data`/零密钥隔离）并新增 `deploy/cloud-init.yaml`。
+- **`v0.8.0` — 克制三栏工作台、对话内嵌浏览器预览卡与独立设置页**
+  - [x] 重构 Web 工作台为左图标栏 + 中主画布 + 右可折叠抽屉（默认收起；包含「批准记录 + 生效租约急停」「远程浏览器并排接管」「运行态」三标签，且支持一键全屏与自动收放）；
+  - [x] 协议与服务端新增 `job.artifact` 增量推送与 `mediaArtifacts` 持久化水合，对话时间线自动渲染内嵌 `BrowserPreviewCard` 截图预览卡片并联动右侧实时浏览器；
+  - [x] 将所有能力视图（长期记忆 / 连接与金库 / 定时巡检）与独立 `设置页`（常规与权限 / 多模型路由 / 设备与配对 / 浏览器与桌面）升级为完整工作区页面，移除拥挤旧弹窗并适配移动端响应式折叠。
 
-### 下一阶段演进（`v0.7+`）
+### 下一阶段演进（`v0.8+`）
 
 - [ ] **第二执行器 `DSHAdapter`**（deepseek-harness），跨执行器切换自动归一化私有推理签名；
 - [ ] **实时多模态操控**：当开源或多厂商开放 WebRTC 实时屏幕+语音 Computer Use 协议后，实现 `RealtimeStreamDriver` 插件；

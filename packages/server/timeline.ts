@@ -114,6 +114,7 @@ export function createTimeline(options: {
   const updateJobState = db.prepare('UPDATE jobs SET status = ?, output = ?, error = ?, updated_at = ? WHERE id = ?')
   const updateJobOutput = db.prepare('UPDATE jobs SET output = ?, updated_at = ? WHERE id = ?')
   const selectApprovalsByJob = db.prepare('SELECT * FROM approvals WHERE job_id = ? ORDER BY created_at ASC')
+  const selectImageArtifactsByJob = db.prepare("SELECT id, mime_type, created_at FROM artifacts WHERE job_id = ? AND mime_type LIKE 'image/%' ORDER BY created_at ASC")
   const selectUsageByJob = db.prepare('SELECT provider_id, model, input_tokens, output_tokens, duration_ms FROM job_usage WHERE job_id = ?')
   const upsertUsage = db.prepare(`
     INSERT INTO job_usage (job_id, provider_id, model, input_tokens, output_tokens, duration_ms)
@@ -160,12 +161,21 @@ export function createTimeline(options: {
     const artifactId = randomUUID()
     const sha = createHash('sha256').update(content, 'utf8').digest('hex')
     const bytes = Buffer.byteLength(content, 'utf8')
-    insertArtifact.run(artifactId, jobId, mimeType, bytes, sha, content, Date.now())
+    const now = Date.now()
+    insertArtifact.run(artifactId, jobId, mimeType, bytes, sha, content, now)
+    if (mimeType.startsWith('image/')) {
+      emit({
+        type: 'job.artifact',
+        data: { jobId, artifact: { id: artifactId, mimeType, createdAt: now } },
+      })
+    }
     return artifactId
   }
 
   function hydrateJob(row: JobRow): Job {
     const approvals = (selectApprovalsByJob.all(row.id) as unknown as ApprovalRow[]).map(rowToApproval)
+    const mediaRows = selectImageArtifactsByJob.all(row.id) as { id: string; mime_type: string; created_at: number }[]
+    const mediaArtifacts = mediaRows.map(m => ({ id: m.id, mimeType: m.mime_type, createdAt: m.created_at }))
     const usageRow = selectUsageByJob.get(row.id) as unknown as UsageRow | undefined
     const usage: JobUsage | null = usageRow
       ? {
@@ -187,6 +197,7 @@ export function createTimeline(options: {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       approvals,
+      mediaArtifacts,
       usage,
     }
   }

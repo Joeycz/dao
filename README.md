@@ -17,7 +17,7 @@
 
 ---
 
-## 核心能力矩阵（`v0.7.0` 已完整落地）
+## 核心能力矩阵（`v0.8.0` 已完整落地）
 
 | 版本里程碑 | 核心能力 | 关键安全与工程机制 |
 | --- | --- | --- |
@@ -28,6 +28,7 @@
 | **`v0.5.0`** | 云端隔离浏览器（Browser Use） | 独立 `dao-browser` 容器（`Dockerfile.browser` + `compose.browser.yaml`）、纯 Node 24 原生 WebSocket CDP 驱动 + **ARIA 无障碍元素树快照（`@eN`）**、敏感站点（云控制台/银行/支付/登录）强制审批与**每轮结束 / 30m 空闲自动清空 Cookies 与 Storage**、截图归档 `artifacts` 预览 |
 | **`v0.6.0`** | 本机桌面操控（Computer Use） | Desktop 反向控制通道（`DeviceChannel`）+ **`cua-driver` 无障碍树操控**、**Dreamshift 式本地硬开关守卫（Local Guard）**：默认关闭、仅人类在 Desktop 本地确认开启限时租约、**服务端永不可远程静默开启**、`Cmd/Ctrl+Shift+K` 与远端双向一键急停；高敏应用（钥匙串/系统设置/终端）二次审批；预留 `RealtimeStreamDriver` 接口以平滑对接未来 Skydive 类 WebRTC 实时视觉模型 |
 | **`v0.7.0`** | 可接管远程浏览器、隐私盲填与全能开发沙箱 | **Xvfb 有头云端浏览器容器**（SwiftShader WebGL、去 `HeadlessChrome` UA、`--disable-blink-features=AutomationControlled`、默认编排开箱即用）；**Agent 完整 12 项浏览器工具**（含 `press/scroll/wait/tabs` + 自主模式低打断，仅不可逆高危点击审批）；**隐私盲填弹框**（`browser_request_secret_input`，CDP Isolated World 校验权威域名直填、绝不入模入库、自动擦除页面回显、支持一键存金库）；**远程浏览器实时接管**（`browser_request_takeover` + 右上角随时接管，CDP Screencast 实时画面 + 鼠标/滚轮/中文 IME 转发 + 保留登录态 30m 选项）；**持久化开发工位沙箱**（`Dockerfile.sandbox` 开放 `/home/node` 自由装 `npm/pip/venv` 与常用研发工具链，仍保持零 `/data`/零密钥物理隔离）+ `deploy/cloud-init.yaml` 零 SSH 云主机初始化 |
+| **`v0.8.0`** | 克制三栏工作台、对话内嵌浏览器预览卡与独立设置页 | **左侧极窄图标导航栏**（仅保留真实已落地入口：对话 / 远程浏览器 / 长期记忆 / 连接与金库 / 定时巡检 / 批准记录 / 设置）；**对话时间线内嵌浏览器预览卡片**（`job.artifact` 实时推送截图缩略图，点「打开预览」在右侧边栏并排拉起实时远程浏览器）；**右侧可折叠工作抽屉**（默认收起，支持「批准记录 + 生效租约急停」「远程浏览器并排接管（支持一键全屏）」「运行态」三标签切换）；**独立完整设置页**（替代拥挤小弹窗，按常规与权限 / 多模型路由 / 设备与配对 / 浏览器与桌面分栏扩展） |
 
 - ✅ **自动化验证**：**34 项**覆盖存储迁移、配对限流、沙箱隔离、进程防伪、多模型故障转移、预压缩刷新、`sub_run`、实时插话、真实 Stdio MCP Server、三级金库与急停、Cheap Gate、CDP ARIA 浏览器、Isolated World 隐私盲填、实时 Screencast 接管与中文输入、Desktop Local Guard 及 Web 端到端的回归测试全部通过。
 

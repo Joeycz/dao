@@ -27,6 +27,10 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
           artifactContent: content,
           actionHash: computeActionHash({ kind: 'file.write', target: '计划.md', content }),
         })) {
+          hooks.onSaveArtifact?.({
+            content: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+            mimeType: 'image/png',
+          })
           hooks.onText('**已保存** ![不可加载](https://example.org/x.png) [危险链接](javascript:alert)')
         }
       },
@@ -179,16 +183,27 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
   events!.dispatchEvent(new window.MessageEvent('job.delta', {
     data: JSON.stringify({ jobId: finished.id, delta: finished.output, updatedAt: finished.updatedAt }),
   }))
+  if (finished.mediaArtifacts?.length) {
+    events!.dispatchEvent(new window.MessageEvent('job.artifact', {
+      data: JSON.stringify({ jobId: finished.id, artifact: finished.mediaArtifacts[0] }),
+    }))
+  }
   events!.dispatchEvent(new window.MessageEvent('job.status', {
     data: JSON.stringify({ jobId: finished.id, status: 'completed', error: null, updatedAt: finished.updatedAt }),
   }))
 
   await t.waitFor(() => assert.equal(get('.reply strong')?.textContent, '已保存'))
+  await t.waitFor(() => assert.ok(get('.browser-card-thumb img')?.getAttribute('src')?.startsWith('data:image/png')))
   assert.equal(window.document.querySelectorAll('article').length, 1)
   assert.equal(get('.reply img, .reply a'), null)
 
-  // Open device management dialog, verify active device list, issue new pairing code, then logout.
+  // Open right drawer and verify audit log shows the recorded approval decision.
+  get('.drawer-toggle').click()
+  await t.waitFor(() => assert.match(get('.audit-list')?.textContent ?? '', /已允许一次 · 计划\.md/))
+
+  // Navigate to dedicated Settings page via top status pill, verify device management, pairing code, and logout.
   get('.connection').click()
+  await t.waitFor(() => assert.ok(get('.settings-nav')))
   await t.waitFor(() => assert.ok(get('.device-list li')))
   get('.dialog-subtitle .mini').click()
   await t.waitFor(() => assert.ok(get('.code-banner code')?.textContent))

@@ -1,16 +1,27 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  ArrowRight, ArrowUp, Brain, CalendarDays, Check, ChevronDown, Clock, Copy, CornerDownRight, Cpu, Eye, EyeOff,
-  FilePenLine, Globe, KeyRound, Laptop, Layers, ListChecks, LogOut, Play, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Trash2, WifiOff, X,
+  ArrowRight, ArrowUp, Brain, CalendarDays, Check, Clock, CornerDownRight, Cpu, Eye, EyeOff,
+  FilePenLine, Globe, KeyRound, Laptop, ListChecks, MessageSquare, PanelRight, Plug, Settings, ShieldCheck, WifiOff, X,
 } from 'lucide-react'
-import type {
-  AccessLevel, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ProviderRole, ProviderStatus, ScheduleEntry, SecretEntry, SessionInfo,
-} from '../shared/protocol.ts'
+import type { ProviderStatus } from '../shared/protocol.ts'
 import { BlindInputModal, RemoteBrowserModal } from './BrowserModals.tsx'
 import { requestId, useServer, type ClientState, type GetArtifact, type Post } from './client.ts'
+import { RightDrawer, type DrawerTab } from './RightDrawer.tsx'
+import { SettingsPage } from './SettingsPage.tsx'
 import { Timeline } from './Timeline.tsx'
+import { ConnectorsView, MemoryView, SchedulesView } from './WorkspaceViews.tsx'
 import './style.css'
+
+type ActiveView = 'chat' | 'memory' | 'connectors' | 'schedules' | 'settings'
+
+const VIEW_TITLES: Record<ActiveView, string> = {
+  chat: '对话',
+  memory: '长期记忆',
+  connectors: '连接与金库',
+  schedules: '定时巡检',
+  settings: '设置',
+}
 
 function defaultDeviceName(): string {
   const ua = navigator.userAgent || ''
@@ -45,32 +56,6 @@ function extractPairToken(raw: string): string {
     } catch { /* fall through */ }
   }
   return trimmed
-}
-
-async function copyTextSafe(text: string, container?: HTMLElement | null): Promise<boolean> {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text)
-      return true
-    } catch { /* Fallback to execCommand below (e.g. non-HTTPS private mesh HTTP origin). */ }
-  }
-  try {
-    const el = document.createElement('textarea')
-    el.value = text
-    el.setAttribute('readonly', '')
-    el.style.position = 'fixed'
-    el.style.opacity = '0'
-    el.style.pointerEvents = 'none'
-    const host = container || document.body
-    host.appendChild(el)
-    el.focus()
-    el.select()
-    const ok = document.execCommand('copy')
-    host.removeChild(el)
-    return ok
-  } catch {
-    return false
-  }
 }
 
 function StepBar({ step }: { step: 2 | 3 }) {
@@ -325,13 +310,14 @@ function readPending(name: string): Pending | null {
   }
 }
 
-function Chat({ state, online, post, loadMore, loadingMore, getArtifact }: {
+function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenBrowserPreview }: {
   state: ClientState
   online: boolean
   post: Post
   loadMore: () => void
   loadingMore: boolean
   getArtifact: GetArtifact
+  onOpenBrowserPreview?: () => void
 }) {
   const storageKey = 'dao:pending:' + state.instanceId
   const [pending, setPending] = useState(() => readPending(storageKey))
@@ -413,6 +399,7 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact }: {
       loadMore={loadMore}
       post={post}
       getArtifact={getArtifact}
+      onOpenBrowserPreview={onOpenBrowserPreview}
     />}
     <div className="column compose-area">
       {!state.configured && <p className="notice">服务端已锁定模型配置且未提供 API Key，请联系管理员配置 <code>DEEPSEEK_API_KEY</code>。</p>}
@@ -477,238 +464,18 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact }: {
 }
 
 function App() {
-  const { state, phase, post, error, setError, loadMore, loadingMore, getArtifact, listSessions, listMemories, listVaultAndMcp, listSchedules, applyProvider } = useServer()
-  const dialog = useRef<HTMLDialogElement>(null)
-  const [dialogTab, setDialogTab] = useState<'overview' | 'providers' | 'memory' | 'connectors' | 'schedules'>('overview')
-  const [sessions, setSessions] = useState<SessionInfo[]>([])
-  const [memories, setMemories] = useState<MemoryItem[]>([])
-  const [secretsList, setSecretsList] = useState<SecretEntry[]>([])
-  const [grants, setGrants] = useState<LiveGrant[]>([])
-  const [mcpServers, setMcpServers] = useState<McpServerEntry[]>([])
-  const [browserStatus, setBrowserStatus] = useState<{ configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } | null>(null)
-  const [computerDevices, setComputerDevices] = useState<Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>>([])
-  const [schedules, setSchedules] = useState<ScheduleEntry[]>([])
-  const [newCode, setNewCode] = useState<{ code: string; connectUrl: string; expiresAt: number } | null>(null)
-  const [editingModel, setEditingModel] = useState(false)
+  const {
+    state, phase, post, error, setError, loadMore, loadingMore, getArtifact,
+    listSessions, listMemories, listVaultAndMcp, listSchedules, listAudit, applyProvider,
+  } = useServer()
+
+  const [activeView, setActiveView] = useState<ActiveView>('chat')
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>('approvals')
   const [browserModalOpen, setBrowserModalOpen] = useState(false)
-  const [copied, setCopied] = useState<'idle' | 'ok' | 'fail'>('idle')
-  // Multi-provider add form state
-  const [pName, setPName] = useState('')
-  const [pUrl, setPUrl] = useState('')
-  const [pModel, setPModel] = useState('')
-  const [pKey, setPKey] = useState('')
-  const [pRole, setPRole] = useState<ProviderRole>('fast')
-  const [pPriority, setPPriority] = useState(10)
-  // Manual memory form state
-  const [mSlug, setMSlug] = useState('')
-  const [mCat, setMCat] = useState<MemoryCategory>('user')
-  const [mContent, setMContent] = useState('')
-  // Secret vault form state
-  const [sName, setSName] = useState('')
-  const [sLevel, setSLevel] = useState<AccessLevel>('ask')
-  const [sValue, setSValue] = useState('')
-  const [sDesc, setSDesc] = useState('')
-  // MCP connector form state
-  const [mcpName, setMcpName] = useState('')
-  const [mcpTransport, setMcpTransport] = useState<McpTransport>('http')
-  const [mcpEndpoint, setMcpEndpoint] = useState('')
-  const [mcpArgs, setMcpArgs] = useState('')
-  const [mcpLevel, setMcpLevel] = useState<AccessLevel>('ask')
-  // Schedule form state
-  const [scName, setScName] = useState('')
-  const [scCron, setScCron] = useState('0 9 * * 1-5')
-  const [scGate, setScGate] = useState('')
-  const [scPrompt, setScPrompt] = useState('')
+  const [editingModel, setEditingModel] = useState(false)
+
   const offline = phase === 'offline'
-
-  async function openConnectionDialog() {
-    setNewCode(null)
-    setCopied('idle')
-    setDialogTab('overview')
-    dialog.current?.showModal()
-    setSessions(await listSessions())
-  }
-
-  async function refreshConnectors() {
-    const data = await listVaultAndMcp()
-    setSecretsList(data.secrets)
-    setGrants(data.grants)
-    setMcpServers(data.servers)
-    setBrowserStatus(data.browserStatus)
-    setComputerDevices(data.computerDevices)
-  }
-
-  async function switchDialogTab(tab: 'overview' | 'providers' | 'memory' | 'connectors' | 'schedules') {
-    setDialogTab(tab)
-    if (tab === 'overview') setSessions(await listSessions())
-    if (tab === 'memory') setMemories((await listMemories()).memories)
-    if (tab === 'connectors') await refreshConnectors()
-    if (tab === 'schedules') setSchedules(await listSchedules())
-  }
-
-  async function handleIssueCode() {
-    const res = await post<{ code: string; connectUrl: string; expiresAt: number }>('/pairing-codes', { label: 'add-device', ttlMinutes: 10 })
-    if (res.status === 'ok') {
-      setNewCode(res.data)
-      setCopied('idle')
-    }
-  }
-
-  async function handleRevoke(id: string) {
-    const res = await post(`/sessions/${id}/revoke`)
-    if (res.status === 'ok') setSessions(await listSessions())
-  }
-
-  async function handleToggleMode() {
-    if (!state || state.providerLocked) return
-    const next = state.executionMode === 'autonomous' ? 'confirm-writes' : 'autonomous'
-    const res = await post<{ ok: true; provider: ProviderStatus }>('/execution-mode', { mode: next })
-    if (res.status === 'ok') applyProvider(res.data.provider)
-  }
-
-  async function handleAddProvider(event: React.FormEvent) {
-    event.preventDefault()
-    if (!pUrl.trim() || !pModel.trim() || !pKey.trim()) return
-    const res = await post<{ ok: true; provider: ProviderStatus }>('/providers', {
-      name: pName.trim() || pModel.trim(),
-      baseUrl: pUrl.trim(),
-      model: pModel.trim(),
-      apiKey: pKey.trim(),
-      roles: [pRole],
-      priority: pPriority,
-    })
-    if (res.status === 'ok') {
-      applyProvider(res.data.provider)
-      setPName('')
-      setPUrl('')
-      setPModel('')
-      setPKey('')
-    }
-  }
-
-  async function handleRemoveProvider(id: string) {
-    const res = await post<{ ok: true; provider: ProviderStatus }>(`/providers/${encodeURIComponent(id)}/delete`)
-    if (res.status === 'ok') applyProvider(res.data.provider)
-  }
-
-  async function handleAddMemory(event: React.FormEvent) {
-    event.preventDefault()
-    if (!mSlug.trim() || !mContent.trim()) return
-    const res = await post('/memories', { slug: mSlug.trim(), category: mCat, content: mContent.trim() })
-    if (res.status === 'ok') {
-      setMSlug('')
-      setMContent('')
-      setMemories((await listMemories()).memories)
-    }
-  }
-
-  async function handleForgetMemory(slug: string) {
-    const res = await post(`/memories/${encodeURIComponent(slug)}/forget`)
-    if (res.status === 'ok') {
-      setMemories((await listMemories()).memories)
-    }
-  }
-
-  async function handleAddSecret(event: React.FormEvent) {
-    event.preventDefault()
-    if (!sName.trim() || !sValue.trim()) return
-    const res = await post('/secrets', { name: sName.trim(), level: sLevel, value: sValue, description: sDesc.trim() })
-    if (res.status === 'ok') {
-      setSName('')
-      setSValue('')
-      setSDesc('')
-      await refreshConnectors()
-    }
-  }
-
-  async function handleDeleteSecret(name: string) {
-    const res = await post(`/secrets/${encodeURIComponent(name)}/delete`)
-    if (res.status === 'ok') await refreshConnectors()
-  }
-
-  async function handleRevokeGrant(id: string) {
-    const res = await post(`/grants/${encodeURIComponent(id)}/revoke`)
-    if (res.status === 'ok') await refreshConnectors()
-  }
-
-  async function handleRevokeAllGrants() {
-    const res = await post('/grants/revoke-all')
-    if (res.status === 'ok') await refreshConnectors()
-  }
-
-  async function handleScrubBrowser() {
-    const res = await post('/browser/scrub')
-    if (res.status === 'ok') await refreshConnectors()
-  }
-
-  async function handleRevokeComputer(deviceId: string) {
-    const res = await post(`/devices/computer/${encodeURIComponent(deviceId)}/revoke`)
-    if (res.status === 'ok') await refreshConnectors()
-  }
-
-  async function handleAddMcp(event: React.FormEvent) {
-    event.preventDefault()
-    if (!mcpName.trim() || !mcpEndpoint.trim()) return
-    const payload = mcpTransport === 'stdio'
-      ? {
-          name: mcpName.trim(),
-          transport: 'stdio',
-          command: mcpEndpoint.trim(),
-          args: mcpArgs.trim() ? mcpArgs.trim().split(/\s+/) : [],
-          level: mcpLevel,
-        }
-      : {
-          name: mcpName.trim(),
-          transport: 'http',
-          url: mcpEndpoint.trim(),
-          level: mcpLevel,
-        }
-    const res = await post('/mcp', payload)
-    if (res.status === 'ok') {
-      setMcpName('')
-      setMcpEndpoint('')
-      setMcpArgs('')
-      await refreshConnectors()
-    }
-  }
-
-  async function handleReconnectMcp(id: string) {
-    const res = await post(`/mcp/${encodeURIComponent(id)}/reconnect`)
-    if (res.status === 'ok') await refreshConnectors()
-  }
-
-  async function handleDeleteMcp(id: string) {
-    const res = await post(`/mcp/${encodeURIComponent(id)}/delete`)
-    if (res.status === 'ok') await refreshConnectors()
-  }
-
-  async function handleAddSchedule(event: React.FormEvent) {
-    event.preventDefault()
-    if (!scName.trim() || !scCron.trim() || !scPrompt.trim()) return
-    const res = await post('/schedules', {
-      name: scName.trim(),
-      cronExpr: scCron.trim(),
-      gateCommand: scGate.trim() || null,
-      prompt: scPrompt.trim(),
-    })
-    if (res.status === 'ok') {
-      setScName('')
-      setScGate('')
-      setScPrompt('')
-      setSchedules(await listSchedules())
-    }
-  }
-
-  async function handleRunSchedule(id: string) {
-    const res = await post(`/schedules/${encodeURIComponent(id)}/run`)
-    if (res.status === 'ok') setSchedules(await listSchedules())
-  }
-
-  async function handleDeleteSchedule(id: string) {
-    const res = await post(`/schedules/${encodeURIComponent(id)}/delete`)
-    if (res.status === 'ok') setSchedules(await listSchedules())
-  }
-
   const needsModelSetup = !!state && !state.configured && !state.providerLocked
 
   useEffect(() => {
@@ -717,321 +484,250 @@ function App() {
     }
   }, [state])
 
+  // Auto-open right drawer to live remote browser whenever the Agent requests human takeover.
+  useEffect(() => {
+    if (state?.pendingTakeover && !browserModalOpen) {
+      setDrawerTab('browser')
+      setDrawerOpen(true)
+    }
+  }, [state?.pendingTakeover?.id, browserModalOpen])
+
+  const openDrawer = useCallback((tab: DrawerTab) => {
+    setBrowserModalOpen(false)
+    setDrawerTab(tab)
+    setDrawerOpen(true)
+  }, [])
+
+  const toggleDrawerTab = useCallback((tab: DrawerTab) => {
+    setBrowserModalOpen(false)
+    if (drawerOpen && drawerTab === tab && !state?.pendingTakeover) {
+      setDrawerOpen(false)
+    } else {
+      setDrawerTab(tab)
+      setDrawerOpen(true)
+    }
+  }, [drawerOpen, drawerTab, state?.pendingTakeover])
+
+  const navigate = useCallback((view: ActiveView) => {
+    setEditingModel(false)
+    setActiveView(view)
+  }, [])
+
+  // Pre-auth & first-run onboarding stay clean single-column without workspace chrome.
+  if (!state || needsModelSetup) {
+    return <>
+      <header>
+        <div className="brand"><img src="/dao.svg" width="33" height="33" alt="道" />Dao</div>
+      </header>
+      {state && needsModelSetup
+        ? <ModelSetup state={state} post={post} applyProvider={applyProvider} />
+        : phase === 'pair' ? <Pair post={post} />
+        : <main className="welcome" role="status">{offline ? '无法连接服务器，正在重试…' : '正在连接…'}</main>}
+      {error && <div className="toast" role="alert">{error}<button aria-label="关闭提示" onClick={() => setError('')}><X size={17} /></button></div>}
+    </>
+  }
+
   return <>
-    <header>
-      <div className="brand"><img src="/dao.svg" width="33" height="33" alt="道" />Dao</div>
-      {state && <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-        {state.browserConfigured && (
-          <button type="button" className="connection" onClick={() => setBrowserModalOpen(true)} title="查看或接管云端远程浏览器">
-            <Globe size={16} />远程浏览器
-          </button>
-        )}
-        <button className="connection" onClick={() => void openConnectionDialog()}>
-          {offline ? <><WifiOff size={16} />正在重连</> : <><ShieldCheck size={17} />已连接</>}<ChevronDown size={14} />
+    <div className="shell">
+      <nav className="rail" aria-label="主导航">
+        <button
+          type="button"
+          className="rail-brand"
+          onClick={() => navigate('chat')}
+          title="Dao 对话"
+          aria-label="Dao 主页"
+        >
+          <img src="/dao.svg" width="28" height="28" alt="道" />
         </button>
-      </div>}
-    </header>
-    {state ? (
-      needsModelSetup || editingModel
-        ? <ModelSetup state={state} post={post} applyProvider={applyProvider} onClose={editingModel ? () => setEditingModel(false) : undefined} />
-        : <Chat key={state.instanceId} state={state} online={!offline} post={post}
-          loadMore={loadMore} loadingMore={loadingMore} getArtifact={getArtifact} />
-    )
-      : phase === 'pair' ? <Pair post={post} />
-      : <main className="welcome" role="status">{offline ? '无法连接服务器，正在重试…' : '正在连接…'}</main>}
+
+        <div className="rail-group">
+          <button
+            type="button"
+            className={`rail-btn ${activeView === 'chat' && !editingModel ? 'active' : ''}`}
+            onClick={() => navigate('chat')}
+            title="对话"
+            aria-label="对话"
+          >
+            <MessageSquare size={19} />
+          </button>
+          <button
+            type="button"
+            className={`rail-btn ${(drawerOpen && drawerTab === 'browser') || browserModalOpen ? 'active' : ''}`}
+            onClick={() => toggleDrawerTab('browser')}
+            title={state.browserConfigured ? '远程浏览器' : '远程浏览器（未配置）'}
+            aria-label="远程浏览器"
+          >
+            <Globe size={19} />
+            {state.pendingTakeover && <span className="rail-dot warn" aria-hidden="true" />}
+          </button>
+          <button
+            type="button"
+            className={`rail-btn ${activeView === 'memory' && !editingModel ? 'active' : ''}`}
+            onClick={() => navigate('memory')}
+            title="长期记忆"
+            aria-label="长期记忆"
+          >
+            <Brain size={19} />
+          </button>
+          <button
+            type="button"
+            className={`rail-btn ${activeView === 'connectors' && !editingModel ? 'active' : ''}`}
+            onClick={() => navigate('connectors')}
+            title="连接与金库"
+            aria-label="连接与金库"
+          >
+            <Plug size={19} />
+          </button>
+          <button
+            type="button"
+            className={`rail-btn ${activeView === 'schedules' && !editingModel ? 'active' : ''}`}
+            onClick={() => navigate('schedules')}
+            title="定时巡检"
+            aria-label="定时巡检"
+          >
+            <Clock size={19} />
+          </button>
+        </div>
+
+        <div className="rail-bottom">
+          <button
+            type="button"
+            className={`rail-btn ${drawerOpen && drawerTab === 'approvals' ? 'active' : ''}`}
+            onClick={() => toggleDrawerTab('approvals')}
+            title="批准记录与授权"
+            aria-label="批准记录"
+          >
+            <ShieldCheck size={19} />
+          </button>
+          <button
+            type="button"
+            className={`rail-btn ${activeView === 'settings' || editingModel ? 'active' : ''}`}
+            onClick={() => navigate('settings')}
+            title="设置"
+            aria-label="设置"
+          >
+            <Settings size={19} />
+          </button>
+        </div>
+      </nav>
+
+      <div className="stage">
+        <div className="stage-header">
+          <div className="stage-title">
+            <strong>{editingModel ? '主模型配置' : VIEW_TITLES[activeView]}</strong>
+            {activeView === 'chat' && !editingModel && (
+              <span className="stage-pill">{state.model}</span>
+            )}
+          </div>
+          <div className="stage-actions">
+            {state.browserConfigured && (
+              <button
+                type="button"
+                className="stage-chip"
+                onClick={() => toggleDrawerTab('browser')}
+                title="侧栏展开/收起远程浏览器"
+              >
+                <Globe size={15} /><span>浏览器</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="connection"
+              onClick={() => navigate('settings')}
+              title="打开设置与设备管理"
+            >
+              {offline ? <><WifiOff size={15} />正在重连</> : <><ShieldCheck size={16} />已连接</>}
+            </button>
+            <button
+              type="button"
+              className={`drawer-toggle ${drawerOpen ? 'active' : ''}`}
+              onClick={() => {
+                if (drawerOpen && !state.pendingTakeover) setDrawerOpen(false)
+                else setDrawerOpen(true)
+              }}
+              aria-label={drawerOpen ? '收起右侧面板' : '展开右侧面板'}
+              title={drawerOpen ? '收起右侧面板' : '展开右侧面板（批准记录 / 远程浏览器 / 运行态）'}
+            >
+              <PanelRight size={17} />
+            </button>
+          </div>
+        </div>
+
+        <div className="stage-body">
+          {editingModel ? (
+            <ModelSetup
+              state={state}
+              post={post}
+              applyProvider={applyProvider}
+              onClose={() => setEditingModel(false)}
+            />
+          ) : activeView === 'chat' ? (
+            <Chat
+              key={state.instanceId}
+              state={state}
+              online={!offline}
+              post={post}
+              loadMore={loadMore}
+              loadingMore={loadingMore}
+              getArtifact={getArtifact}
+              onOpenBrowserPreview={state.browserConfigured ? () => openDrawer('browser') : undefined}
+            />
+          ) : activeView === 'memory' ? (
+            <MemoryView post={post} listMemories={listMemories} />
+          ) : activeView === 'connectors' ? (
+            <ConnectorsView post={post} listVaultAndMcp={listVaultAndMcp} />
+          ) : activeView === 'schedules' ? (
+            <SchedulesView post={post} listSchedules={listSchedules} />
+          ) : (
+            <SettingsPage
+              state={state}
+              post={post}
+              listSessions={listSessions}
+              listVaultAndMcp={listVaultAndMcp}
+              applyProvider={applyProvider}
+              onEditPrimaryModel={() => setEditingModel(true)}
+              onOpenBrowser={() => openDrawer('browser')}
+            />
+          )}
+        </div>
+      </div>
+
+      {drawerOpen && !browserModalOpen && (
+        <RightDrawer
+          state={state}
+          online={!offline}
+          tab={drawerTab}
+          onTabChange={setDrawerTab}
+          onClose={() => setDrawerOpen(false)}
+          onExpandBrowser={() => {
+            setDrawerOpen(false)
+            setBrowserModalOpen(true)
+          }}
+          onOpenSettings={() => navigate('settings')}
+          post={post}
+          listAudit={listAudit}
+          listVaultAndMcp={listVaultAndMcp}
+        />
+      )}
+    </div>
+
     {error && <div className="toast" role="alert">{error}<button aria-label="关闭提示" onClick={() => setError('')}><X size={17} /></button></div>}
-    {state?.pendingBlindInput && (
+    {state.pendingBlindInput && (
       <BlindInputModal key={state.pendingBlindInput.id} request={state.pendingBlindInput} post={post} />
     )}
-    {state && (state.pendingTakeover || browserModalOpen) && (
+    {browserModalOpen && (
       <RemoteBrowserModal
         takeover={state.pendingTakeover}
         post={post}
-        onClose={() => setBrowserModalOpen(false)}
+        onClose={() => {
+          setBrowserModalOpen(false)
+          if (state.pendingTakeover) {
+            setDrawerTab('browser')
+            setDrawerOpen(true)
+          }
+        }}
       />
     )}
-    <dialog ref={dialog} aria-label="连接与能力控制台">
-      <div className="dialog-title">控制台<button aria-label="关闭" onClick={() => dialog.current?.close()}><X size={20} /></button></div>
-      <div className="dialog-tabs" role="tablist">
-        <button type="button" role="tab" aria-selected={dialogTab === 'overview'}
-          className={dialogTab === 'overview' ? 'active' : ''} onClick={() => void switchDialogTab('overview')}>
-          <ShieldCheck size={14} />设备与安全
-        </button>
-        <button type="button" role="tab" aria-selected={dialogTab === 'providers'}
-          className={dialogTab === 'providers' ? 'active' : ''} onClick={() => void switchDialogTab('providers')}>
-          <Layers size={14} />多模型 ({state?.providers.length ?? 0})
-        </button>
-        <button type="button" role="tab" aria-selected={dialogTab === 'memory'}
-          className={dialogTab === 'memory' ? 'active' : ''} onClick={() => void switchDialogTab('memory')}>
-          <Brain size={14} />记忆
-        </button>
-        <button type="button" role="tab" aria-selected={dialogTab === 'connectors'}
-          className={dialogTab === 'connectors' ? 'active' : ''} onClick={() => void switchDialogTab('connectors')}>
-          <Plug size={14} />连接与金库
-        </button>
-        <button type="button" role="tab" aria-selected={dialogTab === 'schedules'}
-          className={dialogTab === 'schedules' ? 'active' : ''} onClick={() => void switchDialogTab('schedules')}>
-          <Clock size={14} />定时巡检
-        </button>
-      </div>
-
-      {dialogTab === 'overview' && <>
-        <dl>
-          <dt>服务器</dt><dd>{location.origin}</dd>
-          <dt>执行器</dt><dd>{state?.executor}</dd>
-          <dt>主模型</dt><dd>{state?.model}</dd>
-          <dt>密钥状态</dt><dd>{state?.configured ? (state.keyHint || '已配置') : '未配置'}</dd>
-          <dt>运行模式</dt><dd>{state?.executionMode === 'autonomous' ? '工位全自主（高危命令审批）' : '修改与命令均需审批'}</dd>
-          <dt>执行隔离</dt><dd>{state?.sandboxIsolated ? '独立 dao-sandbox 沙箱容器' : '受限工作区 + 进程防伪校验'}</dd>
-        </dl>
-        {state && !state.providerLocked && <div className="dialog-actions">
-          <button type="button" className="secondary" onClick={() => void handleToggleMode()}>
-            切换为{state.executionMode === 'autonomous' ? '写前逐次审批' : '工位全自主'}
-          </button>
-          <button type="button" className="secondary" onClick={() => {
-            dialog.current?.close()
-            setEditingModel(true)
-          }}><Settings2 size={15} />主模型配置</button>
-        </div>}
-        <div className="dialog-section">
-          <div className="dialog-subtitle">
-            <span>已配对设备 ({sessions.length})</span>
-            <button type="button" className="mini" onClick={() => void handleIssueCode()}><Plus size={14} />新设备连接串</button>
-          </div>
-          {newCode && <div className="code-banner">
-            <small>10 分钟内有效，用完即焚（可直接粘贴到桌面端）：</small>
-            <code>{newCode.connectUrl}</code>
-            <div className="code-actions">
-              <small>纯配对码：<code>{newCode.code}</code></small>
-              <button type="button" className="mini" onClick={async () => {
-                const ok = await copyTextSafe(newCode.connectUrl, dialog.current)
-                setCopied(ok ? 'ok' : 'fail')
-              }}><Copy size={13} />{copied === 'ok' ? '已复制' : copied === 'fail' ? '复制失败，请手动选中' : '复制连接串'}</button>
-            </div>
-          </div>}
-          <ul className="device-list">
-            {sessions.map(s => <li key={s.id}>
-              <div>
-                <strong>{s.deviceName}{s.current ? '（当前）' : ''}</strong>
-                <small>{s.authType} · {s.id}</small>
-              </div>
-              {!s.current && <button type="button" className="mini danger" onClick={() => void handleRevoke(s.id)}>
-                <Trash2 size={14} />吊销
-              </button>}
-            </li>)}
-          </ul>
-        </div>
-        <button className="logout" onClick={() => { dialog.current?.close(); void post('/logout') }}><LogOut size={16} />退出此设备</button>
-      </>}
-
-      {dialogTab === 'providers' && <div className="tab-pane">
-        <p className="tab-hint">支持按角色路由（主推理 / 快速压缩与子任务 / 视觉）及失败自动降级。</p>
-        <ul className="device-list">
-          {(state?.providers ?? []).map(p => <li key={p.id}>
-            <div>
-              <strong>{p.name} · <code>{p.model}</code></strong>
-              <small>{p.roles.join(' / ')} · 优先级 {p.priority} · {p.keyHint || '未设密钥'}</small>
-            </div>
-            {!state?.providerLocked && (state?.providers.length ?? 0) > 1 && (
-              <button type="button" className="mini danger" onClick={() => void handleRemoveProvider(p.id)}>
-                <Trash2 size={13} />删除
-              </button>
-            )}
-          </li>)}
-        </ul>
-        {!state?.providerLocked && <form className="inline-form" onSubmit={e => void handleAddProvider(e)}>
-          <div className="inline-grid">
-            <input placeholder="名称（如 备用快模型）" value={pName} onChange={e => setPName(e.target.value)} />
-            <select value={pRole} onChange={e => setPRole(e.target.value as ProviderRole)}>
-              <option value="primary">primary（主推理/备援）</option>
-              <option value="fast">fast（压缩/子任务）</option>
-              <option value="vision">vision（视觉）</option>
-            </select>
-          </div>
-          <input type="url" required placeholder="API Base URL（https://...）" value={pUrl} onChange={e => setPUrl(e.target.value)} />
-          <div className="inline-grid">
-            <input required placeholder="模型 ID" value={pModel} onChange={e => setPModel(e.target.value)} />
-            <input type="number" min={0} max={999} value={pPriority} onChange={e => setPPriority(Number(e.target.value))} title="优先级（数字越小越优先）" />
-          </div>
-          <input type="password" required placeholder="API Key" value={pKey} onChange={e => setPKey(e.target.value)} />
-          <button type="submit" className="primary full-btn"><Plus size={15} />添加模型源</button>
-        </form>}
-      </div>}
-
-      {dialogTab === 'memory' && <div className="tab-pane">
-        <p className="tab-hint">长期记忆随会话跨轮次持久保留，所有写入自动脱敏过滤密钥。</p>
-        <ul className="device-list">
-          {memories.length === 0 && <li><small>暂无结构化记忆条目，对话中可让 Dao 记住偏好，或在下方手动添加。</small></li>}
-          {memories.map(m => <li key={m.slug}>
-            <div>
-              <strong>[{m.category}] {m.slug}</strong>
-              <small>{m.content.slice(0, 90)}{m.content.length > 90 ? '…' : ''}</small>
-            </div>
-            <button type="button" className="mini danger" onClick={() => void handleForgetMemory(m.slug)}>
-              <Trash2 size={13} />遗忘
-            </button>
-          </li>)}
-        </ul>
-        <form className="inline-form" onSubmit={e => void handleAddMemory(e)}>
-          <div className="inline-grid">
-            <input required placeholder="标识 slug（如 code-style）" value={mSlug} onChange={e => setMSlug(e.target.value)} />
-            <select value={mCat} onChange={e => setMCat(e.target.value as MemoryCategory)}>
-              <option value="user">user（用户偏好）</option>
-              <option value="project">project（项目事实）</option>
-              <option value="decision">decision（关键决策）</option>
-              <option value="general">general（通用）</option>
-            </select>
-          </div>
-          <textarea rows={2} required placeholder="要长期记住的事实或偏好…" value={mContent} onChange={e => setMContent(e.target.value)} />
-          <button type="submit" className="primary full-btn"><Plus size={15} />保存长期记忆</button>
-        </form>
-      </div>}
-
-      {dialogTab === 'connectors' && <div className="tab-pane">
-        <div className="dialog-subtitle">
-          <span>云端浏览器 & 本机桌面控制</span>
-          {browserStatus?.configured && (
-            <button type="button" className="mini" onClick={() => void handleScrubBrowser()}>清空浏览器登录态</button>
-          )}
-        </div>
-        <ul className="device-list">
-          <li>
-            <div>
-              <strong>云端浏览器 (Browser Use)</strong>
-              <small>
-                {browserStatus?.configured
-                  ? `${browserStatus.connected ? '已连接 CDP' : '按需唤醒'} · 高敏站点计数 ${browserStatus.sensitiveOriginsCount}`
-                  : '未挂载（使用 compose.browser.yaml 或设置 DAO_BROWSER_WS_ENDPOINT 启用）'}
-              </small>
-            </div>
-          </li>
-          {computerDevices.length === 0 ? <li>
-            <div>
-              <strong>本机桌面控制 (Computer Use · cua-driver)</strong>
-              <small>暂无已授权的 Desktop 设备（需在桌面端菜单手动开启限时授权，服务端不可远程静默开启）</small>
-            </div>
-          </li> : computerDevices.map(dev => <li key={dev.id}>
-            <div>
-              <strong>{dev.deviceName} ({dev.platform}) · {dev.granted ? '已授权' : '已关闭'}</strong>
-              <small>{dev.granted && dev.expiresAt ? `授权至 ${new Date(dev.expiresAt).toLocaleTimeString('zh-CN')}` : '默认安全关闭'}</small>
-            </div>
-            {dev.granted && (
-              <button type="button" className="mini danger" onClick={() => void handleRevokeComputer(dev.id)}>急停</button>
-            )}
-          </li>)}
-        </ul>
-
-        <div className="dialog-subtitle">
-          <span><ShieldAlert size={13} /> 生效中授权 ({grants.length})</span>
-          {grants.length > 0 && (
-            <button type="button" className="mini danger" onClick={() => void handleRevokeAllGrants()}>一键急停全部</button>
-          )}
-        </div>
-        <ul className="device-list">
-          {grants.length === 0 && <li><small>当前无生效中的限时授权租约。</small></li>}
-          {grants.map(g => <li key={g.id}>
-            <div>
-              <strong>[{g.kind}] {g.target}</strong>
-              <small>过期时间：{new Date(g.expiresAt).toLocaleTimeString('zh-CN')}</small>
-            </div>
-            <button type="button" className="mini danger" onClick={() => void handleRevokeGrant(g.id)}>撤销</button>
-          </li>)}
-        </ul>
-
-        <div className="dialog-subtitle"><span>凭证金库（credential:// 句柄）</span></div>
-        <ul className="device-list">
-          {secretsList.length === 0 && <li><small>暂无已托管凭证，支持 auto / ask / never 三级策略。</small></li>}
-          {secretsList.map(s => <li key={s.name}>
-            <div>
-              <strong><code>credential://{s.name}</code> · [{s.level}]</strong>
-              <small>{s.keyHint}{s.description ? ` · ${s.description}` : ''}</small>
-            </div>
-            <button type="button" className="mini danger" onClick={() => void handleDeleteSecret(s.name)}><Trash2 size={13} /></button>
-          </li>)}
-        </ul>
-        <form className="inline-form" onSubmit={e => void handleAddSecret(e)}>
-          <div className="inline-grid">
-            <input required placeholder="凭证名（如 github_token）" value={sName} onChange={e => setSName(e.target.value)} />
-            <select value={sLevel} onChange={e => setSLevel(e.target.value as AccessLevel)}>
-              <option value="ask">ask（需逐次审批+15m租约）</option>
-              <option value="auto">auto（出站边界自动注入）</option>
-              <option value="never">never（硬拒绝调用）</option>
-            </select>
-          </div>
-          <div className="inline-grid">
-            <input type="password" required placeholder="凭证密文值" value={sValue} onChange={e => setSValue(e.target.value)} />
-            <input placeholder="备注说明（可选）" value={sDesc} onChange={e => setSDesc(e.target.value)} />
-          </div>
-          <button type="submit" className="secondary full-btn"><Plus size={14} />存入凭证金库</button>
-        </form>
-
-        <div className="dialog-subtitle"><span>MCP 连接器 ({mcpServers.length})</span></div>
-        <ul className="device-list">
-          {mcpServers.length === 0 && <li><small>暂无 MCP Server（支持 Stdio 与 Streamable HTTP）。</small></li>}
-          {mcpServers.map(m => <li key={m.id}>
-            <div>
-              <strong>{m.name} · [{m.level}] · {m.connected ? `已连 (${m.tools.length} 工具)` : '未连接'}</strong>
-              <small>{m.transport === 'http' ? m.url : `${m.command} ${(m.args ?? []).join(' ')}`}{m.lastError ? ` · 错误: ${m.lastError}` : ''}</small>
-            </div>
-            <div style={{ display: 'flex', gap: 4 }}>
-              <button type="button" className="mini" onClick={() => void handleReconnectMcp(m.id)} title="重连"><RefreshCw size={12} /></button>
-              <button type="button" className="mini danger" onClick={() => void handleDeleteMcp(m.id)} title="删除"><Trash2 size={12} /></button>
-            </div>
-          </li>)}
-        </ul>
-        <form className="inline-form" onSubmit={e => void handleAddMcp(e)}>
-          <div className="inline-grid">
-            <input required placeholder="连接器名称（如 feishu）" value={mcpName} onChange={e => setMcpName(e.target.value)} />
-            <select value={mcpTransport} onChange={e => setMcpTransport(e.target.value as McpTransport)}>
-              <option value="http">Streamable HTTP</option>
-              <option value="stdio">本地 Stdio 命令</option>
-            </select>
-          </div>
-          <input required placeholder={mcpTransport === 'http' ? 'https://.../mcp' : '命令路径（如 npx / node）'}
-            value={mcpEndpoint} onChange={e => setMcpEndpoint(e.target.value)} />
-          <div className="inline-grid">
-            {mcpTransport === 'stdio'
-              ? <input placeholder="参数（空格分隔）" value={mcpArgs} onChange={e => setMcpArgs(e.target.value)} />
-              : <span style={{ fontSize: 12, color: 'var(--muted)', alignSelf: 'center' }}>权限分级</span>}
-            <select value={mcpLevel} onChange={e => setMcpLevel(e.target.value as AccessLevel)}>
-              <option value="ask">ask（需审批）</option>
-              <option value="auto">auto（自动）</option>
-              <option value="never">never（禁用）</option>
-            </select>
-          </div>
-          <button type="submit" className="primary full-btn"><Plus size={14} />添加并连接 MCP</button>
-        </form>
-      </div>}
-
-      {dialogTab === 'schedules' && <div className="tab-pane">
-        <p className="tab-hint">标准 5 段 Cron 调度。填写「Cheap Gate 检测命令」后，仅在命令输出非空或返回非 0 时才唤醒模型（无变化 0 Token 消耗）。</p>
-        <ul className="device-list">
-          {schedules.length === 0 && <li><small>暂无定时巡检任务。</small></li>}
-          {schedules.map(sc => <li key={sc.id}>
-            <div>
-              <strong>{sc.name} · <code>{sc.cronExpr}</code></strong>
-              <small>
-                {sc.lastStatus === 'gate_skipped' ? '上次跳过（0 Token）' : sc.lastStatus ? `上次：${sc.lastStatus}` : '尚未运行'}
-                {sc.gateCommand ? ` · Gate: ${sc.gateCommand.slice(0, 40)}` : ''}
-              </small>
-            </div>
-            <div style={{ display: 'flex', gap: 4 }}>
-              <button type="button" className="mini" onClick={() => void handleRunSchedule(sc.id)} title="立即试跑"><Play size={12} /></button>
-              <button type="button" className="mini danger" onClick={() => void handleDeleteSchedule(sc.id)} title="删除"><Trash2 size={12} /></button>
-            </div>
-          </li>)}
-        </ul>
-        <form className="inline-form" onSubmit={e => void handleAddSchedule(e)}>
-          <div className="inline-grid">
-            <input required placeholder="任务名称（如 每日仓库巡检）" value={scName} onChange={e => setScName(e.target.value)} />
-            <input required placeholder="Cron（如 0 9 * * 1-5）" value={scCron} onChange={e => setScCron(e.target.value)} />
-          </div>
-          <input placeholder="Cheap Gate 命令（可选，例如 git status --porcelain）" value={scGate} onChange={e => setScGate(e.target.value)} />
-          <textarea rows={2} required placeholder="触发后发送给 Dao 的任务指令…" value={scPrompt} onChange={e => setScPrompt(e.target.value)} />
-          <button type="submit" className="primary full-btn"><Plus size={14} />保存定时任务</button>
-        </form>
-      </div>}
-    </dialog>
   </>
 }
 

@@ -3,11 +3,13 @@ import type {
   Approval,
   ApprovalDecision,
   ArtifactPayload,
+  AuditEvent,
   BlindInputRequest,
   BrowserTakeoverRequest,
   CompactionRecord,
   ExecutionMode,
   Job,
+  JobMediaArtifact,
   JobsPage,
   JobStatus,
   JobUsage,
@@ -238,6 +240,25 @@ export function useServer() {
           return {
             ...current,
             jobs: current.jobs.with(index, { ...target, usage }),
+          }
+        })
+      })
+
+      events.addEventListener('job.artifact', event => {
+        alive(event)
+        const { jobId, artifact } = JSON.parse((event as MessageEvent).data) as {
+          jobId: string; artifact: JobMediaArtifact
+        }
+        setState(current => {
+          if (!current) return current
+          const index = current.jobs.findIndex(item => item.id === jobId)
+          if (index < 0) return current
+          const target = current.jobs[index]!
+          const existing = target.mediaArtifacts ?? []
+          if (existing.some(a => a.id === artifact.id)) return current
+          return {
+            ...current,
+            jobs: current.jobs.with(index, { ...target, mediaArtifacts: [...existing, artifact] }),
           }
         })
       })
@@ -474,6 +495,21 @@ export function useServer() {
     }
   }, [])
 
+  const listAudit = useCallback(async (limit = 60): Promise<AuditEvent[]> => {
+    try {
+      const response = await fetch(`/api/audit?limit=${limit}`, {
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok) return []
+      const payload = await response.json() as { events: AuditEvent[] }
+      return payload.events
+    } catch {
+      return []
+    }
+  }, [])
+
   const applyProvider = useCallback((p: ProviderStatus) => {
     setState(current => current ? {
       ...current,
@@ -489,7 +525,7 @@ export function useServer() {
     } : current)
   }, [])
 
-  return { state, phase, error, setError, post, loadMore, loadingMore, getArtifact, listSessions, listMemories, listVaultAndMcp, listSchedules, applyProvider }
+  return { state, phase, error, setError, post, loadMore, loadingMore, getArtifact, listSessions, listMemories, listVaultAndMcp, listSchedules, listAudit, applyProvider }
 }
 
 export type Post = ReturnType<typeof useServer>['post']

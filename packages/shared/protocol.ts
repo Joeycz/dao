@@ -116,6 +116,13 @@ export type JobUsage = {
   durationMs: number
 }
 
+export type JobMediaArtifact = {
+  id: string
+  mimeType: string
+  createdAt: number
+  label?: string
+}
+
 export type Job = {
   seq: number
   id: string
@@ -127,6 +134,7 @@ export type Job = {
   createdAt: number
   updatedAt: number
   approvals: Approval[]
+  mediaArtifacts?: JobMediaArtifact[]
   usage?: JobUsage | null
 }
 
@@ -264,6 +272,7 @@ export type StreamEventPayload =
   | { type: 'job.tool'; data: { jobId: string; activity: ToolActivity } }
   | { type: 'job.steered'; data: { jobId: string; note: string; at: number } }
   | { type: 'job.usage'; data: { jobId: string; usage: JobUsage } }
+  | { type: 'job.artifact'; data: { jobId: string; artifact: JobMediaArtifact } }
   | { type: 'job.status'; data: { jobId: string; status: JobStatus; error: string | null; updatedAt: number } }
   | { type: 'approval.created'; data: Approval }
   | { type: 'approval.decided'; data: { jobId: string; approvalId: string; decision: ApprovalDecision; decidedAt: number } }

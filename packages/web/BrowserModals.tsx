@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  ArrowLeft, ArrowRight, Check, Eye, EyeOff, Globe, Lock, RefreshCw, ShieldAlert, Trash2, X,
+  ArrowLeft, ArrowRight, Check, Eye, EyeOff, Globe, Lock, Maximize2, Minimize2, RefreshCw, ShieldAlert, Trash2, X,
 } from 'lucide-react'
 import type { BlindInputRequest, BrowserTakeoverRequest } from '../shared/protocol.ts'
 import type { Post } from './client.ts'
@@ -131,10 +131,13 @@ export function BlindInputModal({ request, post }: {
   </div>
 }
 
-export function RemoteBrowserModal({ takeover, post, onClose }: {
+export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, expanded, onFinished }: {
   takeover: BrowserTakeoverRequest | null
   post: Post
-  onClose: () => void
+  compact?: boolean
+  expanded?: boolean
+  onExpandToggle?: () => void
+  onFinished?: () => void
 }) {
   const [frameSrc, setFrameSrc] = useState<string>('')
   const [frameSize, setFrameSize] = useState({ width: 1280, height: 800 })
@@ -179,7 +182,6 @@ export function RemoteBrowserModal({ takeover, post, onClose }: {
     const rect = img.getBoundingClientRect()
     const natW = img.naturalWidth || frameSize.width || 1280
     const natH = img.naturalHeight || frameSize.height || 800
-    // Compute exact rendered content rectangle even if aspect-ratio letterboxing ever occurs.
     const boxRatio = rect.width / Math.max(1, rect.height)
     const imgRatio = natW / Math.max(1, natH)
     let drawW = rect.width
@@ -215,103 +217,126 @@ export function RemoteBrowserModal({ takeover, post, onClose }: {
       note: note.trim() || undefined,
     })
     setBusy(false)
-    onClose()
+    onFinished?.()
   }
 
+  return <div className={`live-browser-wrap ${compact ? 'compact' : ''}`}>
+    <div className="live-browser-status">
+      <span className={`live-dot ${streamStatus}`} />
+      <span>{streamStatus === 'live' ? '实时连接' : streamStatus === 'error' ? '连接异常' : '正在连接远程浏览器…'}</span>
+      <span className="live-title" title={title}>{title}</span>
+      {onExpandToggle && (
+        <button type="button" className="mini" onClick={onExpandToggle} title={expanded ? '回到侧边栏' : '全屏放大'}>
+          {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+        </button>
+      )}
+    </div>
+
+    {takeover && <div className="takeover-banner">
+      <strong>Dao 请求人工协助：</strong>{takeover.reason}
+      <small>此处的点击与输入直接发往远程浏览器，不进入模型对话上下文。</small>
+    </div>}
+
+    <form className="browser-nav" onSubmit={e => {
+      e.preventDefault()
+      if (urlBar.trim()) void sendInput({ kind: 'nav', action: 'goto', url: /^https?:\/\//i.test(urlBar) ? urlBar.trim() : `https://${urlBar.trim()}` })
+    }}>
+      <button type="button" className="mini" onClick={() => void sendInput({ kind: 'nav', action: 'back' })} title="后退"><ArrowLeft size={14} /></button>
+      <button type="button" className="mini" onClick={() => void sendInput({ kind: 'nav', action: 'forward' })} title="前进"><ArrowRight size={14} /></button>
+      <button type="button" className="mini" onClick={() => void sendInput({ kind: 'nav', action: 'reload' })} title="刷新"><RefreshCw size={14} /></button>
+      <input value={urlBar} onChange={e => setUrlBar(e.target.value)} placeholder="https://..." aria-label="远程浏览器地址栏" />
+      <button type="submit" className="mini">前往</button>
+      <button type="button" className="mini danger" onClick={() => void post('/browser/scrub')} title="立即清空 Cookies 与存储">
+        <Trash2 size={13} />
+      </button>
+    </form>
+
+    <div
+      className="browser-stage"
+      tabIndex={0}
+      onKeyDown={e => {
+        if (['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+          e.preventDefault()
+          void sendInput({ kind: 'key', action: 'press', key: e.key })
+        }
+      }}
+    >
+      {frameSrc ? (
+        <img
+          ref={imgRef}
+          src={frameSrc}
+          alt={title}
+          draggable={false}
+          onClick={e => {
+            const pt = toViewportCoords(e)
+            void sendInput({ kind: 'mouse', action: 'click', x: pt.x, y: pt.y, button: 'left' })
+          }}
+          onWheel={e => {
+            const pt = toViewportCoords(e)
+            void sendInput({ kind: 'mouse', action: 'wheel', x: pt.x, y: pt.y, deltaX: e.deltaX, deltaY: e.deltaY })
+          }}
+        />
+      ) : (
+        <div className="stage-placeholder">
+          {streamStatus === 'error' ? '无法连接远程浏览器，请确认 dao-browser 容器已启动。' : '正在加载远程浏览器实时画面…'}
+        </div>
+      )}
+    </div>
+
+    <form className="browser-ime" onSubmit={e => {
+      e.preventDefault()
+      if (!textInput) return
+      void sendInput({ kind: 'text', text: textInput })
+      setTextInput('')
+    }}>
+      <input
+        value={textInput}
+        onChange={e => setTextInput(e.target.value)}
+        placeholder="中文/密码安全输入栏（先点击上方输入框聚焦再发送）"
+      />
+      <button type="submit" className="mini">输入</button>
+      <button type="button" className="mini" onClick={() => void sendInput({ kind: 'key', action: 'press', key: 'Enter' })}>回车</button>
+    </form>
+
+    {takeover && <div className="takeover-footer">
+      <label className="checkbox-row" style={{ margin: 0 }}>
+        <input type="checkbox" checked={retainLogin} onChange={e => setRetainLogin(e.target.checked)} />
+        保留登录态 30 分钟
+      </label>
+      <input
+        style={{ flex: 1, minWidth: 140, border: '1px solid var(--line)', borderRadius: 8, padding: '6px 10px', fontSize: 13 }}
+        placeholder="可选：交接备注"
+        value={note}
+        onChange={e => setNote(e.target.value)}
+      />
+      <button type="button" className="secondary" disabled={busy} onClick={() => void handleFinishTakeover(false)}>取消</button>
+      <button type="button" className="primary" disabled={busy} onClick={() => void handleFinishTakeover(true)}>
+        <Check size={15} />交还给 Dao 继续
+      </button>
+    </div>}
+  </div>
+}
+
+export function RemoteBrowserModal({ takeover, post, onClose }: {
+  takeover: BrowserTakeoverRequest | null
+  post: Post
+  onClose: () => void
+}) {
   return <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="远程浏览器实时接管">
     <div className="modal-card browser-modal">
       <div className="dialog-title">
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
           <Globe size={18} />{takeover ? '接管远程浏览器' : '远程云端浏览器实时视图'}
-          <small style={{ fontWeight: 400, color: 'var(--muted)', fontSize: 12 }}>
-            {streamStatus === 'live' ? '● 实时连接' : streamStatus === 'error' ? '● 连接异常' : '连接中…'}
-          </small>
         </span>
         {!takeover && <button type="button" aria-label="关闭" onClick={onClose}><X size={19} /></button>}
       </div>
-
-      {takeover && <div className="takeover-banner">
-        <strong>Dao 请求人工协助：</strong>{takeover.reason}
-        <small>你在此处的所有点击与输入直接发往远程浏览器，不进入模型对话上下文。</small>
-      </div>}
-
-      <form className="browser-nav" onSubmit={e => {
-        e.preventDefault()
-        if (urlBar.trim()) void sendInput({ kind: 'nav', action: 'goto', url: /^https?:\/\//i.test(urlBar) ? urlBar.trim() : `https://${urlBar.trim()}` })
-      }}>
-        <button type="button" className="mini" onClick={() => void sendInput({ kind: 'nav', action: 'back' })} title="后退"><ArrowLeft size={14} /></button>
-        <button type="button" className="mini" onClick={() => void sendInput({ kind: 'nav', action: 'forward' })} title="前进"><ArrowRight size={14} /></button>
-        <button type="button" className="mini" onClick={() => void sendInput({ kind: 'nav', action: 'reload' })} title="刷新"><RefreshCw size={14} /></button>
-        <input value={urlBar} onChange={e => setUrlBar(e.target.value)} placeholder="https://..." aria-label="远程浏览器地址栏" />
-        <button type="submit" className="mini">前往</button>
-        <button type="button" className="mini danger" onClick={() => void post('/browser/scrub')} title="立即清空 Cookies 与存储">
-          <Trash2 size={13} />清痕
-        </button>
-      </form>
-
-      <div
-        className="browser-stage"
-        tabIndex={0}
-        onKeyDown={e => {
-          if (['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
-            e.preventDefault()
-            void sendInput({ kind: 'key', action: 'press', key: e.key })
-          }
-        }}
-      >
-        {frameSrc ? (
-          <img
-            ref={imgRef}
-            src={frameSrc}
-            alt={title}
-            draggable={false}
-            onClick={e => {
-              const pt = toViewportCoords(e)
-              void sendInput({ kind: 'mouse', action: 'click', x: pt.x, y: pt.y, button: 'left' })
-            }}
-            onWheel={e => {
-              const pt = toViewportCoords(e)
-              void sendInput({ kind: 'mouse', action: 'wheel', x: pt.x, y: pt.y, deltaX: e.deltaX, deltaY: e.deltaY })
-            }}
-          />
-        ) : (
-          <div className="stage-placeholder">
-            {streamStatus === 'error' ? '无法连接远程浏览器画面，请确认 dao-browser 容器已启动。' : '正在加载远程浏览器实时画面…'}
-          </div>
-        )}
-      </div>
-
-      <form className="browser-ime" onSubmit={e => {
-        e.preventDefault()
-        if (!textInput) return
-        void sendInput({ kind: 'text', text: textInput })
-        setTextInput('')
-      }}>
-        <input
-          value={textInput}
-          onChange={e => setTextInput(e.target.value)}
-          placeholder="中文/密码安全输入栏（先点击上方输入框聚焦，再点输入发送，支持中文输入法且不进上下文）"
-        />
-        <button type="submit" className="mini">输入</button>
-        <button type="button" className="mini" onClick={() => void sendInput({ kind: 'key', action: 'press', key: 'Enter' })}>回车</button>
-      </form>
-
-      {takeover && <div className="takeover-footer">
-        <label className="checkbox-row" style={{ margin: 0 }}>
-          <input type="checkbox" checked={retainLogin} onChange={e => setRetainLogin(e.target.checked)} />
-          保留登录态 30 分钟
-        </label>
-        <input
-          style={{ flex: 1, minWidth: 160, border: '1px solid var(--line)', borderRadius: 8, padding: '6px 10px', fontSize: 13 }}
-          placeholder="可选：给 Dao 的交接备注（如：已扫码登录）"
-          value={note}
-          onChange={e => setNote(e.target.value)}
-        />
-        <button type="button" className="secondary" disabled={busy} onClick={() => void handleFinishTakeover(false)}>取消</button>
-        <button type="button" className="primary" disabled={busy} onClick={() => void handleFinishTakeover(true)}>
-          <Check size={15} />交还给 Dao 继续
-        </button>
-      </div>}
+      <LiveBrowserViewport
+        takeover={takeover}
+        post={post}
+        expanded
+        onExpandToggle={!takeover ? onClose : undefined}
+        onFinished={onClose}
+      />
     </div>
   </div>
 }
