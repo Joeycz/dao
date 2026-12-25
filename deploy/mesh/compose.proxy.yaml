@@ -1,0 +1,13 @@
+# 国内云主机 / 前置反代（Nginx / Caddy / 自有证书）模式覆盖文件：
+# 用法：DAO_MESH_TLS=proxy ./deploy/mesh/mesh.sh up mesh.example.com
+services:
+  headscale:
+    environment:
+      HEADSCALE_SERVER_URL: https://${DAO_MESH_HOST:?Set DAO_MESH_HOST}
+      HEADSCALE_TLS_LETSENCRYPT_HOSTNAME: ""
+    volumes:
+      - ./headscale/config.proxy.yaml:/etc/headscale/config.yaml:ro
+      - ./headscale/policy.hujson:/etc/headscale/policy.hujson:ro
+    ports: !override
+      - "127.0.0.1:${DAO_HEADSCALE_HTTP_PORT:-8080}:8080"
+      - "3478:3478/udp"

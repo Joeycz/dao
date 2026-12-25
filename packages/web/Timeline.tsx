@@ -1,8 +1,8 @@
-import { memo, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, Check, CircleStop, ShieldQuestion, X } from 'lucide-react'
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { ArrowDown, Check, CircleStop, FileText, History, ShieldQuestion, X } from 'lucide-react'
 import Markdown from 'react-markdown'
 import type { Approval, Job } from '../shared/protocol.ts'
-import type { Post } from './client.ts'
+import { requestId, type GetArtifact, type Post } from './client.ts'
 
 const statusLabels = {
   queued: '排队中', running: '正在处理', waiting: '等待确认',
@@ -20,20 +20,61 @@ const Reply = memo(function Reply({ text }: { text: string }) {
   </div>
 })
 
-function Permission({ item, waiting, post }: { item: Approval, waiting: boolean, post: Post }) {
+function Permission({ item, waiting, post, getArtifact }: {
+  item: Approval
+  waiting: boolean
+  post: Post
+  getArtifact: GetArtifact
+}) {
   const [busy, setBusy] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+  const [content, setContent] = useState<string | null>(null)
+  const [loadingArtifact, setLoadingArtifact] = useState(false)
+  const decisionKeyRef = useRef<{ decision: 'allow' | 'deny'; key: string } | null>(null)
+
+  const pending = waiting && !item.decision
+  const result = item.decision === 'allow'
+    ? '已允许'
+    : item.decision === 'deny'
+      ? '已拒绝'
+      : item.decision === 'expired'
+        ? '已超时'
+        : '已失效'
+
+  useEffect(() => {
+    if (!expanded || !item.artifactId || content !== null || loadingArtifact) return
+    let cancelled = false
+    setLoadingArtifact(true)
+    void getArtifact(item.artifactId).then(artifact => {
+      if (cancelled) return
+      setContent(artifact ? artifact.content : '无法加载完整预览内容')
+      setLoadingArtifact(false)
+    })
+    return () => { cancelled = true }
+  }, [expanded, item.artifactId, content, loadingArtifact, getArtifact])
+
   const decide = async (decision: 'allow' | 'deny') => {
     setBusy(true)
-    await post('/approvals/' + item.id, { decision })
+    if (!decisionKeyRef.current || decisionKeyRef.current.decision !== decision) {
+      decisionKeyRef.current = { decision, key: requestId() }
+    }
+    await post(
+      '/approvals/' + item.id,
+      { decision, actionHash: item.actionHash },
+      decisionKeyRef.current.key,
+    )
     setBusy(false)
   }
-  const pending = waiting && !item.decision
-  const action = item.tool === 'write' ? '写入' : '编辑'
-  const result = item.decision === 'allow' ? '已允许' : item.decision === 'deny' ? '已拒绝' : '已失效'
+
   return <details className="permission" open={pending}>
-    <summary><ShieldQuestion size={17} />{pending ? '请求' : result + ' · '}{action}文件 <bdi>{item.path}</bdi></summary>
-    <p>写入后的完整内容</p>
-    <pre dir="ltr">{item.preview}</pre>
+    <summary><ShieldQuestion size={17} />{pending ? '请求 · ' : result + ' · '}<bdi>{item.title}</bdi></summary>
+    <p className="summary-line">{item.summary}</p>
+    {item.artifactId && <div className="artifact-box">
+      <button type="button" className="artifact-toggle" onClick={() => setExpanded(v => !v)}>
+        <FileText size={15} />{expanded ? '收起完整内容' : '查看完整内容'}
+      </button>
+      {expanded && <pre dir="ltr">{loadingArtifact ? '加载预览中…' : content}</pre>}
+    </div>}
     {pending && <div className="choices">
       <button disabled={busy} onClick={() => decide('deny')}><X size={15} />拒绝</button>
       <button className="primary" disabled={busy} onClick={() => decide('allow')}><Check size={15} />允许一次</button>
@@ -45,12 +86,14 @@ const time = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 })
 
-const Turn = memo(function Turn({ job, post }: { job: Job, post: Post }) {
+const Turn = memo(function Turn({ job, post, getArtifact }: { job: Job; post: Post; getArtifact: GetArtifact }) {
   const [busy, setBusy] = useState(false)
+  const cancelKeyRef = useRef<string | null>(null)
   const active = ['queued', 'running', 'waiting'].includes(job.status)
   const cancel = async () => {
     setBusy(true)
-    await post('/jobs/' + job.id + '/cancel')
+    cancelKeyRef.current ??= requestId()
+    await post('/jobs/' + job.id + '/cancel', {}, cancelKeyRef.current)
     setBusy(false)
   }
   return <article>
@@ -63,12 +106,21 @@ const Turn = memo(function Turn({ job, post }: { job: Job, post: Post }) {
       {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
     </div>
     {job.output && <Reply text={job.output} />}
-    {job.approvals.map(item => <Permission key={item.id} item={item} waiting={job.status === 'waiting'} post={post} />)}
+    {job.approvals.map(item =>
+      <Permission key={item.id} item={item} waiting={job.status === 'waiting'} post={post} getArtifact={getArtifact} />,
+    )}
     {job.error && <p role="alert">{job.error}</p>}
   </article>
 })
 
-export function Timeline({ jobs, post }: { jobs: Job[], post: Post }) {
+export function Timeline({ jobs, hasMore, loadingMore, loadMore, post, getArtifact }: {
+  jobs: Job[]
+  hasMore: boolean
+  loadingMore: boolean
+  loadMore: () => void
+  post: Post
+  getArtifact: GetArtifact
+}) {
   const scroll = useRef<HTMLDivElement>(null)
   const [paused, setPaused] = useState(false)
   useLayoutEffect(() => {
@@ -81,7 +133,12 @@ export function Timeline({ jobs, post }: { jobs: Job[], post: Post }) {
       setPaused(el.scrollHeight - el.scrollTop - el.clientHeight > 60)
     }}>
       <div className="column" role="log" aria-label="对话">
-        {jobs.map(job => <Turn key={job.id} job={job} post={post} />)}
+        {hasMore && <div className="load-more">
+          <button disabled={loadingMore} onClick={loadMore}>
+            <History size={15} />{loadingMore ? '加载中…' : '加载更早对话'}
+          </button>
+        </div>}
+        {jobs.map(job => <Turn key={job.id} job={job} post={post} getArtifact={getArtifact} />)}
       </div>
     </div>
     {paused && <button className="latest" onClick={() => setPaused(false)}><ArrowDown size={16} />回到最新</button>}

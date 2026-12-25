@@ -35,7 +35,7 @@ fi
 if [[ $mode == docker ]]; then
   docker compose up --build --wait
   echo '道 · http://127.0.0.1:5370'
-  if [[ -t 1 ]]; then docker compose exec -T dao cat /data/pairing-key; fi
+  if [[ -t 1 ]]; then docker compose exec -T dao node packages/server/main.ts pair docker-init 30; fi
 else
   npm ci --ignore-scripts --no-audit --no-fund
   npm run build

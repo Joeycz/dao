@@ -1,43 +1,173 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
-import { join, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { resolve } from 'node:path'
 import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
 import serveStatic from '@fastify/static'
 import { z } from 'zod'
-import type { Snapshot } from '../shared/protocol.ts'
+import type { JobsPage } from '../shared/protocol.ts'
+import { AuthError, createAuthService, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS } from './auth.ts'
 import type { Config } from './config.ts'
-import type { runPi } from './pi.ts'
-import { RequestError, timeline } from './timeline.ts'
+import { listAuditEvents, openDatabase } from './db.ts'
+import { createPiAdapter } from './executors/pi.ts'
+import type { ExecutorAdapter } from './executors/types.ts'
+import { createMemoryStore } from './memory.ts'
+import { createAuditNotificationSink, type NotificationSink } from './notify.ts'
+import { createTimeline, RequestError, type NumberedStreamEvent } from './timeline.ts'
 
-const hash = (value: string) => createHash('sha256').update(value).digest()
-const sessionSeconds = 30 * 86400
-const sessionName = 'dao_session'
 const ok = { ok: true }
+const SSE_DRAIN_TIMEOUT_MS = 5_000
+const SSE_HEARTBEAT_MS = 20_000
 
-export function createApp(config: Config, run: typeof runPi) {
+interface StreamClient {
+  stream: ServerResponse
+  sessionId: string
+  expiresAt: number
+  backlog: NumberedStreamEvent[]
+  draining: boolean
+  drainTimer?: NodeJS.Timeout
+  heartbeat: NodeJS.Timeout
+  closed: boolean
+}
+
+export interface CreateAppOptions {
+  executor?: ExecutorAdapter
+  notify?: NotificationSink
+  rateLimit?: {
+    rateWindowMs?: number
+    maxAttemptsPerWindow?: number
+    baseLockoutMs?: number
+  }
+}
+
+export function createApp(config: Config, options: CreateAppOptions = {}) {
   const app = Fastify({ bodyLimit: 128 * 1024, exposeHeadRoutes: false })
-  const { origin, socket, token, model, apiKey, dataDir } = config
-  const db = new DatabaseSync(join(dataDir, 'dao.db'))
-  db.exec(`
-    PRAGMA locking_mode=EXCLUSIVE;
-    PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, expires INTEGER NOT NULL);
-  `)
-  const sessionId = (value: string) => hash(token + value).toString('hex')
-  const sessionExpiry = db.prepare('SELECT expires FROM sessions WHERE id = ?')
-  const streams = new Map<ServerResponse, { id: string; expires: number }>()
-  const queue = timeline(db, config, run, job => {
-    if (!streams.size) return
-    const event = 'event: job\ndata: ' + JSON.stringify(job) + '\n\n'
-    for (const [stream, session] of streams) {
-      if (session.expires <= Date.now() || stream.writableNeedDrain) stream.end()
-      else stream.write(event)
-    }
+  const { origin, socket, model, apiKey, dataDir, ownerLogin } = config
+
+  const db = openDatabase(dataDir)
+  const auth = createAuthService(db, dataDir, options.rateLimit)
+  const memory = createMemoryStore(db, dataDir, apiKey ? [apiKey] : [])
+  const notify = options.notify ?? createAuditNotificationSink(db)
+  const executor = options.executor ?? createPiAdapter({
+    dataDir,
+    apiKey,
+    baseUrl: config.baseUrl,
+    model: config.model,
+    compactThresholdBytes: config.compactThresholdBytes,
+    retryDelaysMs: config.retryDelaysMs,
+    orgPolicy: config.orgPolicy,
+    memory,
   })
-  const instanceId = hash('instance:' + token).toString('hex')
-  const snapshot = (): Snapshot => ({ instanceId, model, configured: !!apiKey, jobs: queue.all() })
+
+  const clients = new Set<StreamClient>()
+
+  function formatSse(event: NumberedStreamEvent): string {
+    return `id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`
+  }
+
+  function closeClient(client: StreamClient) {
+    if (client.closed) return
+    client.closed = true
+    clearInterval(client.heartbeat)
+    if (client.drainTimer) clearTimeout(client.drainTimer)
+    clients.delete(client)
+    try {
+      client.stream.end()
+    } catch {
+      // Ignore socket errors on teardown.
+    }
+  }
+
+  function pushToClient(client: StreamClient, event: NumberedStreamEvent) {
+    if (client.closed) return
+    if (client.expiresAt <= Date.now()) return closeClient(client)
+
+    // Coalesce consecutive job.delta events while waiting for slow-client drain.
+    if (client.draining || client.stream.writableNeedDrain) {
+      const prev = client.backlog.at(-1)
+      if (
+        prev && prev.type === 'job.delta' && event.type === 'job.delta'
+        && (prev.data as { jobId: string }).jobId === (event.data as { jobId: string }).jobId
+      ) {
+        const prevData = prev.data as { jobId: string; delta: string; updatedAt: number }
+        const nextData = event.data as { jobId: string; delta: string; updatedAt: number }
+        prev.id = event.id
+        prev.data = { jobId: prevData.jobId, delta: prevData.delta + nextData.delta, updatedAt: nextData.updatedAt }
+      } else {
+        client.backlog.push(event)
+        if (client.backlog.length > 200) {
+          return closeClient(client)
+        }
+      }
+      if (!client.draining) {
+        client.draining = true
+        client.drainTimer = setTimeout(() => closeClient(client), SSE_DRAIN_TIMEOUT_MS)
+        client.drainTimer.unref?.()
+        client.stream.once('drain', () => {
+          if (client.closed) return
+          if (client.drainTimer) {
+            clearTimeout(client.drainTimer)
+            client.drainTimer = undefined
+          }
+          client.draining = false
+          while (client.backlog.length && !client.closed) {
+            const next = client.backlog.shift()!
+            const canContinue = client.stream.write(formatSse(next))
+            if (!canContinue) {
+              client.draining = true
+              client.drainTimer = setTimeout(() => closeClient(client), SSE_DRAIN_TIMEOUT_MS)
+              client.drainTimer.unref?.()
+              return
+            }
+          }
+        })
+      }
+      return
+    }
+
+    const canContinue = client.stream.write(formatSse(event))
+    if (!canContinue) {
+      client.draining = true
+      client.drainTimer = setTimeout(() => closeClient(client), SSE_DRAIN_TIMEOUT_MS)
+      client.drainTimer.unref?.()
+      client.stream.once('drain', () => {
+        if (client.closed) return
+        if (client.drainTimer) {
+          clearTimeout(client.drainTimer)
+          client.drainTimer = undefined
+        }
+        client.draining = false
+        while (client.backlog.length && !client.closed) {
+          const next = client.backlog.shift()!
+          if (!client.stream.write(formatSse(next))) break
+        }
+      })
+    }
+  }
+
+  function closeSessionStreams(sessionId: string) {
+    for (const client of Array.from(clients)) {
+      if (client.sessionId === sessionId) closeClient(client)
+    }
+  }
+
+  const timeline = createTimeline({
+    db,
+    config,
+    executor,
+    memory,
+    notify,
+    onEvent(event) {
+      for (const client of Array.from(clients)) {
+        pushToClient(client, event)
+      }
+    },
+  })
+
+  function extractToken(req: { headers: Record<string, string | string[] | undefined>; cookies: Record<string, string | undefined> }): string | undefined {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : ''
+    if (authHeader.startsWith('Bearer ')) return authHeader.slice(7).trim()
+    return req.cookies[SESSION_COOKIE_NAME]
+  }
 
   app.register(cookie)
   app.addHook('onRequest', async (req, reply) => {
@@ -49,7 +179,7 @@ export function createApp(config: Config, run: typeof runPi) {
     })
     const h = req.headers
     const validHost = socket
-      ? h.host === 'localhost' && h['x-forwarded-host'] === origin.host && h['tailscale-user-login'] === 'owner@dao.invalid'
+      ? h.host === 'localhost' && h['x-forwarded-host'] === origin.host && h['tailscale-user-login'] === ownerLogin
       : h.host === origin.host && !h['tailscale-user-login'] && !h['x-forwarded-host']
     if (!validHost || (h.origin !== undefined && h.origin !== origin.origin)) {
       throw new RequestError(403, '访问来源未获授权')
@@ -59,41 +189,131 @@ export function createApp(config: Config, run: typeof runPi) {
       if (!z.uuidv4().safeParse(h['idempotency-key']).success) throw new RequestError(400, '缺少有效的请求标识')
     }
   })
+
   app.setErrorHandler((error, _req, reply) => {
-    if (error instanceof RequestError) return reply.code(error.statusCode).send({ error: error.message })
+    if (error instanceof RequestError || error instanceof AuthError) {
+      return reply.code(error.statusCode).send({ error: error.message })
+    }
     if (error instanceof z.ZodError) return reply.code(400).send({ error: '请求参数无效' })
     const code = (error as { statusCode?: number }).statusCode ?? 500
     return reply.code(code).send({ error: code < 500 ? '请求格式无效' : '服务端操作失败' })
   })
 
   app.post('/api/pair', async (req, reply) => {
-    const body = z.object({ token: z.string() }).parse(req.body)
-    if (!timingSafeEqual(hash(body.token), hash(token))) throw new RequestError(401, '配对密钥错误')
-    const value = randomBytes(32).toString('base64url')
-    db.prepare('DELETE FROM sessions WHERE expires <= ?').run(Date.now())
-    db.prepare('INSERT INTO sessions VALUES (?, ?)').run(sessionId(value), Date.now() + sessionSeconds * 1000)
-    reply.setCookie(sessionName, value, {
-      httpOnly: true, sameSite: 'strict', secure: origin.protocol === 'https:', path: '/api', maxAge: sessionSeconds,
+    const body = z.object({
+      token: z.string().trim().min(1),
+      deviceName: z.string().trim().max(64).optional(),
+      mode: z.enum(['cookie', 'bearer']).optional(),
+    }).parse(req.body)
+
+    const callerKey = String(req.headers['tailscale-user-login'] || req.ip || 'local')
+    const mode = body.mode ?? 'cookie'
+    const paired = auth.pair({
+      code: body.token,
+      callerKey,
+      deviceName: body.deviceName,
+      authType: mode,
     })
-    return ok
+
+    if (mode === 'bearer') {
+      return { ok: true, sessionId: paired.sessionId.slice(0, 12), accessToken: paired.rawToken, expiresAt: paired.expiresAt }
+    }
+    reply.setCookie(SESSION_COOKIE_NAME, paired.rawToken, {
+      httpOnly: true,
+      sameSite: 'strict',
+      secure: origin.protocol === 'https:',
+      path: '/api',
+      maxAge: SESSION_TTL_SECONDS,
+    })
+    return { ok: true, sessionId: paired.sessionId.slice(0, 12) }
   })
 
   app.register(async api => {
+    const reqSessions = new WeakMap<object, { id: string; expiresAt: number; authType: 'cookie' | 'bearer'; deviceName: string }>()
+
     api.addHook('onRequest', async req => {
-      const id = sessionId(req.cookies[sessionName] ?? '')
-      if (!(Number(sessionExpiry.get(id)?.expires) > Date.now())) throw new RequestError(401, '请先配对')
+      const session = auth.authenticate(extractToken(req))
+      if (!session) throw new RequestError(401, '请先配对')
+      reqSessions.set(req, session)
     })
+
     api.post('/logout', async (req, reply) => {
-      const id = sessionId(req.cookies[sessionName]!)
-      db.prepare('DELETE FROM sessions WHERE id = ?').run(id)
-      for (const [stream, session] of streams) if (session.id === id) stream.end()
-      reply.clearCookie(sessionName, { path: '/api' })
+      const session = reqSessions.get(req)!
+      auth.revokeSession(session.id, session.deviceName)
+      closeSessionStreams(session.id)
+      reply.clearCookie(SESSION_COOKIE_NAME, { path: '/api' })
       return ok
     })
-    api.get('/state', async () => snapshot())
+
+    api.get('/sessions', async req => {
+      const session = reqSessions.get(req)!
+      return { sessions: auth.listSessions(session.id) }
+    })
+
+    api.post('/sessions/:id/revoke', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().regex(/^[a-f0-9]{12,64}$/) }).parse(req.params)
+      const revokedFullId = auth.revokeSession(id, session.deviceName)
+      if (!revokedFullId) throw new RequestError(404, '设备会话不存在或已失效')
+      closeSessionStreams(revokedFullId)
+      return ok
+    })
+
+    api.post('/pairing-codes', async req => {
+      const body = z.object({
+        label: z.string().trim().min(1).max(64).optional(),
+        ttlMinutes: z.number().int().min(1).max(60).optional(),
+      }).parse(req.body ?? {})
+      const issued = auth.issuePairingCode(body.label ?? 'web-invite', (body.ttlMinutes ?? 10) * 60 * 1000)
+      return issued
+    })
+
+    api.get('/jobs', async req => {
+      const query = z.object({
+        before: z.coerce.number().int().positive().optional(),
+        limit: z.coerce.number().int().min(1).max(100).optional(),
+      }).parse(req.query)
+      const paged = timeline.page({ before: query.before, limit: query.limit })
+      const response: JobsPage = {
+        instanceId: auth.instanceId,
+        executor: executor.displayName,
+        model,
+        configured: !!apiKey,
+        lastEventId: timeline.lastEventId(),
+        hasMore: paged.hasMore,
+        nextBefore: paged.nextBefore,
+        jobs: paged.jobs,
+      }
+      return response
+    })
+
+    api.get('/artifacts/:id', async req => {
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      const artifact = timeline.getArtifact(id)
+      if (!artifact) throw new RequestError(404, '产物不存在')
+      return artifact
+    })
+
+    api.get('/audit', async req => {
+      const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(200).optional() }).parse(req.query)
+      return { events: listAuditEvents(db, limit ?? 50) }
+    })
+
     api.get('/events', async (req, reply) => {
-      const id = sessionId(req.cookies[sessionName]!)
-      const expires = Number(sessionExpiry.get(id)?.expires)
+      const session = reqSessions.get(req)!
+      const query = z.object({ after: z.coerce.number().int().min(0).optional() }).parse(req.query)
+      const headerLastId = typeof req.headers['last-event-id'] === 'string' && /^\d+$/.test(req.headers['last-event-id'])
+        ? Number(req.headers['last-event-id'])
+        : undefined
+      const afterId = headerLastId ?? query.after
+
+      // Enforce per-session SSE connection cap by closing the oldest stream.
+      const existingForSession = Array.from(clients).filter(c => c.sessionId === session.id)
+      while (existingForSession.length >= config.maxSsePerSession) {
+        const oldest = existingForSession.shift()!
+        closeClient(oldest)
+      }
+
       reply.hijack()
       const stream = reply.raw
       stream.writeHead(200, {
@@ -101,38 +321,84 @@ export function createApp(config: Config, run: typeof runPi) {
         'Cache-Control': 'no-cache, no-store, no-transform',
         'X-Accel-Buffering': 'no',
       })
-      stream.write('data: ' + JSON.stringify(snapshot()) + '\n\n')
-      streams.set(stream, { id, expires })
-      const heartbeat = setInterval(() => {
-        if (expires <= Date.now() || stream.writableNeedDrain) stream.end()
-        else stream.write('event: ping\ndata: {}\n\n')
-      }, 20_000)
-      stream.on('close', () => {
-        clearInterval(heartbeat)
-        streams.delete(stream)
-      })
+
+      const client: StreamClient = {
+        stream,
+        sessionId: session.id,
+        expiresAt: session.expiresAt,
+        backlog: [],
+        draining: false,
+        closed: false,
+        heartbeat: setInterval(() => {
+          if (client.closed) return
+          if (client.expiresAt <= Date.now()) return closeClient(client)
+          if (!client.draining && !stream.writableNeedDrain) {
+            stream.write('event: ping\ndata: {}\n\n')
+          }
+        }, SSE_HEARTBEAT_MS),
+      }
+      client.heartbeat.unref?.()
+      clients.add(client)
+      stream.on('close', () => closeClient(client))
+
+      const currentEventId = timeline.lastEventId()
+      if (afterId !== undefined) {
+        const missed = timeline.eventsSince(afterId)
+        if (missed === null) {
+          stream.write(`id: ${currentEventId}\nevent: resync\ndata: ${JSON.stringify({ lastEventId: currentEventId })}\n\n`)
+          return
+        }
+        for (const ev of missed) {
+          pushToClient(client, ev)
+        }
+      }
+      stream.write(`id: ${currentEventId}\nevent: ready\ndata: ${JSON.stringify({ lastEventId: currentEventId })}\n\n`)
     })
+
     api.post('/jobs', async req => {
-      const { prompt } = z.object({ prompt: z.string().trim().min(1).max(16000) }).parse(req.body)
-      queue.enqueue(req.headers['idempotency-key'] as string, prompt)
-      return ok
+      const key = req.headers['idempotency-key'] as string
+      const body = z.object({ prompt: z.string().trim().min(1).max(16000) }).parse(req.body)
+      const result = timeline.runIdempotent('jobs:create', key, body, () => {
+        const job = timeline.enqueue(key, body.prompt)
+        return { ok: true, id: job.id }
+      })
+      return result.body
     })
+
     api.post('/jobs/:id/cancel', async req => {
-      queue.cancel(z.object({ id: z.uuidv4() }).parse(req.params).id)
-      return ok
+      const session = reqSessions.get(req)!
+      const key = req.headers['idempotency-key'] as string
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      const result = timeline.runIdempotent(`jobs:cancel:${id}`, key, { id }, () => {
+        timeline.cancel(id, session.deviceName)
+        return ok
+      })
+      return result.body
     })
+
     api.post('/approvals/:id', async req => {
-      const { decision } = z.object({ decision: z.enum(['allow', 'deny']) }).parse(req.body)
-      queue.decide(z.object({ id: z.uuidv4() }).parse(req.params).id, decision)
-      return ok
+      const session = reqSessions.get(req)!
+      const key = req.headers['idempotency-key'] as string
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      const body = z.object({
+        decision: z.enum(['allow', 'deny']),
+        actionHash: z.string().regex(/^[a-f0-9]{64}$/),
+      }).parse(req.body)
+      const result = timeline.runIdempotent(`approvals:decide:${id}`, key, { id, ...body }, () => {
+        timeline.decide(id, body.decision, body.actionHash, session.deviceName)
+        return ok
+      })
+      return result.body
     })
   }, { prefix: '/api' })
+
   app.register(serveStatic, { root: resolve(import.meta.dirname, '../web/dist') })
-  app.addHook('onListen', async () => queue.start())
+  app.addHook('onListen', async () => timeline.start())
   app.addHook('preClose', async () => {
-    for (const stream of streams.keys()) stream.end()
-    await queue.stop()
+    for (const client of Array.from(clients)) closeClient(client)
+    await timeline.stop()
   })
   app.addHook('onClose', async () => db.close())
-  return app
+
+  return Object.assign(app, { dao: { auth, db, memory, timeline } })
 }

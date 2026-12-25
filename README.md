@@ -34,12 +34,13 @@
 
 ## 当前进展
 
-**`Phase 1 (v0.1)` — 基础骨架已落地，v2 架构重构方案已定稿**
+**`v0.1.0 (Phase 1 完成)` — Pi + Web + Desktop 纯私网瘦客户端 + 零信任私网完整首版**
 
-- ✅ 竞品与标杆工程深度调研（Meta Muse / Dreamshift / OpenClaw / Letta / OpenHands / `zhi`）
-- ✅ v2 架构、安全边界与分阶段改造方案定稿（含交互式架构图 `docs/architecture-diagram.html`）
-- ✅ Phase 1 初始骨架：`packages/server`（Fastify 5 + Node 24 `node:sqlite` + Pi SDK）、`packages/web`（React 19）、`packages/desktop`（Electron 瘦客户端）、`deploy/mesh`（Headscale + tailscaled）、基础安全与 Web 回归测试
-- 🚧 下一步：按 [03-tech-stack-and-phased-roadmap.md](docs/03-tech-stack-and-phased-roadmap.md) 执行 Batch 1 → Batch 3 的 v2 健壮性/可扩展性/安全性重构
+- ✅ **存储与增量同步**：SQLite WAL（支持在线热备）+ `PRAGMA user_version` 迁移 + 8 张规范化表；`/api/jobs` 游标分页 + `/api/artifacts/:id` 预览懒加载 + 增量 SSE（`job.delta` / `Last-Event-ID` / 单会话连接上限 / 温和背压）
+- ✅ **配对与多端鉴权**：永久 `instance_id`、内部 `session_secret` 与短期一次性配对码三权解耦；`/api/pair` 令牌桶限流；Cookie + `Authorization: Bearer` 双鉴权与单设备吊销；`DAO_OWNER_LOGIN` 参数化
+- ✅ **执行器与可靠性**：`ExecutorAdapter` 抽象 + `PiAdapter`（DeepSeek）生产加固：90s 静默看门狗、24h 审批 TTL、5s 优雅停机、有界退避重试、脱敏 stderr 诊断、写盘 Checkpoint 防脑裂、75% 水位 Pre-Compaction Memory Flush（`MEMORY.md` + FTS5）
+- ✅ **零信任私网与瘦客户端**：共享 GID 1001 + `0660` Socket 彻底移除 `CAP_DAC_OVERRIDE`；`deploy/mesh` 全容器加固 + 国内反代模式（`DAO_MESH_TLS=proxy`）；Electron Desktop 纯私网瘦客户端（可配置私网 URL，修复 `data:` 拦截）
+- ✅ **自动化验证**：14 项覆盖安全边界、健壮性与前端端到端的回归测试全部通过
 
 ---
 
@@ -54,6 +55,8 @@
 cp .env.example .env
 # 在 .env 中填入 DEEPSEEK_API_KEY
 ./install.sh server
+# 生成新设备一次性配对码（默认 10 分钟有效，用完即焚）
+node packages/server/main.ts pair
 ```
 
 ### Docker 单机启动
@@ -63,9 +66,15 @@ cp .env.example .env
 
 ### 自建 Headscale 零信任私网部署
 ```bash
+# 公网 443 自动签发证书模式
 ./deploy/mesh/mesh.sh up mesh.example.com
+
+# 国内云主机无 443 / 前置 Nginx·Caddy 反代模式
+DAO_MESH_TLS=proxy ./deploy/mesh/mesh.sh up mesh.example.com
+
+# 邀请设备入网 & 签发 10 分钟一次性应用配对码
 ./deploy/mesh/mesh.sh invite
-./deploy/mesh/mesh.sh key
+./deploy/mesh/mesh.sh pair
 ```
 
 ### 运行检查与测试

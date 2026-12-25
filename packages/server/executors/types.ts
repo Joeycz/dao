@@ -1,0 +1,45 @@
+import { createHash } from 'node:crypto'
+import type { ActionKind } from '../../shared/protocol.ts'
+
+export interface ActionRequest {
+  kind: ActionKind
+  title: string
+  target: string
+  summary: string
+  artifactContent?: string
+  artifactMimeType?: string
+  actionHash: string
+}
+
+export interface ExecutorHooks {
+  signal: AbortSignal
+  onText: (delta: string) => void
+  onActivity: () => void
+  approve: (request: ActionRequest) => Promise<boolean>
+  onCheckpoint: (note: string) => void
+}
+
+export interface ExecutorRunInput {
+  jobId: string
+  prompt: string
+}
+
+export interface ExecutorAdapter {
+  readonly id: string
+  readonly displayName: string
+  run(input: ExecutorRunInput, hooks: ExecutorHooks): Promise<void>
+}
+
+export function computeActionHash(parts: { kind: ActionKind; target: string; content: string }): string {
+  return createHash('sha256')
+    .update(JSON.stringify([parts.kind, parts.target, parts.content]))
+    .digest('hex')
+}
+
+export function buildContentSummary(content: string): string {
+  const bytes = Buffer.byteLength(content, 'utf8')
+  const lines = content === '' ? 0 : content.split('\n').length
+  const firstLine = content.replace(/\s+/g, ' ').trim().slice(0, 180)
+  const preview = firstLine ? `预览：${firstLine}${content.length > 180 ? '…' : ''}` : '空文件'
+  return `${lines} 行 · ${bytes} B · ${preview}`.slice(0, 512)
+}

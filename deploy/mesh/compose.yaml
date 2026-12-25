@@ -6,6 +6,8 @@ services:
     command: serve
     restart: unless-stopped
     read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     environment:
       HEADSCALE_SERVER_URL: https://${DAO_MESH_HOST:?Set DAO_MESH_HOST}
       HEADSCALE_TLS_LETSENCRYPT_HOSTNAME: ${DAO_MESH_HOST}
@@ -27,13 +29,20 @@ services:
   dao:
     build: ../..
     restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     environment:
       - DEEPSEEK_API_KEY
       - DAO_MODEL
       - DAO_BASE_URL
+      - DAO_OWNER_LOGIN
+      - DAO_SILENCE_TIMEOUT_MS
+      - DAO_APPROVAL_TTL_MS
       - DAO_HOME=/data
       - DAO_SOCKET=/data/run/http.sock
-      - DAO_ORIGIN=http://dao.mesh.internal
+      - DAO_ORIGIN=${DAO_ORIGIN:-http://dao.mesh.internal}
     volumes:
       - data:/data
       - socket:/data/run
@@ -54,8 +63,8 @@ services:
       - --statedir=/var/lib/tailscale
       - --no-logs-no-support
     cap_drop: [ALL]
-    # 代理只需连接 UID 1000 的 0600 Unix socket，不挂载应用数据卷。
-    cap_add: [DAC_OVERRIDE]
+    # Shared GID 1001 accesses 0660 Unix socket cleanly without CAP_DAC_OVERRIDE.
+    group_add: ["1001"]
     security_opt: [no-new-privileges:true]
     volumes:
       - node:/var/lib/tailscale

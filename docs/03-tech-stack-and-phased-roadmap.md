@@ -64,24 +64,24 @@ dao/
 
 ## 3. 分阶段交付路线图
 
-### Phase 1 — v0.1 稳固内核闭环（当前阶段：Pi + Web + Desktop 私网瘦客户端）
+### Phase 1 — v0.1 稳固内核闭环（已完成：Pi + Web + Desktop 私网瘦客户端）
 
-按三大改造批次推进，每批次配套自动化测试全绿：
+按三大改造批次推进，全部核心能力与回归测试均已落地通过：
 
-- **Batch 1 · 存储、鉴权与同步内核重构（解全部 P0 健壮性与 P1 配对安全问题）**
-  - [ ] 拆分 SQLite 核心表 + `PRAGMA user_version` 迁移，移除 `locking_mode=EXCLUSIVE`；
-  - [ ] 拆分 `instance_id`、`session_secret` 与短期一次性配对码；`/api/pair` 加限流；`sessions` 支持 Cookie/Bearer 与单设备吊销；
-  - [ ] 改造 `/api/jobs` 分页 + `/api/artifacts/:id` 懒加载 + 增量 SSE（`job.delta` / `Last-Event-ID` / 连接上限 / 温和背压）；
-  - [ ] 统一 `idempotency_keys` 覆盖 `/jobs`、`/approvals/:id`、`/cancel`，审批提交强校验 `actionHash`。
-- **Batch 2 · 执行器抽象、Pi 生产加固与记忆闭环**
-  - [ ] 抽离 `ExecutorAdapter` 与通用 `ActionRequest` / `Approval` 协议；
-  - [ ] `timeline` 补齐 90s 静默看门狗、24h 审批 TTL 与 5s 优雅停机超时；
-  - [ ] `PiAdapter` 补齐有界指数退避重试、服务端脱敏 `stderr` 诊断日志、工具写盘后 Checkpoint 防脑裂、以及水位触发的 Pre-Compaction Memory Flush（`MEMORY.md` + FTS5）。
-- **Batch 3 · 私网加固与 Desktop 瘦客户端落地**
-  - [ ] `deploy/mesh/compose.yaml` 全容器加固，用共享 GID + `0660` Socket 彻底移除 `gateway` 的 `CAP_DAC_OVERRIDE`；
-  - [ ] `mesh.sh` 增加短期一次性 `pair` 命令，Headscale 兼容国内反代/自有证书模式；`DAO_OWNER_LOGIN` 参数化；
-  - [ ] `packages/desktop/main.cjs` 改为私网瘦客户端优先（支持自定义私网地址与配置持久化，修复 `data:` URL 拦截 Bug）；
-  - [ ] 端到端跑通 `Docker / Mesh + Pi + Web + Desktop`，完成边界单测与安全回归测试。
+- **Batch 1 · 存储、鉴权与同步内核重构（已完成）**
+  - [x] 拆分 SQLite 核心表 + `PRAGMA user_version` 迁移，移除 `locking_mode=EXCLUSIVE` 支持在线热备；
+  - [x] 拆分 `instance_id`、`session_secret` 与短期一次性配对码；`/api/pair` 加限流；`sessions` 支持 Cookie/Bearer 与单设备吊销；
+  - [x] 改造 `/api/jobs` 分页 + `/api/artifacts/:id` 懒加载 + 增量 SSE（`job.delta` / `Last-Event-ID` / 连接上限 / 温和背压）；
+  - [x] 统一 `idempotency_keys` 覆盖 `/jobs`、`/approvals/:id`、`/cancel`，审批提交强校验 `actionHash`。
+- **Batch 2 · 执行器抽象、Pi 生产加固与记忆闭环（已完成）**
+  - [x] 抽离 `ExecutorAdapter` 与通用 `ActionRequest` / `Approval` 协议；
+  - [x] `timeline` 补齐 90s 静默看门狗、24h 审批 TTL 与 5s 优雅停机超时；
+  - [x] `PiAdapter` 补齐有界指数退避重试、服务端脱敏 `stderr` 诊断日志、工具写盘后 Checkpoint 防脑裂、以及水位触发的 Pre-Compaction Memory Flush（`MEMORY.md` + FTS5）。
+- **Batch 3 · 私网加固与 Desktop 瘦客户端落地（已完成）**
+  - [x] `deploy/mesh/compose.yaml` 全容器加固，用共享 GID 1001 + `0660` Socket 彻底移除 `gateway` 的 `CAP_DAC_OVERRIDE`；
+  - [x] `mesh.sh` 增加短期一次性 `pair`、`sessions`、`revoke-session` 命令，Headscale 兼容国内反代/自有证书模式（`compose.proxy.yaml`）；`DAO_OWNER_LOGIN` 参数化；
+  - [x] `packages/desktop/main.cjs` 改为私网瘦客户端优先（支持自定义私网地址与配置持久化，修复 `data:` URL 拦截 Bug）；
+  - [x] 完成 14 项核心安全、健壮性与端到端回归测试（`npm run check && npm test` 全绿）。
 
 ### Phase 2 — v0.2 物理沙箱拆分、真实工具生态、DSH 与移动端（iOS / Android / 鸿蒙）
 

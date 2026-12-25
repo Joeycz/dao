@@ -1,5 +1,13 @@
-import { useCallback, useEffect, useState } from 'react'
-import type { Job, Snapshot } from '../shared/protocol.ts'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type {
+  Approval,
+  ApprovalDecision,
+  ArtifactPayload,
+  Job,
+  JobsPage,
+  JobStatus,
+  SessionInfo,
+} from '../shared/protocol.ts'
 
 // Private HTTP origins may not expose crypto.randomUUID().
 export function requestId() {
@@ -12,13 +20,38 @@ export function requestId() {
 
 const headers = { 'X-Dao-Client': 'web' }
 
+export interface ClientState {
+  instanceId: string
+  executor: string
+  model: string
+  configured: boolean
+  hasMore: boolean
+  nextBefore: number | null
+  jobs: Job[]
+}
+
+export type PostResult<T = unknown> =
+  | { status: 'ok'; data: T }
+  | { status: 'failed' }
+  | { status: 'offline' }
+
+function upsertJob(list: Job[], job: Job): Job[] {
+  const index = list.findIndex(item => item.id === job.id)
+  return index < 0 ? [...list, job] : list.with(index, job)
+}
+
 export function useServer() {
-  const [state, setState] = useState<Snapshot>()
+  const [state, setState] = useState<ClientState>()
   const [phase, setPhase] = useState<'connecting' | 'pair' | 'online' | 'offline'>('connecting')
   const [error, setError] = useState('')
   const [revision, refresh] = useState(0)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const lastEventIdRef = useRef(0)
+  const artifactCache = useRef(new Map<string, ArtifactPayload>())
 
   function unpair() {
+    artifactCache.current.clear()
+    lastEventIdRef.current = 0
     setState(undefined)
     setPhase('pair')
   }
@@ -37,40 +70,135 @@ export function useServer() {
       retry = window.setTimeout(() => refresh(v => v + 1), 3000)
     }
 
-    function alive() {
+    function alive(event?: Event) {
+      if (event instanceof MessageEvent && event.lastEventId && /^\d+$/.test(event.lastEventId)) {
+        lastEventIdRef.current = Math.max(lastEventIdRef.current, Number(event.lastEventId))
+      }
       clearTimeout(heartbeat)
       heartbeat = window.setTimeout(reconnect, 50_000)
     }
 
-    async function connect() {
+    async function loadInitial(): Promise<JobsPage | null> {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
-      const response = await fetch('/api/state', { headers, signal, cache: 'no-store' })
-      if (response.status === 401) return unpair()
+      const response = await fetch('/api/jobs?limit=30', { headers, signal, cache: 'no-store' })
+      if (response.status === 401) {
+        unpair()
+        return null
+      }
       if (!response.ok) {
-        setError((await response.json()).error)
-        return reconnect()
+        setError((await response.json()).error || '加载失败')
+        reconnect()
+        return null
       }
-      const initial = await response.json()
-      if (controller.signal.aborted) return
-      setState(initial)
+      return await response.json() as JobsPage
+    }
+
+    async function connect() {
+      const page = await loadInitial()
+      if (!page || controller.signal.aborted) return
+      lastEventIdRef.current = page.lastEventId
+      setState({
+        instanceId: page.instanceId,
+        executor: page.executor,
+        model: page.model,
+        configured: page.configured,
+        hasMore: page.hasMore,
+        nextBefore: page.nextBefore,
+        jobs: page.jobs,
+      })
       setPhase('online')
-      events = new EventSource('/api/events')
+
+      events = new EventSource(`/api/events?after=${lastEventIdRef.current}`)
       heartbeat = window.setTimeout(reconnect, 15_000)
-      events.addEventListener('ping', alive)
-      events.onmessage = event => {
-        alive()
-        setState(JSON.parse(event.data))
-      }
-      events.addEventListener('job', event => {
-        alive()
-        const job: Job = JSON.parse(event.data)
+
+      events.addEventListener('ready', event => {
+        alive(event)
+        try {
+          const payload = JSON.parse((event as MessageEvent).data) as { lastEventId: number }
+          lastEventIdRef.current = Math.max(lastEventIdRef.current, payload.lastEventId)
+        } catch { /* ignore */ }
+      })
+
+      events.addEventListener('ping', event => alive(event))
+
+      events.addEventListener('resync', event => {
+        alive(event)
+        refresh(v => v + 1)
+      })
+
+      events.addEventListener('job.created', event => {
+        alive(event)
+        const job = JSON.parse((event as MessageEvent).data) as Job
+        setState(current => current ? { ...current, jobs: upsertJob(current.jobs, job) } : current)
+      })
+
+      events.addEventListener('job.delta', event => {
+        alive(event)
+        const { jobId, delta, updatedAt } = JSON.parse((event as MessageEvent).data) as {
+          jobId: string; delta: string; updatedAt: number
+        }
         setState(current => {
-          if (!current) return
-          const index = current.jobs.findIndex(item => item.id === job.id)
-          const jobs = index < 0 ? [...current.jobs, job] : current.jobs.with(index, job)
-          return { ...current, jobs }
+          if (!current) return current
+          const index = current.jobs.findIndex(item => item.id === jobId)
+          if (index < 0) return current
+          const target = current.jobs[index]!
+          return {
+            ...current,
+            jobs: current.jobs.with(index, { ...target, output: target.output + delta, updatedAt }),
+          }
         })
       })
+
+      events.addEventListener('job.status', event => {
+        alive(event)
+        const { jobId, status, error: jobError, updatedAt } = JSON.parse((event as MessageEvent).data) as {
+          jobId: string; status: JobStatus; error: string | null; updatedAt: number
+        }
+        setState(current => {
+          if (!current) return current
+          const index = current.jobs.findIndex(item => item.id === jobId)
+          if (index < 0) return current
+          const target = current.jobs[index]!
+          return {
+            ...current,
+            jobs: current.jobs.with(index, { ...target, status, error: jobError, updatedAt }),
+          }
+        })
+      })
+
+      events.addEventListener('approval.created', event => {
+        alive(event)
+        const approval = JSON.parse((event as MessageEvent).data) as Approval
+        setState(current => {
+          if (!current) return current
+          const index = current.jobs.findIndex(item => item.id === approval.jobId)
+          if (index < 0) return current
+          const target = current.jobs[index]!
+          if (target.approvals.some(a => a.id === approval.id)) return current
+          return {
+            ...current,
+            jobs: current.jobs.with(index, { ...target, approvals: [...target.approvals, approval] }),
+          }
+        })
+      })
+
+      events.addEventListener('approval.decided', event => {
+        alive(event)
+        const { jobId, approvalId, decision, decidedAt } = JSON.parse((event as MessageEvent).data) as {
+          jobId: string; approvalId: string; decision: ApprovalDecision; decidedAt: number
+        }
+        setState(current => {
+          if (!current) return current
+          const index = current.jobs.findIndex(item => item.id === jobId)
+          if (index < 0) return current
+          const target = current.jobs[index]!
+          const approvals = target.approvals.map(a =>
+            a.id === approvalId ? { ...a, decision, decidedAt } : a,
+          )
+          return { ...current, jobs: current.jobs.with(index, { ...target, approvals }) }
+        })
+      })
+
       events.onerror = reconnect
     }
 
@@ -83,7 +211,7 @@ export function useServer() {
     }
   }, [revision])
 
-  const post = useCallback(async (path: string, body: object = {}, key = requestId()) => {
+  const post = useCallback(async <T = unknown>(path: string, body: object = {}, key = requestId()): Promise<PostResult<T>> => {
     setError('')
     try {
       const response = await fetch('/api' + path, {
@@ -92,20 +220,82 @@ export function useServer() {
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(15_000),
       })
+      const payload = await response.json()
       if (!response.ok) {
         if (response.status === 401) refresh(v => v + 1)
-        setError((await response.json()).error)
-        return 'failed' as const
+        setError(payload.error || '操作失败')
+        return { status: 'failed' }
       }
       if (path === '/pair' || path === '/logout') refresh(v => v + 1)
-      return 'ok' as const
+      return { status: 'ok', data: payload as T }
     } catch {
       if (path !== '/jobs') setError('未收到服务器确认，请检查连接后重试。')
-      return 'offline' as const
+      return { status: 'offline' }
     }
   }, [])
 
-  return { state, phase, error, setError, post }
+  const loadMore = useCallback(async () => {
+    if (!state?.hasMore || !state.nextBefore || loadingMore) return
+    setLoadingMore(true)
+    try {
+      const response = await fetch(`/api/jobs?before=${state.nextBefore}&limit=30`, {
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok) return
+      const older = await response.json() as JobsPage
+      setState(current => {
+        if (!current) return current
+        const seen = new Set(current.jobs.map(j => j.id))
+        const prefix = older.jobs.filter(j => !seen.has(j.id))
+        return {
+          ...current,
+          hasMore: older.hasMore,
+          nextBefore: older.nextBefore,
+          jobs: [...prefix, ...current.jobs],
+        }
+      })
+    } finally {
+      setLoadingMore(false)
+    }
+  }, [state?.hasMore, state?.nextBefore, loadingMore])
+
+  const getArtifact = useCallback(async (id: string): Promise<ArtifactPayload | null> => {
+    const cached = artifactCache.current.get(id)
+    if (cached) return cached
+    try {
+      const response = await fetch(`/api/artifacts/${id}`, {
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok) return null
+      const payload = await response.json() as ArtifactPayload
+      artifactCache.current.set(id, payload)
+      return payload
+    } catch {
+      return null
+    }
+  }, [])
+
+  const listSessions = useCallback(async (): Promise<SessionInfo[]> => {
+    try {
+      const response = await fetch('/api/sessions', {
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok) return []
+      const payload = await response.json() as { sessions: SessionInfo[] }
+      return payload.sessions
+    } catch {
+      return []
+    }
+  }, [])
+
+  return { state, phase, error, setError, post, loadMore, loadingMore, getArtifact, listSessions }
 }
 
 export type Post = ReturnType<typeof useServer>['post']
+export type GetArtifact = ReturnType<typeof useServer>['getArtifact']

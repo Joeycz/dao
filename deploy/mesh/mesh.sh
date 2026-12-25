@@ -21,18 +21,26 @@ if [[ $action == join ]]; then
   [[ -n $key ]] || die '入网密钥不能为空。'
   printf '%s' "$key" > "$file"
   tailscale login --login-server="https://$domain" --auth-key="file:$file" --timeout=90s
-  echo '请在已加入此网络的设备上访问 http://dao.mesh.internal'
+  echo '请在已加入此网络的设备上访问 http://dao.mesh.internal（或在 Desktop 瘦客户端中配置该地址）'
   exit
 fi
 
 export DAO_MESH_HOST=$domain
+owner_login=${DAO_OWNER_LOGIN:-owner@dao.invalid}
+tls_mode=${DAO_MESH_TLS:-}
+if [[ -z $tls_mode && -f .env.mesh ]]; then
+  tls_mode=$(sed -n 's/^DAO_MESH_TLS=//p' .env.mesh)
+fi
+tls_mode=${tls_mode:-acme}
+
 compose=(docker compose -f compose.yaml)
+if [[ $tls_mode == proxy ]]; then compose+=(-f compose.proxy.yaml); fi
 if [[ -f ../../.env ]]; then compose+=(--env-file ../../.env); fi
 dc() { "${compose[@]}" "$@"; }
 hs() { dc exec -T headscale headscale "$@"; }
 ts() { dc exec -T gateway tailscale "$@"; }
 
-# 每次仅签发一枚短期、单次有效的密钥。服务节点专用的 tag 不授予用户。
+# 每次仅签发一枚短期、单次有效的入网密钥。服务节点专用的 tag 不授予用户。
 issue_key() {
   local name=$1 id
   shift
@@ -49,7 +57,7 @@ case "$action" in
     if [[ -f .env.mesh ]] && ! grep -Fxq "DAO_MESH_HOST=$domain" .env.mesh; then
       die '检测到已有网络，请先确认原来的域名。'
     fi
-    echo "DAO_MESH_HOST=$domain" > .env.mesh
+    printf 'DAO_MESH_HOST=%s\nDAO_MESH_TLS=%s\n' "$domain" "$tls_mode" > .env.mesh
     dc up --build --wait
     if ! ts status --json | jq -e '.BackendState == "Running"' >/dev/null; then
       issue_key server --tags tag:dao | dc exec -T gateway sh -ec '
@@ -62,15 +70,23 @@ case "$action" in
       ' sh "https://$domain"
     fi
     ts serve --bg --http=80 unix:/run/dao/http.sock
-    echo '服务就绪。运行 deploy/mesh/mesh.sh invite 邀请设备，运行 deploy/mesh/mesh.sh key 查看应用配对密钥。'
+    echo '服务就绪。运行 deploy/mesh/mesh.sh invite 邀请设备入网，运行 deploy/mesh/mesh.sh pair 签发一次性应用配对码。'
     ;;
   invite)
-    echo "在客户端运行 deploy/mesh/mesh.sh join $domain，粘贴下方密钥（10 分钟内有效，仅可用一次）。"
-    issue_key owner@dao.invalid
+    echo "在客户端运行 deploy/mesh/mesh.sh join $domain，粘贴下方入网密钥（10 分钟内有效，仅可用一次）。"
+    issue_key "$owner_login"
     ;;
-  key) dc exec -T dao cat /data/pairing-key; echo ;;
+  pair|key)
+    dc exec -T dao node packages/server/main.ts pair "${2:-mesh-device}" "${3:-10}"
+    ;;
+  sessions)
+    dc exec -T dao node packages/server/main.ts sessions
+    ;;
+  revoke-session)
+    dc exec -T dao node packages/server/main.ts revoke-session "${2:?请指定会话ID前缀}"
+    ;;
   nodes) hs nodes list ;;
   revoke) dc exec headscale headscale nodes delete --identifier "${2:?请用 revoke 设备ID}" ;;
   down) dc down ;;
-  *) die '用法：mesh.sh up 域名 | invite | join 域名 | key | nodes | revoke 设备ID | down' ;;
+  *) die '用法：mesh.sh up 域名 | invite | join 域名 | pair [设备名] [分钟] | sessions | revoke-session 会话ID | nodes | revoke 设备ID | down' ;;
 esac
