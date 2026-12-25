@@ -5,6 +5,7 @@ import {
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { Approval, CompactionRecord, Job, JobMediaArtifact, ToolActivity } from '../shared/protocol.ts'
+import type { LiveBrowserFrame } from './BrowserModals.tsx'
 import { requestId, type GetArtifact, type Post, type SteerNote } from './client.ts'
 
 const statusLabels = {
@@ -34,9 +35,10 @@ function CompactionDivider({ record }: { record: CompactionRecord }) {
   </details>
 }
 
-function BrowserPreviewCard({ artifact, active, getArtifact, onOpenBrowserPreview }: {
+function BrowserPreviewCard({ artifact, active, liveFrame, getArtifact, onOpenBrowserPreview }: {
   artifact: JobMediaArtifact
   active: boolean
+  liveFrame?: LiveBrowserFrame | null
   getArtifact: GetArtifact
   onOpenBrowserPreview?: () => void
 }) {
@@ -57,12 +59,17 @@ function BrowserPreviewCard({ artifact, active, getArtifact, onOpenBrowserPrevie
     return () => { cancelled = true }
   }, [artifact.id, getArtifact])
 
+  const displaySrc = liveFrame?.src || src
+  const subtitle = liveFrame
+    ? `实时同步${liveFrame.title ? ` · ${liveFrame.title}` : ''}`
+    : `${active ? '执行中' : '已完成'}${artifact.label ? ` · ${artifact.label}` : ' · 页面截图预览'}`
+
   return <div className="browser-card">
     <div className="browser-card-head">
       <span className="browser-card-badge" aria-hidden="true"><Globe size={16} /></span>
       <div className="browser-card-meta">
         <strong>Browser</strong>
-        <span>{active ? '执行中' : '已完成'}{artifact.label ? ` · ${artifact.label}` : ' · 页面截图预览'}</span>
+        <span>{subtitle}</span>
       </div>
     </div>
     <div
@@ -70,8 +77,8 @@ function BrowserPreviewCard({ artifact, active, getArtifact, onOpenBrowserPrevie
       onClick={() => onOpenBrowserPreview ? onOpenBrowserPreview() : setExpanded(v => !v)}
       title={onOpenBrowserPreview ? '点击打开远程浏览器实时预览' : '点击切换大图'}
     >
-      {src
-        ? <img src={src} alt="远程浏览器页面预览" loading="lazy" />
+      {displaySrc
+        ? <img src={displaySrc} alt="远程浏览器页面预览" loading="lazy" />
         : <div className="browser-card-skeleton">{failed ? '预览图不可用' : '加载页面预览…'}</div>}
     </div>
     <button
@@ -183,13 +190,14 @@ function runningStatusText(activities: ToolActivity[]): string {
   return statusLabels.running
 }
 
-const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, onOpenBrowserPreview }: {
+const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame }: {
   job: Job
   activities: ToolActivity[]
   steers: SteerNote[]
   post: Post
   getArtifact: GetArtifact
   onOpenBrowserPreview?: () => void
+  liveBrowserFrame?: LiveBrowserFrame | null
 }) {
   const [busy, setBusy] = useState(false)
   const cancelKeyRef = useRef<string | null>(null)
@@ -202,6 +210,7 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
   }
   const approvalArtifactIds = new Set(job.approvals.map(a => a.artifactId).filter(Boolean))
   const previewArtifacts = (job.mediaArtifacts ?? []).filter(a => !approvalArtifactIds.has(a.id))
+  const latestPreview = previewArtifacts.at(-1) ?? null
   const statusText = job.status === 'running' ? runningStatusText(activities) : statusLabels[job.status]
 
   return <article>
@@ -219,16 +228,15 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
       {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
     </div>
     {job.output && <Reply text={job.output} />}
-    {previewArtifacts.length > 0 && <div className="browser-card-grid">
-      {previewArtifacts.map(art => (
-        <BrowserPreviewCard
-          key={art.id}
-          artifact={art}
-          active={active}
-          getArtifact={getArtifact}
-          onOpenBrowserPreview={onOpenBrowserPreview}
-        />
-      ))}
+    {latestPreview && <div className="browser-card-grid">
+      <BrowserPreviewCard
+        key={latestPreview.id}
+        artifact={latestPreview}
+        active={active}
+        liveFrame={liveBrowserFrame}
+        getArtifact={getArtifact}
+        onOpenBrowserPreview={onOpenBrowserPreview}
+      />
     </div>}
     {job.approvals.map(item =>
       <Permission key={item.id} item={item} waiting={job.status === 'waiting'} post={post} getArtifact={getArtifact} />,
@@ -246,7 +254,7 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
   </article>
 })
 
-export function Timeline({ jobs, activities, steers, compactions, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview }: {
+export function Timeline({ jobs, activities, steers, compactions, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame }: {
   jobs: Job[]
   activities: Record<string, ToolActivity[]>
   steers: Record<string, SteerNote[]>
@@ -257,6 +265,7 @@ export function Timeline({ jobs, activities, steers, compactions, hasMore, loadi
   post: Post
   getArtifact: GetArtifact
   onOpenBrowserPreview?: () => void
+  liveBrowserFrame?: LiveBrowserFrame | null
 }) {
   const scroll = useRef<HTMLDivElement>(null)
   const [paused, setPaused] = useState(false)
@@ -270,6 +279,16 @@ export function Timeline({ jobs, activities, steers, compactions, hasMore, loadi
     const bucket = compactionsBySeq.get(c.afterJobSeq) ?? []
     bucket.push(c)
     compactionsBySeq.set(c.afterJobSeq, bucket)
+  }
+
+  let latestBrowserJobId: string | null = null
+  for (let i = jobs.length - 1; i >= 0; i--) {
+    const j = jobs[i]!
+    const approvalIds = new Set(j.approvals.map(a => a.artifactId).filter(Boolean))
+    if ((j.mediaArtifacts ?? []).some(a => !approvalIds.has(a.id))) {
+      latestBrowserJobId = j.id
+      break
+    }
   }
 
   return <div className="history">
@@ -291,6 +310,7 @@ export function Timeline({ jobs, activities, steers, compactions, hasMore, loadi
               post={post}
               getArtifact={getArtifact}
               onOpenBrowserPreview={onOpenBrowserPreview}
+              liveBrowserFrame={job.id === latestBrowserJobId ? liveBrowserFrame : null}
             />
             {(compactionsBySeq.get(job.seq) ?? []).map(c => <CompactionDivider key={c.id} record={c} />)}
           </Fragment>

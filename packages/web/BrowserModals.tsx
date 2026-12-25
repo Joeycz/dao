@@ -125,13 +125,20 @@ export function BlindInputModal({ request, post }: {
   </div>
 }
 
-export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, expanded, onFinished }: {
+export interface LiveBrowserFrame {
+  src: string
+  url: string
+  title: string
+}
+
+export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, expanded, onFinished, onLiveFrame }: {
   takeover: BrowserTakeoverRequest | null
   post: Post
   compact?: boolean
   expanded?: boolean
   onExpandToggle?: () => void
   onFinished?: () => void
+  onLiveFrame?: (frame: LiveBrowserFrame) => void
 }) {
   const [frameSrc, setFrameSrc] = useState<string>('')
   const [frameSize, setFrameSize] = useState({ width: 1280, height: 800 })
@@ -145,6 +152,9 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
   const imgRef = useRef<HTMLImageElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const editingUrlRef = useRef(false)
+  const onLiveFrameRef = useRef(onLiveFrame)
+  onLiveFrameRef.current = onLiveFrame
+  const lastSyncRef = useRef(0)
   const wheelAccRef = useRef<{ x: number; y: number; dx: number; dy: number; timer: number | null }>({
     x: 0, y: 0, dx: 0, dy: 0, timer: null,
   })
@@ -166,10 +176,16 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
           data: string; width: number; height: number; url: string; title: string
         }
         const prefix = frame.data.startsWith('iVBOR') ? 'data:image/png;base64,' : 'data:image/jpeg;base64,'
-        setFrameSrc(prefix + frame.data)
+        const src = prefix + frame.data
+        setFrameSrc(src)
         setFrameSize({ width: frame.width || 1280, height: frame.height || 800 })
         if (frame.url && !editingUrlRef.current) setUrlBar(frame.url)
         if (frame.title) setTitle(frame.title)
+        const now = Date.now()
+        if (onLiveFrameRef.current && now - lastSyncRef.current >= 250) {
+          lastSyncRef.current = now
+          onLiveFrameRef.current({ src, url: frame.url || '', title: frame.title || '' })
+        }
       } catch { /* ignore */ }
     })
     es.addEventListener('error', () => setStreamStatus('error'))
@@ -384,11 +400,12 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
   </div>
 }
 
-export function RemoteBrowserModal({ takeover, post, onClose, onDock }: {
+export function RemoteBrowserModal({ takeover, post, onClose, onDock, onLiveFrame }: {
   takeover: BrowserTakeoverRequest | null
   post: Post
   onClose: () => void
   onDock?: () => void
+  onLiveFrame?: (frame: LiveBrowserFrame) => void
 }) {
   return <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="远程浏览器实时接管">
     <div className="modal-card browser-modal">
@@ -411,6 +428,7 @@ export function RemoteBrowserModal({ takeover, post, onClose, onDock }: {
         expanded
         onExpandToggle={onDock ?? onClose}
         onFinished={onClose}
+        onLiveFrame={onLiveFrame}
       />
     </div>
   </div>

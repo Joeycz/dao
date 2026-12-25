@@ -346,6 +346,16 @@ export function createBrowserTools(options: {
       },
     })
 
+    async function capturePreviewArtifact() {
+      try {
+        const shot = await options.browser.screenshot()
+        ctx.hooks.onSaveArtifact?.({
+          content: `data:image/png;base64,${shot.base64Png}`,
+          mimeType: 'image/png',
+        })
+      } catch { /* best-effort preview sync */ }
+    }
+
     const browserRequestTakeover = defineTool({
       name: 'browser_request_takeover',
       label: 'browser_request_takeover',
@@ -355,12 +365,14 @@ export function createBrowserTools(options: {
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
+        await capturePreviewArtifact()
         const outcome = await options.interactions.requestTakeover({
           jobId: ctx.jobId,
           reason: params.reason,
           hooks: ctx.hooks,
         })
         ctx.hooks.onActivity()
+        await capturePreviewArtifact()
         if (!outcome.completed) {
           return { content: [{ type: 'text', text: `用户取消了远程浏览器接管（${outcome.note || '未完成'}）。` }], details: undefined }
         }

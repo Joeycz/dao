@@ -277,6 +277,7 @@ header { padding: 20px clamp(16px, 3vw, 42px) }
   display: flex;
   flex-direction: column;
 }
+.live-browser-wrap { display: flex; flex-direction: column; gap: 10px; min-height: 0; flex: 1 }
 .drawer-empty {
   margin: auto;
   text-align: center;

@@ -5,7 +5,7 @@ import {
   FilePenLine, Globe, KeyRound, Laptop, ListChecks, MessageSquare, PanelRight, Plug, Settings, ShieldCheck, WifiOff, X,
 } from 'lucide-react'
 import type { ProviderStatus } from '../shared/protocol.ts'
-import { BlindInputModal, RemoteBrowserModal } from './BrowserModals.tsx'
+import { BlindInputModal, RemoteBrowserModal, type LiveBrowserFrame } from './BrowserModals.tsx'
 import { requestId, useServer, type ClientState, type GetArtifact, type Post } from './client.ts'
 import { RightDrawer, type DrawerTab } from './RightDrawer.tsx'
 import { SettingsPage } from './SettingsPage.tsx'
@@ -310,7 +310,7 @@ function readPending(name: string): Pending | null {
   }
 }
 
-function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenBrowserPreview }: {
+function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenBrowserPreview, liveBrowserFrame }: {
   state: ClientState
   online: boolean
   post: Post
@@ -318,6 +318,7 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenB
   loadingMore: boolean
   getArtifact: GetArtifact
   onOpenBrowserPreview?: () => void
+  liveBrowserFrame?: LiveBrowserFrame | null
 }) {
   const storageKey = 'dao:pending:' + state.instanceId
   const [pending, setPending] = useState(() => readPending(storageKey))
@@ -400,6 +401,7 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenB
       post={post}
       getArtifact={getArtifact}
       onOpenBrowserPreview={onOpenBrowserPreview}
+      liveBrowserFrame={liveBrowserFrame}
     />}
     <div className="column compose-area">
       {!state.configured && <p className="notice">服务端已锁定模型配置且未提供 API Key，请联系管理员配置 <code>DEEPSEEK_API_KEY</code>。</p>}
@@ -474,6 +476,7 @@ function App() {
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('approvals')
   const [browserModalOpen, setBrowserModalOpen] = useState(false)
   const [editingModel, setEditingModel] = useState(false)
+  const [liveBrowserFrame, setLiveBrowserFrame] = useState<LiveBrowserFrame | null>(null)
   const handledTakeoverIdRef = useRef<string | null>(null)
 
   const offline = phase === 'offline'
@@ -679,6 +682,7 @@ function App() {
               loadingMore={loadingMore}
               getArtifact={getArtifact}
               onOpenBrowserPreview={state.browserConfigured ? () => openDrawer('browser') : undefined}
+              liveBrowserFrame={liveBrowserFrame}
             />
           ) : activeView === 'memory' ? (
             <MemoryView post={post} listMemories={listMemories} />
@@ -712,6 +716,7 @@ function App() {
             setBrowserModalOpen(true)
           }}
           onOpenSettings={() => navigate('settings')}
+          onLiveFrame={setLiveBrowserFrame}
           post={post}
           listAudit={listAudit}
           listVaultAndMcp={listVaultAndMcp}
@@ -727,6 +732,7 @@ function App() {
       <RemoteBrowserModal
         takeover={state.pendingTakeover}
         post={post}
+        onLiveFrame={setLiveBrowserFrame}
         onDock={() => {
           setBrowserModalOpen(false)
           setDrawerTab('browser')
