@@ -672,7 +672,14 @@ dd { text-align: right; overflow-wrap: anywhere }
 .browser-nav { display: flex; gap: 5px; align-items: center; flex-wrap: nowrap }
 .browser-nav input, .browser-ime input { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; height: 32px; background: var(--paper) }
 .browser-stage { position: relative; background: #141716; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; outline: none; min-height: 240px }
-.browser-stage img { width: auto; height: auto; max-width: 100%; max-height: 58dvh; cursor: crosshair; display: block; border-radius: 6px }
+.browser-stage:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent) }
+.browser-stage img { width: auto; height: auto; max-width: 100%; max-height: 58dvh; cursor: pointer; display: block; border-radius: 6px }
+.browser-hint { font-size: 12px; color: var(--muted); background: var(--paper); border: 1px dashed var(--line); border-radius: 8px; padding: 6px 10px; line-height: 1.5 }
+.click-ripple { position: absolute; width: 20px; height: 20px; margin-left: -10px; margin-top: -10px; border-radius: 50%; border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 28%, transparent); pointer-events: none; animation: dao-ripple .35s ease-out forwards }
+@keyframes dao-ripple {
+  from { transform: scale(.35); opacity: .95 }
+  to { transform: scale(1.7); opacity: 0 }
+}
 .live-browser-wrap.compact .browser-stage { min-height: 210px }
 .live-browser-wrap.compact .browser-stage img { max-height: 46dvh }
 .stage-placeholder { color: #ccc; font-size: 13px; padding: 20px; text-align: center }

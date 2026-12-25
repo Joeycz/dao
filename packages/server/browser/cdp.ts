@@ -239,7 +239,11 @@ export function createCdpBrowserManager(options: {
   const ephemeralSecrets = new Set<string>()
   const refMap = new Map<string, AriaRefEntry>()
   const screencastListeners = new Set<(frame: ScreencastFrameEvent) => void>()
+  const loadWaiters = new Set<() => void>()
   let screencastActive = false
+  let lastFrameAt = 0
+  let snapshotInFlight: Promise<void> | null = null
+  const refreshTimers = new Set<NodeJS.Timeout>()
 
   const idleTimer = setInterval(() => {
     if (!lastActivityAt || !ws) return
@@ -326,19 +330,39 @@ export function createCdpBrowserManager(options: {
             }
             return
           }
+          if (msg.method === 'Page.loadEventFired' || msg.method === 'Page.frameStoppedLoading') {
+            for (const fn of loadWaiters) {
+              try { fn() } catch { /* ignore */ }
+            }
+            loadWaiters.clear()
+            return
+          }
+          if (msg.method === 'Page.frameNavigated' && msg.params) {
+            const frame = msg.params.frame as { parentId?: string; url?: string } | undefined
+            if (frame && !frame.parentId && frame.url) {
+              currentUrl = frame.url
+            }
+            return
+          }
+          if (msg.method === 'Page.navigatedWithinDocument' && msg.params) {
+            const navUrl = msg.params.url as string | undefined
+            if (navUrl) currentUrl = navUrl
+            return
+          }
           if (msg.method === 'Page.screencastFrame' && msg.params) {
             const sessionId = Number(msg.params.sessionId ?? 0)
             const data = String(msg.params.data || '')
             const meta = (msg.params.metadata ?? {}) as { deviceWidth?: number; deviceHeight?: number }
             sendFireAndForget('Page.screencastFrameAck', { sessionId })
             if (data && screencastListeners.size > 0) {
+              lastFrameAt = Date.now()
               const frame: ScreencastFrameEvent = {
                 data,
                 width: Number(meta.deviceWidth || 1280),
                 height: Number(meta.deviceHeight || 800),
                 url: currentUrl || 'about:blank',
                 title: currentTitle || '',
-                timestamp: Date.now(),
+                timestamp: lastFrameAt,
               }
               for (const fn of screencastListeners) {
                 try { fn(frame) } catch { /* ignore */ }
@@ -376,9 +400,9 @@ export function createCdpBrowserManager(options: {
     })
   }
 
-  async function getPageMeta(): Promise<{ url: string; origin: string; title: string; readyState: string }> {
+  async function getPageMeta(): Promise<{ url: string; origin: string; title: string; readyState: string; isHtml: boolean; textLen: number }> {
     const evalRes = await send('Runtime.evaluate', {
-      expression: 'JSON.stringify({ url: location.href, origin: location.origin || "", title: document.title || "", readyState: document.readyState || "complete" })',
+      expression: 'JSON.stringify({ url: location.href, origin: location.origin || "", title: document.title || "", readyState: document.readyState || "complete", isHtml: /html/i.test(document.contentType || "text/html"), textLen: (document.body && document.body.innerText ? document.body.innerText.trim().length : 0) })',
       returnByValue: true,
     })
     const raw = (evalRes.result as { value?: string } | undefined)?.value
@@ -386,13 +410,17 @@ export function createCdpBrowserManager(options: {
     let origin = ''
     let title = currentTitle || ''
     let readyState = 'complete'
+    let isHtml = true
+    let textLen = 1
     if (raw) {
       try {
-        const parsed = JSON.parse(raw) as { url?: string; origin?: string; title?: string; readyState?: string }
+        const parsed = JSON.parse(raw) as { url?: string; origin?: string; title?: string; readyState?: string; isHtml?: boolean; textLen?: number }
         if (parsed.url) url = parsed.url
         if (parsed.origin) origin = parsed.origin
         if (parsed.title !== undefined) title = parsed.title
         if (parsed.readyState) readyState = parsed.readyState
+        if (typeof parsed.isHtml === 'boolean') isHtml = parsed.isHtml
+        if (typeof parsed.textLen === 'number') textLen = parsed.textLen
       } catch { /* keep defaults */ }
     }
     if (!origin && /^https?:\/\//i.test(url)) {
@@ -400,27 +428,74 @@ export function createCdpBrowserManager(options: {
     }
     currentUrl = url
     currentTitle = title
-    return { url, origin, title, readyState }
+    return { url, origin, title, readyState, isHtml, textLen }
+  }
+
+  function waitForLoadEvent(timeoutMs: number): { promise: Promise<void>; cancel: () => void } {
+    let cancelFn = () => {}
+    const promise = new Promise<void>(resolve => {
+      const done = () => {
+        clearTimeout(timer)
+        loadWaiters.delete(done)
+        resolve()
+      }
+      const timer = setTimeout(done, timeoutMs)
+      timer.unref?.()
+      cancelFn = done
+      loadWaiters.add(done)
+    })
+    return { promise, cancel: cancelFn }
   }
 
   async function open(url: string): Promise<{ url: string; title: string; sensitive: boolean }> {
+    await ensureConnected()
+    const prevUrl = currentUrl
     const check = classifySensitiveUrl(url, sensitiveSites)
     if (check.sensitive) sensitiveOrigins.add(check.origin)
+
+    const loadWait = waitForLoadEvent(10_000)
     await send('Page.navigate', { url })
 
-    // Wait briefly for readyState === 'complete' on real pages (instant on mocks).
+    // On real Chromium, Page.navigate returns BEFORE the new document starts loading,
+    // so getPageMeta() may still reflect the previous page (e.g. about:blank with readyState=complete).
     let meta = await getPageMeta()
-    const deadline = Date.now() + 5_000
-    while (meta.readyState !== 'complete' && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 150))
-      meta = await getPageMeta()
+    const targetNorm = url.replace(/\/+$/, '')
+    const alreadyLanded = meta.url.replace(/\/+$/, '') === targetNorm && meta.readyState === 'complete' && prevUrl !== url
+    if (!alreadyLanded) {
+      // Wait for Page.loadEventFired or until URL & readyState settle (mock CDP resolves fast without loadEventFired).
+      let settled = false
+      const pollPromise = (async () => {
+        const deadline = Date.now() + 8_000
+        while (!settled && Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 200))
+          meta = await getPageMeta().catch(() => meta)
+          const leftPrev = meta.url !== 'about:blank' && (meta.url !== prevUrl || prevUrl === url)
+          if (leftPrev && meta.readyState === 'complete') break
+        }
+      })()
+      await Promise.race([loadWait.promise, pollPromise])
+      settled = true
+      meta = await getPageMeta().catch(() => meta)
     }
+    loadWait.cancel()
+
+    // Give SPA frameworks (React/X/Next) up to 2.5s to hydrate visible text when initial shell is empty.
+    if (meta.isHtml && meta.textLen === 0 && /^https?:\/\//i.test(meta.url)) {
+      const hydrateDeadline = Date.now() + 2_500
+      while (Date.now() < hydrateDeadline) {
+        await new Promise(r => setTimeout(r, 250))
+        meta = await getPageMeta().catch(() => meta)
+        if (meta.textLen > 0) break
+      }
+    }
+
     const finalUrl = meta.url || url
     const afterCheck = /^https?:\/\//i.test(finalUrl)
       ? classifySensitiveUrl(finalUrl, sensitiveSites)
       : { sensitive: false, origin: '' }
     if (afterCheck.sensitive && afterCheck.origin) sensitiveOrigins.add(afterCheck.origin)
     refMap.clear()
+    if (screencastListeners.size > 0) void pushSnapshotFrame()
     return { url: finalUrl, title: meta.title, sensitive: check.sensitive || afterCheck.sensitive }
   }
 
@@ -575,8 +650,25 @@ export function createCdpBrowserManager(options: {
 
   async function extract(selector?: string): Promise<{ url: string; title: string; text: string }> {
     const expr = selector
-      ? `(() => { const el = document.querySelector(${JSON.stringify(selector)}); return JSON.stringify({ url: location.href, title: document.title || "", text: el ? (el.innerText || el.textContent || "") : "" }); })()`
-      : 'JSON.stringify({ url: location.href, title: document.title || "", text: (document.body && (document.body.innerText || document.body.textContent)) || "" })'
+      ? `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          let txt = el ? (el.innerText || "") : "";
+          if (!txt && el) {
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll && clone.querySelectorAll("script,style,noscript,template").forEach(n => n.remove());
+            txt = clone.textContent || "";
+          }
+          return JSON.stringify({ url: location.href, title: document.title || "", text: txt });
+        })()`
+      : `(() => {
+          let txt = (document.body && document.body.innerText) || "";
+          if (!txt && document.body) {
+            const clone = document.body.cloneNode(true);
+            clone.querySelectorAll && clone.querySelectorAll("script,style,noscript,template").forEach(n => n.remove());
+            txt = clone.textContent || "";
+          }
+          return JSON.stringify({ url: location.href, title: document.title || "", text: txt });
+        })()`
     const res = await send('Runtime.evaluate', { expression: expr, returnByValue: true })
     const raw = (res.result as { value?: string } | undefined)?.value || '{}'
     const parsed = JSON.parse(raw) as { url?: string; title?: string; text?: string }
@@ -710,6 +802,54 @@ export function createCdpBrowserManager(options: {
     return isolatedResult
   }
 
+  async function pushSnapshotFrame(onlyListener?: (frame: ScreencastFrameEvent) => void): Promise<void> {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return
+    if (!onlyListener && screencastListeners.size === 0) return
+    if (snapshotInFlight && !onlyListener) return snapshotInFlight
+    const task = (async () => {
+      try {
+        const meta = await getPageMeta().catch(() => ({ url: currentUrl || 'about:blank', title: currentTitle || '' }))
+        const res = await send('Page.captureScreenshot', { format: 'jpeg', quality: 68 }, 6_000)
+        const data = String(res.data || '')
+        if (!data) return
+        lastFrameAt = Date.now()
+        const frame: ScreencastFrameEvent = {
+          data,
+          width: 1280,
+          height: 800,
+          url: meta.url || currentUrl || 'about:blank',
+          title: meta.title ?? currentTitle ?? '',
+          timestamp: lastFrameAt,
+        }
+        if (onlyListener) {
+          if (screencastListeners.has(onlyListener)) {
+            try { onlyListener(frame) } catch { /* ignore */ }
+          }
+        } else {
+          for (const fn of screencastListeners) {
+            try { fn(frame) } catch { /* ignore */ }
+          }
+        }
+      } catch { /* ignore transient capture failures */ }
+    })()
+    if (!onlyListener) {
+      snapshotInFlight = task.finally(() => { snapshotInFlight = null })
+    }
+    await task
+  }
+
+  function schedulePostInputFrames(delaysMs: number[]) {
+    if (screencastListeners.size === 0) return
+    for (const delay of delaysMs) {
+      const t = setTimeout(() => {
+        refreshTimers.delete(t)
+        void pushSnapshotFrame()
+      }, delay)
+      t.unref?.()
+      refreshTimers.add(t)
+    }
+  }
+
   async function subscribeScreencast(listener: (frame: ScreencastFrameEvent) => void): Promise<() => void> {
     await ensureConnected()
     screencastListeners.add(listener)
@@ -717,24 +857,15 @@ export function createCdpBrowserManager(options: {
       screencastActive = true
       await send('Page.startScreencast', {
         format: 'jpeg',
-        quality: 65,
+        quality: 68,
         maxWidth: 1280,
         maxHeight: 800,
         everyNthFrame: 1,
       }).catch(() => {})
-      // Push an initial snapshot frame immediately so viewer isn't blank while idle.
-      void screenshot().then(s => {
-        if (!screencastListeners.has(listener)) return
-        listener({
-          data: s.base64Png,
-          width: 1280,
-          height: 800,
-          url: currentUrl || 'about:blank',
-          title: currentTitle || '',
-          timestamp: Date.now(),
-        })
-      }).catch(() => {})
     }
+    // Always push an immediate snapshot frame for EVERY viewer (not just the first),
+    // so re-opening the drawer or switching views never hangs on a blank stage.
+    void pushSnapshotFrame(listener)
     return () => {
       screencastListeners.delete(listener)
       if (screencastListeners.size === 0 && screencastActive) {
@@ -755,6 +886,7 @@ export function createCdpBrowserManager(options: {
       } else if (input.action === 'up') {
         await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: input.x, y: input.y, button, clickCount: 1 })
       } else if (input.action === 'click') {
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: input.x, y: input.y })
         await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: input.x, y: input.y, button, clickCount: 1 })
         await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: input.x, y: input.y, button, clickCount: 1 })
       } else if (input.action === 'wheel') {
@@ -801,13 +933,23 @@ export function createCdpBrowserManager(options: {
         await open(input.url)
       } else if (input.action === 'back') {
         await send('Runtime.evaluate', { expression: 'history.back()', returnByValue: true })
+        await new Promise(r => setTimeout(r, 300))
       } else if (input.action === 'forward') {
         await send('Runtime.evaluate', { expression: 'history.forward()', returnByValue: true })
+        await new Promise(r => setTimeout(r, 300))
       } else if (input.action === 'reload') {
         await send('Page.reload', {})
+        await new Promise(r => setTimeout(r, 350))
       }
     }
-    const meta = await getPageMeta()
+    const meta = await getPageMeta().catch(() => ({ url: currentUrl || 'about:blank', title: currentTitle || '' }))
+    // Headless Chromium often skips Page.screencastFrame after clicks, scrolls, or static navigations;
+    // push fresh frames so the human takeover canvas responds immediately.
+    if (input.kind === 'nav' || (input.kind === 'mouse' && input.action === 'click') || (input.kind === 'key' && input.key === 'Enter')) {
+      schedulePostInputFrames([60, 450, 1200])
+    } else {
+      schedulePostInputFrames([60, 260])
+    }
     return { url: meta.url, title: meta.title }
   }
 
@@ -877,6 +1019,9 @@ export function createCdpBrowserManager(options: {
 
   async function close() {
     clearInterval(idleTimer)
+    for (const t of refreshTimers) clearTimeout(t)
+    refreshTimers.clear()
+    loadWaiters.clear()
     screencastListeners.clear()
     screencastActive = false
     ephemeralSecrets.clear()

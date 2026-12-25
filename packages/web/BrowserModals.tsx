@@ -147,8 +147,15 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
   const [note, setNote] = useState('')
   const [retainLogin, setRetainLogin] = useState(true)
   const [streamStatus, setStreamStatus] = useState<'connecting' | 'live' | 'error'>('connecting')
+  const [navBusy, setNavBusy] = useState(false)
+  const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null)
   const [busy, setBusy] = useState(false)
   const imgRef = useRef<HTMLImageElement>(null)
+  const stageRef = useRef<HTMLDivElement>(null)
+  const editingUrlRef = useRef(false)
+  const wheelAccRef = useRef<{ x: number; y: number; dx: number; dy: number; timer: number | null }>({
+    x: 0, y: 0, dx: 0, dy: 0, timer: null,
+  })
 
   useEffect(() => {
     const es = new EventSource('/api/browser/stream')
@@ -156,7 +163,7 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
       setStreamStatus('live')
       try {
         const info = JSON.parse((ev as MessageEvent).data) as { currentUrl?: string; currentTitle?: string }
-        if (info.currentUrl) setUrlBar(info.currentUrl)
+        if (info.currentUrl && !editingUrlRef.current) setUrlBar(info.currentUrl)
         if (info.currentTitle) setTitle(info.currentTitle)
       } catch { /* ignore */ }
     })
@@ -169,7 +176,7 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
         const prefix = frame.data.startsWith('iVBOR') ? 'data:image/png;base64,' : 'data:image/jpeg;base64,'
         setFrameSrc(prefix + frame.data)
         setFrameSize({ width: frame.width || 1280, height: frame.height || 800 })
-        if (frame.url) setUrlBar(frame.url)
+        if (frame.url && !editingUrlRef.current) setUrlBar(frame.url)
         if (frame.title) setTitle(frame.title)
       } catch { /* ignore */ }
     })
@@ -177,8 +184,9 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
     return () => es.close()
   }, [])
 
-  function toViewportCoords(event: React.MouseEvent<HTMLImageElement>): { x: number; y: number } {
-    const img = imgRef.current!
+  function toViewportCoords(clientX: number, clientY: number): { x: number; y: number } {
+    const img = imgRef.current
+    if (!img) return { x: 0, y: 0 }
     const rect = img.getBoundingClientRect()
     const natW = img.naturalWidth || frameSize.width || 1280
     const natH = img.naturalHeight || frameSize.height || 800
@@ -197,16 +205,55 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
         offsetY = (rect.height - drawH) / 2
       }
     }
-    const relX = (event.clientX - rect.left - offsetX) / Math.max(1, drawW)
-    const relY = (event.clientY - rect.top - offsetY) / Math.max(1, drawH)
+    const relX = (clientX - rect.left - offsetX) / Math.max(1, drawW)
+    const relY = (clientY - rect.top - offsetY) / Math.max(1, drawH)
     const x = Math.round(relX * frameSize.width)
     const y = Math.round(relY * frameSize.height)
     return { x: Math.max(0, Math.min(frameSize.width, x)), y: Math.max(0, Math.min(frameSize.height, y)) }
   }
 
-  async function sendInput(payload: object) {
-    await post('/browser/input', payload)
+  async function sendInput(payload: object, isNav = false) {
+    if (isNav) setNavBusy(true)
+    const res = await post<{ ok: true; url?: string; title?: string }>('/browser/input', payload)
+    if (isNav) setNavBusy(false)
+    if (res.status === 'ok') {
+      if (res.data.url && !editingUrlRef.current) setUrlBar(res.data.url)
+      if (res.data.title !== undefined && res.data.title !== '') setTitle(res.data.title)
+    }
   }
+
+  // Non-passive wheel handler so scrolling over the remote browser scrolls the remote page instead of the drawer.
+  useEffect(() => {
+    const el = stageRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent) => {
+      if (!imgRef.current) return
+      e.preventDefault()
+      const pt = toViewportCoords(e.clientX, e.clientY)
+      const acc = wheelAccRef.current
+      acc.x = pt.x
+      acc.y = pt.y
+      acc.dx += e.deltaX
+      acc.dy += e.deltaY
+      if (acc.timer === null) {
+        acc.timer = window.setTimeout(() => {
+          const { x, y, dx, dy } = acc
+          acc.dx = 0
+          acc.dy = 0
+          acc.timer = null
+          void sendInput({ kind: 'mouse', action: 'wheel', x, y, deltaX: Math.round(dx), deltaY: Math.round(dy) })
+        }, 70)
+      }
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => {
+      el.removeEventListener('wheel', onWheel)
+      if (wheelAccRef.current.timer !== null) {
+        clearTimeout(wheelAccRef.current.timer)
+        wheelAccRef.current.timer = null
+      }
+    }
+  }, [frameSize.width, frameSize.height])
 
   async function handleFinishTakeover(completed: boolean) {
     if (!takeover || busy) return
@@ -220,10 +267,12 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
     onFinished?.()
   }
 
+  const isStaticImageUrl = /\.(jpe?g|png|gif|webp|svg|bmp)(\?.*)?$/i.test(urlBar)
+
   return <div className={`live-browser-wrap ${compact ? 'compact' : ''}`}>
     <div className="live-browser-status">
       <span className={`live-dot ${streamStatus}`} />
-      <span>{streamStatus === 'live' ? '实时连接' : streamStatus === 'error' ? '连接异常' : '正在连接远程浏览器…'}</span>
+      <span>{navBusy ? '页面加载中…' : streamStatus === 'live' ? '实时交互已连接' : streamStatus === 'error' ? '连接异常' : '正在连接远程浏览器…'}</span>
       <span className="live-title" title={title}>{title}</span>
       {onExpandToggle && (
         <button type="button" className="mini" onClick={onExpandToggle} title={expanded ? '回到侧边栏' : '全屏放大'}>
@@ -239,25 +288,56 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
 
     <form className="browser-nav" onSubmit={e => {
       e.preventDefault()
-      if (urlBar.trim()) void sendInput({ kind: 'nav', action: 'goto', url: /^https?:\/\//i.test(urlBar) ? urlBar.trim() : `https://${urlBar.trim()}` })
+      const raw = urlBar.trim()
+      if (!raw) return
+      editingUrlRef.current = false
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      const targetUrl = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`
+      setUrlBar(targetUrl)
+      void sendInput({ kind: 'nav', action: 'goto', url: targetUrl }, true)
     }}>
-      <button type="button" className="mini" onClick={() => void sendInput({ kind: 'nav', action: 'back' })} title="后退"><ArrowLeft size={14} /></button>
-      <button type="button" className="mini" onClick={() => void sendInput({ kind: 'nav', action: 'forward' })} title="前进"><ArrowRight size={14} /></button>
-      <button type="button" className="mini" onClick={() => void sendInput({ kind: 'nav', action: 'reload' })} title="刷新"><RefreshCw size={14} /></button>
-      <input value={urlBar} onChange={e => setUrlBar(e.target.value)} placeholder="https://..." aria-label="远程浏览器地址栏" />
-      <button type="submit" className="mini">前往</button>
+      <button type="button" className="mini" disabled={navBusy} onClick={() => void sendInput({ kind: 'nav', action: 'back' }, true)} title="后退"><ArrowLeft size={14} /></button>
+      <button type="button" className="mini" disabled={navBusy} onClick={() => void sendInput({ kind: 'nav', action: 'forward' }, true)} title="前进"><ArrowRight size={14} /></button>
+      <button type="button" className="mini" disabled={navBusy} onClick={() => void sendInput({ kind: 'nav', action: 'reload' }, true)} title="刷新"><RefreshCw size={14} /></button>
+      <input
+        value={urlBar}
+        onFocus={() => { editingUrlRef.current = true }}
+        onBlur={() => { editingUrlRef.current = false }}
+        onChange={e => setUrlBar(e.target.value)}
+        placeholder="输入网址回车跳转，例如 https://example.com"
+        aria-label="远程浏览器地址栏"
+      />
+      <button type="submit" className="mini" disabled={navBusy}>{navBusy ? '加载' : '前往'}</button>
       <button type="button" className="mini danger" onClick={() => void post('/browser/scrub')} title="立即清空 Cookies 与存储">
         <Trash2 size={13} />
       </button>
     </form>
 
+    {isStaticImageUrl && (
+      <div className="browser-hint">当前标签页打开的是单张图片文件（非交互网页），可点「后退」或在地址栏输入网址访问任意网站。</div>
+    )}
+
     <div
+      ref={stageRef}
       className="browser-stage"
       tabIndex={0}
       onKeyDown={e => {
-        if (['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        const specialKeys = ['Enter', 'Backspace', 'Delete', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']
+        if (specialKeys.includes(e.key)) {
           e.preventDefault()
           void sendInput({ kind: 'key', action: 'press', key: e.key })
+          return
+        }
+        if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          e.preventDefault()
+          void sendInput({ kind: 'text', text: e.key })
+        }
+      }}
+      onPaste={e => {
+        const pasted = e.clipboardData?.getData('text/plain')
+        if (pasted) {
+          e.preventDefault()
+          void sendInput({ kind: 'text', text: pasted })
         }
       }}
     >
@@ -268,18 +348,27 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
           alt={title}
           draggable={false}
           onClick={e => {
-            const pt = toViewportCoords(e)
+            stageRef.current?.focus()
+            const stageRect = stageRef.current?.getBoundingClientRect()
+            if (stageRect) {
+              setRipple({ x: e.clientX - stageRect.left, y: e.clientY - stageRect.top, key: Date.now() })
+            }
+            const pt = toViewportCoords(e.clientX, e.clientY)
             void sendInput({ kind: 'mouse', action: 'click', x: pt.x, y: pt.y, button: 'left' })
-          }}
-          onWheel={e => {
-            const pt = toViewportCoords(e)
-            void sendInput({ kind: 'mouse', action: 'wheel', x: pt.x, y: pt.y, deltaX: e.deltaX, deltaY: e.deltaY })
           }}
         />
       ) : (
         <div className="stage-placeholder">
-          {streamStatus === 'error' ? '无法连接远程浏览器，请确认 dao-browser 容器已启动。' : '正在加载远程浏览器实时画面…'}
+          {streamStatus === 'error' ? '无法连接远程浏览器，请确认云端浏览器已启动。' : '正在加载远程浏览器实时画面…'}
         </div>
+      )}
+      {ripple && (
+        <span
+          key={ripple.key}
+          className="click-ripple"
+          style={{ left: ripple.x, top: ripple.y }}
+          onAnimationEnd={() => setRipple(null)}
+        />
       )}
     </div>
 
@@ -292,7 +381,7 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
       <input
         value={textInput}
         onChange={e => setTextInput(e.target.value)}
-        placeholder="中文/密码安全输入栏（先点击上方输入框聚焦再发送）"
+        placeholder="中文/密码输入栏（英文可直接点画面键盘输入）"
       />
       <button type="submit" className="mini">输入</button>
       <button type="button" className="mini" onClick={() => void sendInput({ kind: 'key', action: 'press', key: 'Enter' })}>回车</button>
