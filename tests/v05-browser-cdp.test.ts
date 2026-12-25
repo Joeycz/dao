@@ -177,6 +177,8 @@ test('v0.5 Sensitive-site classifier detects cloud consoles, banking, login/paym
   assert.equal(classifySensitiveUrl('https://internal.partner.test/admin', ['partner.test']).sensitive, true)
   assert.equal(isHighRiskBrowserAction('确认删除实例'), true)
   assert.equal(isHighRiskBrowserAction('查看详情'), false)
+  assert.equal(isHighRiskBrowserAction('刚刚'), false)
+  assert.equal(isHighRiskBrowserAction('发布微博'), false)
 })
 
 test('v0.5 Cloud Browser CDP driver renders ARIA tree, enforces sensitive-site approvals, saves screenshot artifact, and auto-scrubs cookies/storage on turn end', async t => {

@@ -19,7 +19,7 @@ const SENSITIVE_PATH_PATTERNS: { host: RegExp; path: RegExp; reason: string }[] 
   { host: /.*/, path: /\/(checkout|payment|billing|transfer|withdraw|oauth\/authorize|login|signin)/i, reason: '登录、授权或支付结算页面' },
 ]
 
-const HIGH_RISK_ACTION_RE = /(支付|付款|转账|提现|删除|销毁|发布|部署|提交订单|确认购买|授权登录|pay\b|purchase|checkout|transfer|withdraw|delete|destroy|remove|deploy|publish|submit\s+order|confirm\s+payment|authorize)/i
+const HIGH_RISK_ACTION_RE = /(支付|付款|转账|提现|确认购买|提交订单|立即购买|删除|销毁|注销账号|清空数据|生产部署|授权登录|pay\b|purchase|checkout|transfer|withdraw|delete|destroy|terminate|submit\s+order|confirm\s+payment|authorize)/i
 
 export function classifySensitiveUrl(
   rawUrl: string,

@@ -116,10 +116,13 @@ export function createBrowserTools(options: {
       async execute(_id, params) {
         ctx.hooks.onActivity()
         const refEntry = options.browser.getRef(params.target)
-        const label = `${params.description || ''} ${refEntry?.name || ''} ${params.target}`.trim()
+        // Trust authoritative DOM element label (from ARIA snapshot) when available instead of the LLM's prose description,
+        // avoiding both false positives ("打开刚发布的微博") and prompt-injected benign descriptions on real danger buttons.
+        const authoritativeText = refEntry ? refEntry.name : `${params.description || ''} ${params.target}`
+        const label = `${refEntry?.name || params.description || ''} (${params.target})`.trim()
         const currentUrl = options.browser.status().currentUrl
         const onSensitive = currentUrl ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive : false
-        const highRisk = isHighRiskBrowserAction(label)
+        const highRisk = isHighRiskBrowserAction(authoritativeText)
 
         if (highRisk || (onSensitive && strictConfirm())) {
           const approved = await ctx.hooks.approve({
