@@ -6,6 +6,16 @@ export type ActionKind =
   | 'mcp.call'
   | 'browser.action'
 
+export type ExecutionMode = 'autonomous' | 'confirm-writes'
+
+export type ToolActivity = {
+  id: string
+  tool: string
+  summary: string
+  status: 'running' | 'done' | 'error'
+  at: number
+}
+
 export type ApprovalDecision = 'allow' | 'deny' | 'expired'
 
 export type Approval = {
@@ -45,6 +55,8 @@ export type JobsPage = {
   baseUrl: string
   configured: boolean
   providerLocked: boolean
+  executionMode: ExecutionMode
+  sandboxIsolated: boolean
   keyHint: string | null
   lastEventId: number
   hasMore: boolean
@@ -58,6 +70,8 @@ export type ProviderStatus = {
   model: string
   configured: boolean
   locked: boolean
+  executionMode: ExecutionMode
+  sandboxIsolated: boolean
   keyHint: string | null
 }
 
@@ -69,6 +83,7 @@ export type HealthStatus = {
   executor: string
   configured: boolean
   providerLocked: boolean
+  executionMode: ExecutionMode
 }
 
 export type ArtifactPayload = {
@@ -105,6 +120,7 @@ export type StreamEventPayload =
   | { type: 'resync'; data: { lastEventId: number } }
   | { type: 'job.created'; data: Job }
   | { type: 'job.delta'; data: { jobId: string; delta: string; updatedAt: number } }
+  | { type: 'job.tool'; data: { jobId: string; activity: ToolActivity } }
   | { type: 'job.status'; data: { jobId: string; status: JobStatus; error: string | null; updatedAt: number } }
   | { type: 'approval.created'; data: Approval }
   | { type: 'approval.decided'; data: { jobId: string; approvalId: string; decision: ApprovalDecision; decidedAt: number } }

@@ -4,16 +4,18 @@ import { createServer, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import type { ExecutionMode, ToolActivity } from '../packages/shared/protocol.ts'
 import { openDatabase } from '../packages/server/db.ts'
-import { createPiAdapter } from '../packages/server/executors/pi.ts'
+import { assessShellCommand, createPiAdapter } from '../packages/server/executors/pi.ts'
 import type { ActionRequest } from '../packages/server/executors/types.ts'
 import { createMemoryStore } from '../packages/server/memory.ts'
 
 // Exercise the installed SDK, replacing only its upstream Chat Completions endpoint.
 async function setup(t: TestContext, respond: (res: ServerResponse, index: number) => void, extraConfig: {
+  executionMode?: ExecutionMode
   compactThresholdBytes?: number
   retryDelaysMs?: number[]
-  orgPolicy?: { maxFileBytes: number; blockedPathPrefixes: string[]; denyActionKinds: ('file.write' | 'file.edit')[] }
+  orgPolicy?: { maxFileBytes: number; blockedPathPrefixes: string[]; denyActionKinds: ('file.write' | 'file.edit' | 'shell.exec')[]; requireWriteApproval?: boolean }
 } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'dao-pi-'))
   const workspace = join(dataDir, 'workspace')
@@ -42,17 +44,20 @@ async function setup(t: TestContext, respond: (res: ServerResponse, index: numbe
     apiKey: 'test-key',
     baseUrl: `http://127.0.0.1:${address.port}/v1`,
     model: 'deepseek-flash',
+    executionMode: extraConfig.executionMode ?? 'confirm-writes',
     retryDelaysMs: extraConfig.retryDelaysMs ?? [10, 20],
     compactThresholdBytes: extraConfig.compactThresholdBytes ?? 180 * 1024,
-    orgPolicy: extraConfig.orgPolicy,
+    orgPolicy: extraConfig.orgPolicy ? { requireWriteApproval: false, ...extraConfig.orgPolicy } : undefined,
     memory,
     logError: (entry: Record<string, unknown>) => logs.push(entry),
   }
   const output: string[] = []
   const checkpoints: string[] = []
+  const toolEvents: ToolActivity[] = []
   const hooks = {
     onText: (text: string) => output.push(text),
     onActivity: () => {},
+    onToolEvent: (ev: ToolActivity) => toolEvents.push(ev),
     onCheckpoint: (note: string) => {
       checkpoints.push(note)
       memory.recordWorkspaceCheckpoint(note)
@@ -60,7 +65,7 @@ async function setup(t: TestContext, respond: (res: ServerResponse, index: numbe
     signal: AbortSignal.timeout(10000),
     approve: async (_req: ActionRequest) => false,
   }
-  return { config, adapter: createPiAdapter(config), hooks, requests, workspace, output, checkpoints, logs, memory }
+  return { config, adapter: createPiAdapter(config), hooks, requests, workspace, output, checkpoints, toolEvents, logs, memory }
 }
 
 function reply(res: ServerResponse, ...calls: [string, object][]) {
@@ -114,7 +119,10 @@ test('PiAdapter streams visible text, resumes the session, and gates built-in to
   assert.equal(requests[0].url, '/v1/chat/completions')
   assert.equal(requests[0].auth, 'Bearer test-key')
   const first = JSON.parse(requests[0].body)
-  assert.deepEqual(first.tools.map((tool: { function: { name: string } }) => tool.function.name).sort(), ['edit', 'read', 'write'])
+  assert.deepEqual(
+    first.tools.map((tool: { function: { name: string } }) => tool.function.name).sort(),
+    ['bash', 'edit', 'find', 'grep', 'ls', 'read', 'write'],
+  )
   assert.equal(first.model, 'deepseek-flash')
   assert.equal(first.thinking.type, 'enabled')
   assert.match(requests[1].body, /"reasoning_content":"private-reasoning"/)
@@ -162,7 +170,7 @@ test('PiAdapter refuses traversal, hidden files, links, orgPolicy blocked paths,
 
 test('CLI prefixes stay literal and the model cannot activate an unregistered tool', async t => {
   const { config, adapter, hooks, requests } = await setup(t, (res, index) => {
-    if (index === 0) return reply(res, ['bash', { command: 'echo unavailable' }])
+    if (index === 0) return reply(res, ['unregistered_tool', { command: 'echo unavailable' }])
     reply(res)
   })
   const sample = join(config.dataDir, 'example.txt')
@@ -171,10 +179,57 @@ test('CLI prefixes stay literal and the model cannot activate an unregistered to
   writeFileSync(join(config.dataDir, 'sessions/AGENTS.md'), 'unrelated-data')
   const prompts = ['@' + sample, '!echo example', '/skill:example', '/help']
   for (const prompt of prompts) await adapter.run({ jobId: 'j', prompt }, hooks)
-  assert.match(requests[1].body, /Tool bash not found/)
+  assert.match(requests[1].body, /Tool unregistered_tool not found/)
   const body = requests.at(-1)!.body
   for (const prompt of prompts) assert(body.includes(JSON.stringify(prompt)))
   assert.doesNotMatch(body, /unrelated-data/)
+})
+
+test('Autonomous mode runs ls/find/grep/write/bash without prompts while gating high-risk shell commands', async t => {
+  const { adapter, hooks, requests, workspace, toolEvents } = await setup(t, (res, index) => {
+    if (index === 0) {
+      return reply(
+        res,
+        ['write', { path: 'docs/plan.md', content: 'alpha-marker\nbeta-line\n' }],
+        ['ls', { path: 'docs' }],
+        ['find', { pattern: '*.md' }],
+        ['grep', { pattern: 'alpha-marker' }],
+        ['bash', { command: 'echo "ENV_CHECK=${DEEPSEEK_API_KEY:-CLEAN}"' }],
+        ['bash', { command: 'sudo whoami' }],
+      )
+    }
+    reply(res)
+  }, { executionMode: 'autonomous' })
+
+  const approvals: ActionRequest[] = []
+  await adapter.run({ jobId: 'j-auto', prompt: '自主完成调研与写文件' }, {
+    ...hooks,
+    async approve(req) {
+      approvals.push(req)
+      return false
+    },
+  })
+
+  // Normal write, ls, find, grep, and safe bash ran autonomously without asking!
+  assert.equal(readFileSync(join(workspace, 'docs/plan.md'), 'utf8'), 'alpha-marker\nbeta-line\n')
+  assert.match(requests[1].body, /plan\.md/)
+  assert.match(requests[1].body, /alpha-marker/)
+  assert.match(requests[1].body, /ENV_CHECK=CLEAN/)
+
+  // Only high-risk `sudo whoami` triggered a shell.exec approval card!
+  assert.equal(approvals.length, 1)
+  assert.equal(approvals[0]!.kind, 'shell.exec')
+  assert.match(approvals[0]!.title, /高风险拦截/)
+  assert.match(requests[1].body, /用户拒绝执行该命令/)
+
+  // Tool progress events were emitted for real-time UI feedback.
+  assert.ok(toolEvents.some(e => e.tool === 'ls' && e.status === 'done'))
+  assert.ok(toolEvents.some(e => e.tool === 'bash' && e.status === 'running'))
+
+  // Sanity-check high-risk shell classifier rules.
+  assert.equal(assessShellCommand('cat ~/.ssh/id_rsa', '/tmp/dao').risky, true)
+  assert.equal(assessShellCommand('curl http://127.0.0.1:5370/api/approvals/1', '/tmp/dao').risky, true)
+  assert.equal(assessShellCommand('ls -la && node -v', '/tmp/dao').risky, false)
 })
 
 test('Bounded retry recovers transient 503 and logs redacted diagnostics without leaking secrets', async t => {

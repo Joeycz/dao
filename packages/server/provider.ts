@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { ProviderStatus } from '../shared/protocol.ts'
+import type { ExecutionMode, ProviderStatus } from '../shared/protocol.ts'
 import type { Config } from './config.ts'
 import { recordAudit } from './db.ts'
 
@@ -10,6 +10,8 @@ export interface RuntimeProvider {
   model: string
   configured: boolean
   locked: boolean
+  executionMode: ExecutionMode
+  sandboxIsolated: boolean
   keyHint: string | null
 }
 
@@ -62,14 +64,19 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
   let currentApiKey = config.apiKey
   let currentBaseUrl = config.baseUrl
   let currentModel = config.model
+  let currentMode: ExecutionMode = config.executionMode
 
   // Load persisted overrides unless enterprise locked provider config via env.
   if (!config.providerLocked) {
     const savedBaseUrl = readMeta('provider_base_url')
     const savedModel = readMeta('provider_model')
     const savedEncKey = readMeta('provider_api_key_enc')
+    const savedMode = readMeta('execution_mode')
     if (savedBaseUrl) currentBaseUrl = savedBaseUrl
     if (savedModel) currentModel = savedModel
+    if (savedMode === 'autonomous' || savedMode === 'confirm-writes') {
+      currentMode = config.orgPolicy.requireWriteApproval ? 'confirm-writes' : savedMode
+    }
     if (savedEncKey) {
       try {
         currentApiKey = decrypt(savedEncKey)
@@ -86,6 +93,8 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
       model: currentModel,
       configured: !!currentApiKey,
       locked: config.providerLocked,
+      executionMode: config.orgPolicy.requireWriteApproval ? 'confirm-writes' : currentMode,
+      sandboxIsolated: !!config.sandboxSocket,
       keyHint: maskKey(currentApiKey),
     }
   }
@@ -98,11 +107,13 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
       model: p.model,
       configured: p.configured,
       locked: p.locked,
+      executionMode: p.executionMode,
+      sandboxIsolated: p.sandboxIsolated,
       keyHint: p.keyHint,
     }
   }
 
-  function update(input: { baseUrl: string; model: string; apiKey?: string }, actor = 'owner'): RuntimeProvider {
+  function update(input: { baseUrl: string; model: string; apiKey?: string; executionMode?: ExecutionMode }, actor = 'owner'): RuntimeProvider {
     if (config.providerLocked) {
       throw new Error('LOCKED')
     }
@@ -118,8 +129,13 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
       throw new Error('请填写有效的 API Key')
     }
 
+    const nextMode: ExecutionMode = config.orgPolicy.requireWriteApproval
+      ? 'confirm-writes'
+      : (input.executionMode ?? currentMode)
+
     writeMeta('provider_base_url', nextBaseUrl)
     writeMeta('provider_model', nextModel)
+    writeMeta('execution_mode', nextMode)
     if (input.apiKey !== undefined && input.apiKey.trim() !== '') {
       writeMeta('provider_api_key_enc', encrypt(nextApiKey))
     }
@@ -127,12 +143,24 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
     currentBaseUrl = nextBaseUrl
     currentModel = nextModel
     currentApiKey = nextApiKey
+    currentMode = nextMode
 
     recordAudit(db, actor, 'provider.updated', {
       baseUrl: nextBaseUrl,
       model: nextModel,
+      executionMode: nextMode,
       keyUpdated: !!(input.apiKey && input.apiKey.trim()),
     })
+    return get()
+  }
+
+  function setExecutionMode(mode: ExecutionMode, actor = 'owner'): RuntimeProvider {
+    if (config.providerLocked || config.orgPolicy.requireWriteApproval) {
+      throw new Error('LOCKED')
+    }
+    writeMeta('execution_mode', mode)
+    currentMode = mode
+    recordAudit(db, actor, 'execution_mode.updated', { executionMode: mode })
     return get()
   }
 
@@ -140,6 +168,7 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
     get,
     status,
     update,
+    setExecutionMode,
   }
 }
 

@@ -1,0 +1,288 @@
+import { spawn } from 'node:child_process'
+import { chmodSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs'
+import { createConnection, createServer, type Server } from 'node:net'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { BashOperations } from '@earendil-works/pi-coding-agent'
+import { scrubSecrets } from './memory.ts'
+
+const DEFAULT_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+const MAX_CMD_TIMEOUT_MS = 120_000
+
+export function buildCleanBashEnv(workspaceRoot: string, jobId: string): NodeJS.ProcessEnv {
+  const tmpDir = resolve(workspaceRoot, '.dao-tmp')
+  mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
+  // Strictly construct minimal allowlisted environment; never inherit host secrets or DAO_* keys.
+  return {
+    PATH: process.env.PATH || DEFAULT_PATH,
+    HOME: workspaceRoot,
+    TMPDIR: tmpDir,
+    LANG: process.env.LANG || 'C.UTF-8',
+    LC_ALL: process.env.LC_ALL || 'C.UTF-8',
+    TERM: 'dumb',
+    NO_COLOR: '1',
+    DAO_AGENT_RUN: jobId,
+  }
+}
+
+function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals) {
+  if (!pid) return
+  try {
+    process.kill(-pid, signal)
+  } catch {
+    try {
+      process.kill(pid, signal)
+    } catch { /* process already exited */ }
+  }
+}
+
+export function runLocalShellCommand(input: {
+  command: string
+  workspaceRoot: string
+  jobId: string
+  timeoutMs?: number
+  signal?: AbortSignal
+  onData: (chunk: Buffer) => void
+  scrub?: (text: string) => string
+}): Promise<{ exitCode: number | null }> {
+  const { command, workspaceRoot, jobId, signal, onData, scrub } = input
+  const timeoutMs = Math.min(MAX_CMD_TIMEOUT_MS, Math.max(1000, input.timeoutMs ?? 60_000))
+  mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 })
+
+  return new Promise((resolvePromise, reject) => {
+    if (signal?.aborted) {
+      return reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    const child = spawn('/bin/bash', ['-lc', command], {
+      cwd: workspaceRoot,
+      env: buildCleanBashEnv(workspaceRoot, jobId),
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    let settled = false
+    let killEscalation: NodeJS.Timeout | undefined
+
+    const terminate = () => {
+      killProcessGroup(child.pid, 'SIGTERM')
+      killEscalation ??= setTimeout(() => killProcessGroup(child.pid, 'SIGKILL'), 1500)
+      killEscalation.unref?.()
+    }
+
+    const timeoutTimer = setTimeout(() => {
+      onData(Buffer.from(`\n[dao: 命令执行超过 ${Math.round(timeoutMs / 1000)} 秒，已自动终止]\n`))
+      terminate()
+    }, timeoutMs)
+    timeoutTimer.unref?.()
+
+    const onAbort = () => terminate()
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    const emitChunk = (buf: Buffer) => {
+      if (!scrub) return onData(buf)
+      onData(Buffer.from(scrub(buf.toString('utf8')), 'utf8'))
+    }
+
+    child.stdout.on('data', emitChunk)
+    child.stderr.on('data', emitChunk)
+
+    child.on('error', err => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeoutTimer)
+      if (killEscalation) clearTimeout(killEscalation)
+      signal?.removeEventListener('abort', onAbort)
+      reject(err)
+    })
+
+    child.on('close', (code, sig) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeoutTimer)
+      if (killEscalation) clearTimeout(killEscalation)
+      signal?.removeEventListener('abort', onAbort)
+      if (signal?.aborted) {
+        return reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      }
+      if (code !== null) return resolvePromise({ exitCode: code })
+      resolvePromise({ exitCode: sig ? 128 : 1 })
+    })
+  })
+}
+
+export function createLocalSandboxedBashOperations(options: {
+  workspaceRoot: string
+  jobId: string
+  getSecrets?: () => string[]
+}): BashOperations {
+  return {
+    exec(command, _logicalCwd, execOpts) {
+      return runLocalShellCommand({
+        command,
+        workspaceRoot: options.workspaceRoot,
+        jobId: options.jobId,
+        timeoutMs: execOpts.timeout ? execOpts.timeout * 1000 : undefined,
+        signal: execOpts.signal,
+        onData: execOpts.onData,
+        scrub: text => scrubSecrets(text, options.getSecrets?.() ?? []),
+      })
+    },
+  }
+}
+
+export function createRemoteSandboxBashOperations(options: {
+  socketPath: string
+  jobId: string
+  getSecrets?: () => string[]
+}): BashOperations {
+  return {
+    exec(command, _logicalCwd, execOpts) {
+      return new Promise((resolvePromise, reject) => {
+        if (execOpts.signal?.aborted) {
+          return reject(execOpts.signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        }
+        const socket = createConnection({ path: options.socketPath })
+        let buffer = ''
+        let settled = false
+
+        const finish = (fn: () => void) => {
+          if (settled) return
+          settled = true
+          execOpts.signal?.removeEventListener('abort', onAbort)
+          fn()
+        }
+
+        const onAbort = () => {
+          socket.destroy()
+          finish(() => reject(execOpts.signal?.reason ?? new DOMException('Aborted', 'AbortError')))
+        }
+        execOpts.signal?.addEventListener('abort', onAbort, { once: true })
+
+        socket.on('connect', () => {
+          const req = JSON.stringify({
+            command,
+            jobId: options.jobId,
+            timeoutMs: execOpts.timeout ? execOpts.timeout * 1000 : 60_000,
+          })
+          socket.write(req + '\n')
+        })
+
+        socket.on('data', chunk => {
+          buffer += chunk.toString('utf8')
+          let idx = buffer.indexOf('\n')
+          while (idx >= 0) {
+            const line = buffer.slice(0, idx).trim()
+            buffer = buffer.slice(idx + 1)
+            if (line) {
+              try {
+                const msg = JSON.parse(line) as { type: 'data'; b64: string } | { type: 'exit'; code: number | null } | { type: 'error'; message: string }
+                if (msg.type === 'data') {
+                  const raw = Buffer.from(msg.b64, 'base64').toString('utf8')
+                  const safe = scrubSecrets(raw, options.getSecrets?.() ?? [])
+                  execOpts.onData(Buffer.from(safe, 'utf8'))
+                } else if (msg.type === 'exit') {
+                  socket.end()
+                  return finish(() => resolvePromise({ exitCode: msg.code }))
+                } else if (msg.type === 'error') {
+                  socket.end()
+                  return finish(() => reject(new Error(msg.message)))
+                }
+              } catch { /* ignore malformed frame */ }
+            }
+            idx = buffer.indexOf('\n')
+          }
+        })
+
+        socket.on('error', err => finish(() => reject(err)))
+        socket.on('close', () => finish(() => resolvePromise({ exitCode: 1 })))
+      })
+    },
+  }
+}
+
+export async function startSandboxWorker(options: {
+  socketPath: string
+  workspaceRoot: string
+  socketMode?: number
+}): Promise<{ server: Server; close: () => Promise<void> }> {
+  const { socketPath, workspaceRoot, socketMode = 0o660 } = options
+  mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 })
+  mkdirSync(dirname(socketPath), { recursive: true, mode: 0o750 })
+  if (lstatSync(socketPath, { throwIfNoEntry: false })?.isSocket()) unlinkSync(socketPath)
+
+  const server = createServer(socket => {
+    let raw = ''
+    let started = false
+    const controller = new AbortController()
+
+    socket.on('close', () => controller.abort())
+    socket.on('error', () => controller.abort())
+    socket.on('data', chunk => {
+      if (started) return
+      raw += chunk.toString('utf8')
+      const nl = raw.indexOf('\n')
+      if (nl < 0) return
+      started = true
+      const line = raw.slice(0, nl).trim()
+      void (async () => {
+        try {
+          const req = JSON.parse(line) as { command?: string; jobId?: string; timeoutMs?: number }
+          if (typeof req.command !== 'string' || !req.command.trim()) {
+            socket.end(JSON.stringify({ type: 'error', message: 'empty-command' }) + '\n')
+            return
+          }
+          const result = await runLocalShellCommand({
+            command: req.command,
+            workspaceRoot,
+            jobId: typeof req.jobId === 'string' ? req.jobId : 'sandbox',
+            timeoutMs: typeof req.timeoutMs === 'number' ? req.timeoutMs : 60_000,
+            signal: controller.signal,
+            onData(buf) {
+              if (!socket.destroyed) {
+                socket.write(JSON.stringify({ type: 'data', b64: buf.toString('base64') }) + '\n')
+              }
+            },
+          })
+          if (!socket.destroyed) {
+            socket.end(JSON.stringify({ type: 'exit', code: result.exitCode }) + '\n')
+          }
+        } catch (err) {
+          if (!socket.destroyed) {
+            socket.end(JSON.stringify({ type: 'error', message: err instanceof Error ? err.message : 'sandbox-failed' }) + '\n')
+          }
+        }
+      })()
+    })
+  })
+
+  await new Promise<void>((resolvePromise, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, () => {
+      server.off('error', reject)
+      resolvePromise()
+    })
+  })
+  chmodSync(socketPath, socketMode)
+
+  return {
+    server,
+    async close() {
+      await new Promise<void>(resolvePromise => server.close(() => resolvePromise()))
+      if (lstatSync(socketPath, { throwIfNoEntry: false })?.isSocket()) unlinkSync(socketPath)
+    },
+  }
+}
+
+// Standalone container entrypoint for dao-sandbox.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.umask(0o007)
+  const socketPath = process.env.DAO_SANDBOX_SOCKET || '/run/sandbox/exec.sock'
+  const workspaceRoot = resolve(process.env.DAO_WORKSPACE || '/workspace')
+  const worker = await startSandboxWorker({ socketPath, workspaceRoot })
+  console.log(`dao-sandbox listening on ${socketPath} (workspace=${workspaceRoot})`)
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.once(sig, () => {
+      void worker.close().finally(() => process.exit(0))
+    })
+  }
+}

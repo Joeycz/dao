@@ -1,18 +1,20 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import { z } from 'zod'
-import type { ActionKind } from '../shared/protocol.ts'
+import type { ActionKind, ExecutionMode } from '../shared/protocol.ts'
 
 const orgPolicySchema = z.object({
   maxFileBytes: z.number().int().positive().max(2 * 1024 * 1024).optional(),
   blockedPathPrefixes: z.array(z.string().min(1)).optional(),
   denyActionKinds: z.array(z.enum(['file.write', 'file.edit', 'shell.exec', 'http.request', 'mcp.call', 'browser.action'])).optional(),
+  requireWriteApproval: z.boolean().optional(),
 }).strict()
 
 export interface OrgPolicy {
   maxFileBytes: number
   blockedPathPrefixes: string[]
   denyActionKinds: ActionKind[]
+  requireWriteApproval: boolean
 }
 
 function positiveInt(raw: string | undefined, fallback: number, name: string): number {
@@ -26,22 +28,28 @@ function loadOrgPolicy(path?: string): OrgPolicy {
   const defaults: OrgPolicy = {
     maxFileBytes: 2 * 1024 * 1024,
     blockedPathPrefixes: [],
-    denyActionKinds: ['shell.exec', 'http.request', 'mcp.call', 'browser.action'],
+    denyActionKinds: ['http.request', 'mcp.call', 'browser.action'],
+    requireWriteApproval: false,
   }
   if (!path) return defaults
   const resolved = resolve(path)
   if (!existsSync(resolved)) throw new Error(`组织策略文件不存在: ${resolved}`)
   const parsed = orgPolicySchema.parse(JSON.parse(readFileSync(resolved, 'utf8')))
   return {
-    // Enterprise policy can only tighten, never loosen Phase 1 baselines.
+    // Enterprise policy can only tighten, never loosen baselines.
     maxFileBytes: Math.min(defaults.maxFileBytes, parsed.maxFileBytes ?? defaults.maxFileBytes),
     blockedPathPrefixes: parsed.blockedPathPrefixes ?? [],
     denyActionKinds: Array.from(new Set([...defaults.denyActionKinds, ...(parsed.denyActionKinds ?? [])])),
+    requireWriteApproval: parsed.requireWriteApproval ?? false,
   }
 }
 
 export function configuration(env: NodeJS.ProcessEnv) {
   const socket = env.DAO_SOCKET || undefined
+  const sandboxSocket = env.DAO_SANDBOX_SOCKET || undefined
+  if (sandboxSocket && !isAbsolute(sandboxSocket)) {
+    throw new Error('DAO_SANDBOX_SOCKET 必须为绝对路径')
+  }
   const port = Number(env.DAO_PORT || 5370)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('DAO_PORT 无效')
   const origin = new URL(socket ? env.DAO_ORIGIN || '' : `http://127.0.0.1:${port}`)
@@ -53,12 +61,22 @@ export function configuration(env: NodeJS.ProcessEnv) {
   const ownerLogin = (env.DAO_OWNER_LOGIN || 'owner@dao.invalid').trim()
   if (!ownerLogin) throw new Error('DAO_OWNER_LOGIN 不能为空')
 
+  const orgPolicy = loadOrgPolicy(env.DAO_ORG_POLICY_PATH)
+  const rawMode = (env.DAO_EXECUTION_MODE || 'autonomous').trim()
+  if (rawMode !== 'autonomous' && rawMode !== 'confirm-writes') {
+    throw new Error('DAO_EXECUTION_MODE 必须为 autonomous 或 confirm-writes')
+  }
+  const executionMode: ExecutionMode = orgPolicy.requireWriteApproval ? 'confirm-writes' : rawMode
+
   return {
     dataDir,
     socket,
+    sandboxSocket,
     origin,
     port,
     ownerLogin,
+    executionMode,
+    localCallerGuard: env.DAO_LOCAL_CALLERS !== 'off' && env.DAO_LOCAL_CALLERS !== '0',
     providerLocked: env.DAO_LOCK_PROVIDER === '1' || env.DAO_LOCK_PROVIDER === 'true',
     apiKey: env.DEEPSEEK_API_KEY?.trim() || '',
     model: env.DAO_MODEL || 'deepseek-flash',
@@ -69,7 +87,7 @@ export function configuration(env: NodeJS.ProcessEnv) {
     maxSsePerSession: positiveInt(env.DAO_MAX_SSE_PER_SESSION, 5, 'DAO_MAX_SSE_PER_SESSION'),
     compactThresholdBytes: positiveInt(env.DAO_COMPACT_THRESHOLD_BYTES, 180 * 1024, 'DAO_COMPACT_THRESHOLD_BYTES'),
     retryDelaysMs: [2000, 5000, 10000],
-    orgPolicy: loadOrgPolicy(env.DAO_ORG_POLICY_PATH),
+    orgPolicy,
   }
 }
 

@@ -1,9 +1,31 @@
 services:
+  sandbox:
+    build:
+      context: .
+      dockerfile: Dockerfile.sandbox
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
+    mem_limit: 1g
+    # Isolated workspace execution container: zero access to /data, dao.db, or model API keys.
+    volumes:
+      - workspace:/workspace
+      - sandbox-sock:/run/sandbox
+    healthcheck:
+      test: [CMD, node, -e, "process.exit(require('fs').statSync('/run/sandbox/exec.sock').isSocket() ? 0 : 1)"]
+      interval: 3s
+      retries: 15
+
   dao:
     build:
       context: .
       args:
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+    depends_on:
+      sandbox: { condition: service_healthy }
     restart: unless-stopped
     ports:
       - "127.0.0.1:5370:5370"
@@ -12,17 +34,25 @@ services:
       - DAO_MODEL
       - DAO_BASE_URL
       - DAO_OWNER_LOGIN
+      - DAO_EXECUTION_MODE
+      - DAO_LOCK_PROVIDER
       - DAO_SILENCE_TIMEOUT_MS
       - DAO_APPROVAL_TTL_MS
+      - DAO_SANDBOX_SOCKET=/run/sandbox/exec.sock
     volumes:
       - data:/data
+      - workspace:/data/workspace
+      - sandbox-sock:/run/sandbox
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     healthcheck:
-      test: [CMD, node, -e, "fetch('http://127.0.0.1:5370/').then(r=>process.exit(r.ok?0:1))"]
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:5370/api/health').then(r=>process.exit(r.ok?0:1))"]
       interval: 5s
       retries: 12
+
 volumes:
   data:
+  workspace:
+  sandbox-sock:

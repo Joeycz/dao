@@ -327,6 +327,11 @@ export function createTimeline(options: {
           onActivity() {
             state.lastActivityAt = Date.now()
           },
+          onToolEvent(activity) {
+            if (signal.aborted) return
+            state.lastActivityAt = Date.now()
+            emit({ type: 'job.tool', data: { jobId: job.id, activity } })
+          },
           onText(delta) {
             if (signal.aborted) return
             state.lastActivityAt = Date.now()

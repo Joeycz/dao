@@ -34,13 +34,15 @@
 
 ## 当前进展
 
-**`v0.1.0 (Phase 1 完成)` — Pi + Web + Desktop 纯私网瘦客户端 + 零信任私网完整首版**
+**`v0.2.0` — 工位全自主执行 + 外围零信任纵深防御（双容器沙箱 + 出境 LLM 代理 + 内核进程防伪）**
 
-- ✅ **存储与增量同步**：SQLite WAL（支持在线热备）+ `PRAGMA user_version` 迁移 + 8 张规范化表；`/api/jobs` 游标分页 + `/api/artifacts/:id` 预览懒加载 + 增量 SSE（`job.delta` / `Last-Event-ID` / 单会话连接上限 / 温和背压）
-- ✅ **配对与多端鉴权**：永久 `instance_id`、内部 `session_secret` 与短期一次性配对码三权解耦；`/api/pair` 令牌桶限流；Cookie + `Authorization: Bearer` 双鉴权与单设备吊销；`DAO_OWNER_LOGIN` 参数化
-- ✅ **执行器与可靠性**：`ExecutorAdapter` 抽象 + `PiAdapter`（DeepSeek）生产加固：90s 静默看门狗、24h 审批 TTL、5s 优雅停机、有界退避重试、脱敏 stderr 诊断、写盘 Checkpoint 防脑裂、75% 水位 Pre-Compaction Memory Flush（`MEMORY.md` + FTS5）
-- ✅ **零信任私网与云端引导瘦客户端**：共享 GID 1001 + `0660` Socket 彻底移除 `CAP_DAC_OVERRIDE`；`deploy/mesh` 全容器加固 + 国内反代模式（`DAO_MESH_TLS=proxy`）；Electron Desktop 首屏即进入云服务引导页（阿里云 / 腾讯云 / 火山引擎 / 华为云 / Docker 指引 + AI 代装 Prompt + `dao://connect` 一键接入 + Dao 托管云预留位 + 页内离线恢复）；Web / Desktop 统一 3 步初始化向导，支持页面内加密热配置模型 API Key（免改 `.env` 重启）
-- ✅ **自动化验证**：14 项覆盖安全边界、健壮性与前端端到端的回归测试全部通过
+- ✅ **工位全自主工具集（参考 Dreamshift）**：`PiAdapter` 解锁完整工作区工具 **`ls / find / grep / read / write / edit / bash`**，默认 `autonomous` 工位全自主模式（不再每改一个文件就弹审批卡，支持随时切换回 `confirm-writes` 逐次审批模式）；高危/越权命令（`sudo`、破坏性删除、`~/.ssh`、`dao.db`、控制面 API）自动触发 Sentinel `shell.exec` 审批卡，前端实时展示工具执行步骤条
+- ✅ **外围零信任纵深防御**：
+  - **控制面出境 LLM 代理**（`llm-proxy.ts`）：Pi 仅拿到单轮短期 dummy lease，真实 API Key 仅在控制面出境边界注入，永不进入 `bash` 环境或沙箱；
+  - **Docker 双容器物理隔离**（`Dockerfile.sandbox` + `compose.yaml` + `deploy/mesh/compose.yaml`）：`dao-sandbox` 容器仅挂 `/workspace` 与共享 `0660` 执行 Socket（零 `/data`、零 `dao.db`、零 API Key、`cap_drop: ALL`、内存与 PIDs 限制）；
+  - **本机内核调用者进程防伪**（`localcaller.ts`）：本机模式下通过 `lsof`/`/proc` 反查 TCP 对端进程树（Fail-Closed），阻止 `bash` 派生子进程冒充人类调用配对、审批、改配置或吊销设备接口
+- ✅ **存储、配对、同步与云端引导底座**：SQLite WAL + `PRAGMA user_version` 迁移 + 8 张规范化表；游标分页 + `artifacts` 懒加载（支持 GFM Markdown 渲染与源码切换）+ 增量 SSE；三权解耦配对与单设备吊销；Desktop 云端引导页（阿里云 / 腾讯云 / 火山引擎 / 华为云 / Docker / Dao 托管云占位 + `dao://connect` 一键自动配对）与 Web 页面加密热配置模型
+- ✅ **自动化验证**：**22 项**覆盖安全边界（含真实子进程攻击防伪、Unix Socket 沙箱、LLM 代理、TOCTOU、看门狗、压缩记忆、前端端到端）的回归测试全部通过
 
 ---
 

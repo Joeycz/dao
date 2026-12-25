@@ -94,6 +94,8 @@ h1 {
 .form-actions { display: flex; gap: 10px }
 .form-actions .secondary { min-width: 96px; height: 48px; border: 1px solid var(--line); border-radius: 12px }
 .secondary { border: 1px solid var(--line); background: var(--surface) }
+.dialog-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px }
+.dialog-actions button { min-height: 38px; font-size: 13px }
 .full-btn { width: 100%; min-height: 40px; margin-bottom: 14px }
 .code-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px }
 .token, .composer {
@@ -131,6 +133,12 @@ time { display: block; font-size: 12px; color: var(--muted); text-align: center;
 .turn-head { display: flex; gap: 8px; align-items: center; margin: 23px 0 8px; font-size: 13px; color: var(--muted) }
 .turn-head strong { font: bold 19px Georgia, serif; color: var(--ink) }
 .turn-head button { margin-left: auto; font-size: 13px }
+.tool-strip { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px }
+.tool-pill { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--muted) }
+.tool-pill b { color: var(--ink); font-family: ui-monospace, Consolas, monospace; font-weight: 600 }
+.tool-pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px }
+.tool-pill.running { border-color: var(--accent); color: var(--accent); background: var(--tint) }
+.tool-pill.error { border-color: var(--warning); color: var(--warning) }
 .running { color: var(--accent) }
 .running::after { content: '…' }
 .waiting, .failed, [role="alert"] { color: var(--warning) }

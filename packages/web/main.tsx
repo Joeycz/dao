@@ -352,7 +352,7 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact }: {
     {empty ? <>
       <img className="art" src="/landscape.svg" alt="" />
       <h1>今天想做点什么？</h1>
-    </> : <Timeline jobs={state.jobs} hasMore={state.hasMore} loadingMore={loadingMore}
+    </> : <Timeline jobs={state.jobs} activities={state.activities} hasMore={state.hasMore} loadingMore={loadingMore}
       loadMore={loadMore} post={post} getArtifact={getArtifact} />}
     <div className="column compose-area">
       {!state.configured && <p className="notice">服务端已锁定模型配置且未提供 API Key，请联系管理员配置 <code>DEEPSEEK_API_KEY</code>。</p>}
@@ -369,7 +369,8 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact }: {
           }} />
         <div className="toolbar">
           <span role="status">
-            {pending ? (!online || retrying ? '待发送 · 恢复连接后自动重试' : '发送中…') : <><Cpu size={16} />{state.executor} · {state.model}</>}
+            {pending ? (!online || retrying ? '待发送 · 恢复连接后自动重试' : '发送中…')
+              : <><Cpu size={16} />{state.executor} · {state.model} · {state.executionMode === 'autonomous' ? '工位自主' : '写前审批'}</>}
           </span>
           <button className="primary" aria-label="发送" title="发送" disabled={!draft.trim() || !!pending || !state.configured}>
             <ArrowUp size={22} />
@@ -415,6 +416,13 @@ function App() {
     if (res.status === 'ok') setSessions(await listSessions())
   }
 
+  async function handleToggleMode() {
+    if (!state || state.providerLocked) return
+    const next = state.executionMode === 'autonomous' ? 'confirm-writes' : 'autonomous'
+    const res = await post<{ ok: true; provider: ProviderStatus }>('/execution-mode', { mode: next })
+    if (res.status === 'ok') applyProvider(res.data.provider)
+  }
+
   const needsModelSetup = !!state && !state.configured && !state.providerLocked
 
   useEffect(() => {
@@ -446,11 +454,18 @@ function App() {
         <dt>执行器</dt><dd>{state?.executor}</dd>
         <dt>模型</dt><dd>{state?.model}</dd>
         <dt>密钥状态</dt><dd>{state?.configured ? (state.keyHint || '已配置') : '未配置'}</dd>
+        <dt>运行模式</dt><dd>{state?.executionMode === 'autonomous' ? '工位全自主（高危命令审批）' : '修改与命令均需审批'}</dd>
+        <dt>执行隔离</dt><dd>{state?.sandboxIsolated ? '独立 dao-sandbox 沙箱容器' : '受限工作区 + 进程防伪校验'}</dd>
       </dl>
-      {state && !state.providerLocked && <button type="button" className="secondary full-btn" onClick={() => {
-        dialog.current?.close()
-        setEditingModel(true)
-      }}><Settings2 size={15} />修改模型与 API 配置</button>}
+      {state && !state.providerLocked && <div className="dialog-actions">
+        <button type="button" className="secondary" onClick={() => void handleToggleMode()}>
+          切换为{state.executionMode === 'autonomous' ? '写前逐次审批' : '工位全自主'}
+        </button>
+        <button type="button" className="secondary" onClick={() => {
+          dialog.current?.close()
+          setEditingModel(true)
+        }}><Settings2 size={15} />模型配置</button>
+      </div>}
       <div className="dialog-section">
         <div className="dialog-subtitle">
           <span>已配对设备 ({sessions.length})</span>

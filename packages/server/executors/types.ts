@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { ActionKind } from '../../shared/protocol.ts'
+import type { ActionKind, ToolActivity } from '../../shared/protocol.ts'
 
 export interface ActionRequest {
   kind: ActionKind
@@ -15,6 +15,7 @@ export interface ExecutorHooks {
   signal: AbortSignal
   onText: (delta: string) => void
   onActivity: () => void
+  onToolEvent?: (activity: ToolActivity) => void
   approve: (request: ActionRequest) => Promise<boolean>
   onCheckpoint: (note: string) => void
 }

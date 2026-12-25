@@ -1,0 +1,24 @@
+FROM node:24-bookworm-slim
+WORKDIR /app
+ENV NODE_ENV=production DAO_WORKSPACE=/workspace DAO_SANDBOX_SOCKET=/run/sandbox/exec.sock
+
+# Install practical workspace CLI tools inside the isolated sandbox container (zero secrets / zero DB access).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends bash ca-certificates curl git jq python3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd -g 1001 dao-sock \
+ && usermod -aG dao-sock node \
+ && mkdir -p /workspace /run/sandbox \
+ && chown node:node /workspace \
+ && chown node:dao-sock /run/sandbox \
+ && chmod 700 /workspace \
+ && chmod 2750 /run/sandbox
+
+COPY package.json ./
+COPY packages/server/sandbox-worker.ts packages/server/sandbox-worker.ts
+COPY packages/server/memory.ts packages/server/memory.ts
+COPY packages/server/db.ts packages/server/db.ts
+COPY packages/shared/protocol.ts packages/shared/protocol.ts
+
+USER node
+CMD ["node", "packages/server/sandbox-worker.ts"]

@@ -7,9 +7,11 @@ import { z } from 'zod'
 import type { HealthStatus, JobsPage } from '../shared/protocol.ts'
 import { AuthError, createAuthService, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS } from './auth.ts'
 import type { Config } from './config.ts'
-import { listAuditEvents, openDatabase } from './db.ts'
+import { listAuditEvents, openDatabase, recordAudit } from './db.ts'
 import { createPiAdapter } from './executors/pi.ts'
 import type { ExecutorAdapter } from './executors/types.ts'
+import { createLlmProxy } from './llm-proxy.ts'
+import { createLocalCallerInspector, type LocalCallerInspector } from './localcaller.ts'
 import { createMemoryStore } from './memory.ts'
 import { createAuditNotificationSink, type NotificationSink } from './notify.ts'
 import { createProviderStore } from './provider.ts'
@@ -33,12 +35,22 @@ interface StreamClient {
 export interface CreateAppOptions {
   executor?: ExecutorAdapter
   notify?: NotificationSink
+  localCaller?: LocalCallerInspector
   rateLimit?: {
     rateWindowMs?: number
     maxAttemptsPerWindow?: number
     baseLockoutMs?: number
   }
 }
+
+const HUMAN_ONLY_POST_PATHS = [
+  /^\/api\/pair$/,
+  /^\/api\/pairing-codes$/,
+  /^\/api\/sessions\/[^/]+\/revoke$/,
+  /^\/api\/provider$/,
+  /^\/api\/execution-mode$/,
+  /^\/api\/approvals\/[^/]+$/,
+]
 
 export function createApp(config: Config, options: CreateAppOptions = {}) {
   const app = Fastify({ bodyLimit: 128 * 1024, exposeHeadRoutes: false })
@@ -47,6 +59,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   const db = openDatabase(dataDir)
   const auth = createAuthService(db, dataDir, options.rateLimit)
   const provider = createProviderStore(db, config, auth.sessionSecret)
+  const llmProxy = createLlmProxy(provider)
+  const localCaller = options.localCaller ?? createLocalCallerInspector({ enabled: config.localCallerGuard })
   const memory = createMemoryStore(db, dataDir, () => {
     const key = provider.get().apiKey
     return key ? [key] : []
@@ -54,6 +68,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   const notify = options.notify ?? createAuditNotificationSink(db)
   const executor = options.executor ?? createPiAdapter({
     dataDir,
+    sandboxSocket: config.sandboxSocket,
+    llmProxy,
     getProvider: () => provider.get(),
     compactThresholdBytes: config.compactThresholdBytes,
     retryDelaysMs: config.retryDelaysMs,
@@ -191,6 +207,25 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     if (req.method === 'POST') {
       if (!h['x-dao-client'] || h['sec-fetch-site'] === 'cross-site') throw new RequestError(403, '请求来源无效')
       if (!z.uuidv4().safeParse(h['idempotency-key']).success) throw new RequestError(400, '缺少有效的请求标识')
+
+      // Local mode peer-process guard (Dreamshift local-callers model):
+      // block agent-spawned bash/curl child processes from calling human-only control plane APIs.
+      const pathOnly = (req.url || '').split('?')[0] || ''
+      if (!socket && HUMAN_ONLY_POST_PATHS.some(re => re.test(pathOnly))) {
+        const remotePort = req.socket?.remotePort
+        const localPort = req.socket?.localPort
+        if (remotePort && localPort) {
+          const verdict = await localCaller.classifyTcpCaller(remotePort, localPort)
+          if (verdict.role !== 'human') {
+            recordAudit(db, 'agent', 'security.agent_caller_blocked', {
+              path: pathOnly,
+              reason: verdict.reason,
+              pid: verdict.pid ?? null,
+            })
+            throw new RequestError(403, '该操作仅限人类在客户端执行，禁止智能体进程调用')
+          }
+        }
+      }
     }
   })
 
@@ -209,11 +244,12 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     const payload: HealthStatus = {
       ok: true,
       service: 'dao',
-      version: '0.1.0',
+      version: '0.2.0',
       instanceId: auth.instanceId,
       executor: executor.displayName,
       configured: p.configured,
       providerLocked: p.locked,
+      executionMode: p.executionMode,
     }
     return payload
   })
@@ -296,6 +332,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         baseUrl: z.string().trim().url(),
         model: z.string().trim().min(1).max(128),
         apiKey: z.string().trim().max(512).optional(),
+        executionMode: z.enum(['autonomous', 'confirm-writes']).optional(),
         testConnection: z.boolean().optional(),
       }).parse(req.body)
 
@@ -329,7 +366,10 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       }
 
       try {
-        provider.update({ baseUrl: body.baseUrl, model: body.model, apiKey: body.apiKey }, session.deviceName)
+        provider.update(
+          { baseUrl: body.baseUrl, model: body.model, apiKey: body.apiKey, executionMode: body.executionMode },
+          session.deviceName,
+        )
       } catch (err) {
         if (err instanceof Error && err.message === 'LOCKED') {
           throw new RequestError(403, '服务端已锁定模型配置，请联系管理员通过环境变量调整')
@@ -337,6 +377,17 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         throw new RequestError(400, err instanceof Error ? err.message : '模型配置无效')
       }
       timeline.start()
+      return { ok: true, provider: provider.status(executor.displayName) }
+    })
+
+    api.post('/execution-mode', async req => {
+      const session = reqSessions.get(req)!
+      const { mode } = z.object({ mode: z.enum(['autonomous', 'confirm-writes']) }).parse(req.body)
+      try {
+        provider.setExecutionMode(mode, session.deviceName)
+      } catch {
+        throw new RequestError(403, '当前服务器策略已锁定运行模式')
+      }
       return { ok: true, provider: provider.status(executor.displayName) }
     })
 
@@ -354,6 +405,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         baseUrl: p.baseUrl,
         configured: p.configured,
         providerLocked: p.locked,
+        executionMode: p.executionMode,
+        sandboxIsolated: p.sandboxIsolated,
         keyHint: p.keyHint,
         lastEventId: timeline.lastEventId(),
         hasMore: paged.hasMore,
@@ -474,7 +527,10 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     for (const client of Array.from(clients)) closeClient(client)
     await timeline.stop()
   })
-  app.addHook('onClose', async () => db.close())
+  app.addHook('onClose', async () => {
+    await llmProxy.close()
+    db.close()
+  })
 
-  return Object.assign(app, { dao: { auth, db, memory, provider, timeline } })
+  return Object.assign(app, { dao: { auth, db, llmProxy, memory, provider, timeline } })
 }

@@ -1,8 +1,8 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, Check, CircleStop, Code2, Eye, FileText, History, ShieldQuestion, X } from 'lucide-react'
+import { ArrowDown, Check, CircleStop, Code2, Eye, FileText, History, ShieldQuestion, Terminal, X } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import type { Approval, Job } from '../shared/protocol.ts'
+import type { Approval, Job, ToolActivity } from '../shared/protocol.ts'
 import { requestId, type GetArtifact, type Post } from './client.ts'
 
 const statusLabels = {
@@ -104,7 +104,12 @@ const time = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 })
 
-const Turn = memo(function Turn({ job, post, getArtifact }: { job: Job; post: Post; getArtifact: GetArtifact }) {
+const Turn = memo(function Turn({ job, activities, post, getArtifact }: {
+  job: Job
+  activities: ToolActivity[]
+  post: Post
+  getArtifact: GetArtifact
+}) {
   const [busy, setBusy] = useState(false)
   const cancelKeyRef = useRef<string | null>(null)
   const active = ['queued', 'running', 'waiting'].includes(job.status)
@@ -123,6 +128,15 @@ const Turn = memo(function Turn({ job, post, getArtifact }: { job: Job; post: Po
       <span className={job.status}>{statusLabels[job.status]}</span>
       {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
     </div>
+    {activities.length > 0 && <div className="tool-strip" aria-label="工具执行步骤">
+      {activities.map(step => (
+        <span key={step.id} className={`tool-pill ${step.status}`}>
+          <Terminal size={12} />
+          <b>{step.tool}</b>
+          <span>{step.summary}</span>
+        </span>
+      ))}
+    </div>}
     {job.output && <Reply text={job.output} />}
     {job.approvals.map(item =>
       <Permission key={item.id} item={item} waiting={job.status === 'waiting'} post={post} getArtifact={getArtifact} />,
@@ -131,8 +145,9 @@ const Turn = memo(function Turn({ job, post, getArtifact }: { job: Job; post: Po
   </article>
 })
 
-export function Timeline({ jobs, hasMore, loadingMore, loadMore, post, getArtifact }: {
+export function Timeline({ jobs, activities, hasMore, loadingMore, loadMore, post, getArtifact }: {
   jobs: Job[]
+  activities: Record<string, ToolActivity[]>
   hasMore: boolean
   loadingMore: boolean
   loadMore: () => void
@@ -144,7 +159,7 @@ export function Timeline({ jobs, hasMore, loadingMore, loadMore, post, getArtifa
   useLayoutEffect(() => {
     const el = scroll.current!
     if (!paused) el.scrollTop = el.scrollHeight
-  }, [jobs, paused])
+  }, [jobs, activities, paused])
 
   return <div className="history">
     <div className="scroller" ref={scroll} onScroll={({ currentTarget: el }) => {
@@ -156,7 +171,7 @@ export function Timeline({ jobs, hasMore, loadingMore, loadMore, post, getArtifa
             <History size={15} />{loadingMore ? '加载中…' : '加载更早对话'}
           </button>
         </div>}
-        {jobs.map(job => <Turn key={job.id} job={job} post={post} getArtifact={getArtifact} />)}
+        {jobs.map(job => <Turn key={job.id} job={job} activities={activities[job.id] ?? []} post={post} getArtifact={getArtifact} />)}
       </div>
     </div>
     {paused && <button className="latest" onClick={() => setPaused(false)}><ArrowDown size={16} />回到最新</button>}

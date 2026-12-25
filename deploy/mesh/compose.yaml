@@ -26,8 +26,30 @@ services:
       interval: 5s
       retries: 12
 
+  sandbox:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.sandbox
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
+    mem_limit: 1g
+    # Isolated shell sandbox: mounts only /workspace, never /data, dao.db, or secrets.
+    volumes:
+      - workspace:/workspace
+      - sandbox-sock:/run/sandbox
+    healthcheck:
+      test: [CMD, node, -e, "process.exit(require('fs').statSync('/run/sandbox/exec.sock').isSocket() ? 0 : 1)"]
+      interval: 3s
+      retries: 15
+
   dao:
     build: ../..
+    depends_on:
+      sandbox: { condition: service_healthy }
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp]
@@ -38,13 +60,18 @@ services:
       - DAO_MODEL
       - DAO_BASE_URL
       - DAO_OWNER_LOGIN
+      - DAO_EXECUTION_MODE
+      - DAO_LOCK_PROVIDER
       - DAO_SILENCE_TIMEOUT_MS
       - DAO_APPROVAL_TTL_MS
       - DAO_HOME=/data
       - DAO_SOCKET=/data/run/http.sock
+      - DAO_SANDBOX_SOCKET=/run/sandbox/exec.sock
       - DAO_ORIGIN=${DAO_ORIGIN:-http://dao.mesh.internal}
     volumes:
       - data:/data
+      - workspace:/data/workspace
+      - sandbox-sock:/run/sandbox
       - socket:/data/run
     healthcheck:
       test: [CMD, node, -e, "process.exit(require('fs').statSync(process.env.DAO_SOCKET).isSocket() ? 0 : 1)"]
@@ -77,5 +104,7 @@ services:
 volumes:
   control:
   data:
+  workspace:
+  sandbox-sock:
   socket:
   node:

@@ -3,11 +3,13 @@ import type {
   Approval,
   ApprovalDecision,
   ArtifactPayload,
+  ExecutionMode,
   Job,
   JobsPage,
   JobStatus,
   ProviderStatus,
   SessionInfo,
+  ToolActivity,
 } from '../shared/protocol.ts'
 
 // Private HTTP origins may not expose crypto.randomUUID().
@@ -28,10 +30,13 @@ export interface ClientState {
   baseUrl: string
   configured: boolean
   providerLocked: boolean
+  executionMode: ExecutionMode
+  sandboxIsolated: boolean
   keyHint: string | null
   hasMore: boolean
   nextBefore: number | null
   jobs: Job[]
+  activities: Record<string, ToolActivity[]>
 }
 
 export type PostResult<T = unknown> =
@@ -101,18 +106,21 @@ export function useServer() {
       const page = await loadInitial()
       if (!page || controller.signal.aborted) return
       lastEventIdRef.current = page.lastEventId
-      setState({
+      setState(prev => ({
         instanceId: page.instanceId,
         executor: page.executor,
         model: page.model,
         baseUrl: page.baseUrl,
         configured: page.configured,
         providerLocked: page.providerLocked,
+        executionMode: page.executionMode,
+        sandboxIsolated: page.sandboxIsolated,
         keyHint: page.keyHint,
         hasMore: page.hasMore,
         nextBefore: page.nextBefore,
         jobs: page.jobs,
-      })
+        activities: prev?.instanceId === page.instanceId ? prev.activities : {},
+      }))
       setPhase('online')
 
       events = new EventSource(`/api/events?after=${lastEventIdRef.current}`)
@@ -152,6 +160,25 @@ export function useServer() {
           return {
             ...current,
             jobs: current.jobs.with(index, { ...target, output: target.output + delta, updatedAt }),
+          }
+        })
+      })
+
+      events.addEventListener('job.tool', event => {
+        alive(event)
+        const { jobId, activity } = JSON.parse((event as MessageEvent).data) as {
+          jobId: string; activity: ToolActivity
+        }
+        setState(current => {
+          if (!current) return current
+          const existing = current.activities[jobId] ?? []
+          const idx = existing.findIndex(item => item.id === activity.id)
+          const updated = idx < 0
+            ? [...existing.slice(-19), activity]
+            : existing.with(idx, activity)
+          return {
+            ...current,
+            activities: { ...current.activities, [jobId]: updated },
           }
         })
       })
@@ -309,6 +336,8 @@ export function useServer() {
       baseUrl: p.baseUrl,
       configured: p.configured,
       providerLocked: p.locked,
+      executionMode: p.executionMode,
+      sandboxIsolated: p.sandboxIsolated,
       keyHint: p.keyHint,
     } : current)
   }, [])

@@ -1,0 +1,143 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createServer, type Server } from 'node:http'
+import { Readable } from 'node:stream'
+import type { ProviderStore } from './provider.ts'
+
+export interface LlmProxyLease {
+  baseUrl: string
+  token: string
+  revoke: () => void
+}
+
+export interface LlmProxy {
+  issueLease(): Promise<LlmProxyLease>
+  close(): Promise<void>
+}
+
+function safeTokenMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a)
+  const bufB = Buffer.from(b)
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB)
+}
+
+/**
+ * Out-of-band LLM egress proxy running inside Control Plane:
+ * Executor / Pi only receives a short-lived dummy lease token and talks to this loopback proxy;
+ * real provider API key is injected ONLY at the egress boundary and never enters tool or sandbox memory/env.
+ */
+export function createLlmProxy(provider: ProviderStore): LlmProxy {
+  const activeTokens = new Set<string>()
+  let server: Server | null = null
+  let listenUrl: string | null = null
+
+  async function ensureStarted(): Promise<string> {
+    if (listenUrl) return listenUrl
+    server = createServer(async (req, res) => {
+      const authHeader = req.headers.authorization || ''
+      const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
+      let valid = false
+      for (const token of activeTokens) {
+        if (safeTokenMatch(provided, token)) {
+          valid = true
+          break
+        }
+      }
+      if (!valid) {
+        res.writeHead(401, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'unauthorized-proxy-lease' }))
+        return
+      }
+
+      const current = provider.get()
+      if (!current.apiKey) {
+        res.writeHead(503, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'provider-not-configured' }))
+        return
+      }
+
+      const incomingPath = req.url || '/'
+      const base = current.baseUrl.replace(/\/+$/, '')
+      const targetPath = base.endsWith('/v1') && incomingPath.startsWith('/v1/')
+        ? incomingPath.slice(3)
+        : incomingPath
+      const upstreamUrl = `${base}${targetPath}`
+
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      const bodyBuf = chunks.length ? Buffer.concat(chunks) : undefined
+
+      const controller = new AbortController()
+      req.on('close', () => {
+        if (!res.writableEnded) controller.abort()
+      })
+
+      try {
+        const upstreamRes = await fetch(upstreamUrl, {
+          method: req.method || 'POST',
+          headers: {
+            'Content-Type': req.headers['content-type'] || 'application/json',
+            Accept: req.headers.accept || '*/*',
+            Authorization: `Bearer ${current.apiKey}`,
+          },
+          body: req.method === 'GET' || req.method === 'HEAD' ? undefined : bodyBuf,
+          signal: controller.signal,
+        })
+
+        const outHeaders: Record<string, string> = {}
+        const ct = upstreamRes.headers.get('content-type')
+        if (ct) outHeaders['Content-Type'] = ct
+        const cc = upstreamRes.headers.get('cache-control')
+        if (cc) outHeaders['Cache-Control'] = cc
+        res.writeHead(upstreamRes.status, outHeaders)
+
+        if (!upstreamRes.body) {
+          res.end()
+          return
+        }
+        const nodeStream = Readable.fromWeb(upstreamRes.body as unknown as import('node:stream/web').ReadableStream)
+        nodeStream.on('error', () => { if (!res.writableEnded) res.end() })
+        nodeStream.pipe(res)
+      } catch (err) {
+        if (controller.signal.aborted || res.writableEnded) return
+        const message = err instanceof Error ? err.message : 'upstream-proxy-error'
+        res.writeHead(502, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: message }))
+      }
+    })
+
+    await new Promise<void>((resolve, reject) => {
+      server!.once('error', reject)
+      server!.listen(0, '127.0.0.1', () => {
+        server!.off('error', reject)
+        resolve()
+      })
+    })
+    const addr = server.address()
+    if (!addr || typeof addr === 'string') throw new Error('LLM 代理监听失败')
+    listenUrl = `http://127.0.0.1:${addr.port}/v1`
+    return listenUrl
+  }
+
+  return {
+    async issueLease(): Promise<LlmProxyLease> {
+      const baseUrl = await ensureStarted()
+      const token = `dao-lease-${randomBytes(24).toString('base64url')}`
+      activeTokens.add(token)
+      return {
+        baseUrl,
+        token,
+        revoke() {
+          activeTokens.delete(token)
+        },
+      }
+    },
+    async close() {
+      activeTokens.clear()
+      if (!server) return
+      const s = server
+      server = null
+      listenUrl = null
+      await new Promise<void>(resolve => {
+        s.closeAllConnections?.()
+        s.close(() => resolve())
+      })
+    },
+  }
+}
