@@ -18,7 +18,7 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
       displayName: 'Pi',
       async run(input, hooks) {
         runs++
-        const content = `详细内容：${input.prompt}`
+        const content = `# 详细内容：${input.prompt}\n\n- [ ] 待办项\n\n| 事项 | 状态 |\n| --- | --- |\n| 预览 | 正常 |\n`
         if (await hooks.approve({
           kind: 'file.write',
           title: '写入文件 计划.md',
@@ -150,8 +150,15 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
   await t.waitFor(() => assert.match(get('.permission .summary-line')?.textContent ?? '', /简短摘要/))
   // Full preview is NOT rendered until user explicitly clicks lazy-load toggle!
   assert.equal(get('.permission pre'), null)
+  assert.equal(get('.artifact-md'), null)
   get('.artifact-toggle').click()
-  await t.waitFor(() => assert.equal(get('.permission pre')?.textContent, '详细内容：本周计划'))
+  await t.waitFor(() => {
+    assert.equal(get('.artifact-md h1')?.textContent, '详细内容：本周计划')
+    assert.ok(get('.artifact-md table'))
+  })
+  // Toggle to raw source view for security byte-level audit before approving.
+  get('.artifact-mode').click()
+  await t.waitFor(() => assert.match(get('.permission pre')?.textContent ?? '', /# 详细内容：本周计划/))
 
   // Approve using actionHash and stream incremental delta + status completion.
   get('.choices .primary').click()

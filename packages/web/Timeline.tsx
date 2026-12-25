@@ -1,6 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, Check, CircleStop, FileText, History, ShieldQuestion, X } from 'lucide-react'
+import { ArrowDown, Check, CircleStop, Code2, Eye, FileText, History, ShieldQuestion, X } from 'lucide-react'
 import Markdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import type { Approval, Job } from '../shared/protocol.ts'
 import { requestId, type GetArtifact, type Post } from './client.ts'
 
@@ -11,7 +12,7 @@ const statusLabels = {
 
 const Reply = memo(function Reply({ text }: { text: string }) {
   return <div className="reply">
-    <Markdown skipHtml components={{
+    <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
       img: ({ alt }) => alt,
       a: ({ href, children }) => href && /^https?:\/\//i.test(href)
         ? <a href={href} target="_blank" rel="noreferrer noopener">{children}</a>
@@ -26,8 +27,10 @@ function Permission({ item, waiting, post, getArtifact }: {
   post: Post
   getArtifact: GetArtifact
 }) {
+  const isMarkdown = /\.(md|markdown)$/i.test(item.target)
   const [busy, setBusy] = useState(false)
   const [expanded, setExpanded] = useState(false)
+  const [rawView, setRawView] = useState(!isMarkdown)
   const [content, setContent] = useState<string | null>(null)
   const [loadingArtifact, setLoadingArtifact] = useState(false)
   const decisionKeyRef = useRef<{ decision: 'allow' | 'deny'; key: string } | null>(null)
@@ -70,10 +73,25 @@ function Permission({ item, waiting, post, getArtifact }: {
     <summary><ShieldQuestion size={17} />{pending ? '请求 · ' : result + ' · '}<bdi>{item.title}</bdi></summary>
     <p className="summary-line">{item.summary}</p>
     {item.artifactId && <div className="artifact-box">
-      <button type="button" className="artifact-toggle" onClick={() => setExpanded(v => !v)}>
-        <FileText size={15} />{expanded ? '收起完整内容' : '查看完整内容'}
-      </button>
-      {expanded && <pre dir="ltr">{loadingArtifact ? '加载预览中…' : content}</pre>}
+      <div className="artifact-bar">
+        <button type="button" className="artifact-toggle" onClick={() => setExpanded(v => !v)}>
+          <FileText size={15} />{expanded ? '收起完整内容' : '查看完整内容'}
+        </button>
+        {expanded && isMarkdown && !loadingArtifact && <button
+          type="button"
+          className="artifact-mode"
+          onClick={() => setRawView(v => !v)}
+        >
+          {rawView ? <><Eye size={14} />渲染预览</> : <><Code2 size={14} />查看原文</>}
+        </button>}
+      </div>
+      {expanded && (
+        loadingArtifact
+          ? <pre dir="ltr">加载预览中…</pre>
+          : isMarkdown && !rawView
+            ? <div className="artifact-md"><Reply text={content ?? ''} /></div>
+            : <pre dir="ltr">{content}</pre>
+      )}
     </div>}
     {pending && <div className="choices">
       <button disabled={busy} onClick={() => decide('deny')}><X size={15} />拒绝</button>
