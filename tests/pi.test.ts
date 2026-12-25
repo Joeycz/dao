@@ -121,7 +121,7 @@ test('PiAdapter streams visible text, resumes the session, and gates built-in to
   const first = JSON.parse(requests[0].body)
   assert.deepEqual(
     first.tools.map((tool: { function: { name: string } }) => tool.function.name).sort(),
-    ['bash', 'edit', 'find', 'grep', 'ls', 'read', 'write'],
+    ['bash', 'edit', 'find', 'grep', 'ls', 'memory_forget', 'memory_list', 'memory_save', 'memory_search', 'read', 'sub_run', 'write'],
   )
   assert.equal(first.model, 'deepseek-flash')
   assert.equal(first.thinking.type, 'enabled')
@@ -288,5 +288,5 @@ test('Pre-Compaction Memory Flush archives large main.jsonl, scrubs secrets, and
   assert.ok(!core.includes(fakeKey))
   assert.ok(memory.searchMemory('青松').length > 0)
   // Flushed core memory is injected into the new turn's prompt context.
-  assert.match(requests[1].body, /项目代号青松/)
+  assert.match(requests.at(-1)!.body, /项目代号青松/)
 })

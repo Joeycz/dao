@@ -7,6 +7,7 @@ import type {
   ArtifactPayload,
   Job,
   JobStatus,
+  JobUsage,
   StreamEventPayload,
 } from '../shared/protocol.ts'
 import type { Config } from './config.ts'
@@ -61,6 +62,14 @@ interface ApprovalRow {
   expires_at: number
 }
 
+interface UsageRow {
+  provider_id: string | null
+  model: string | null
+  input_tokens: number
+  output_tokens: number
+  duration_ms: number
+}
+
 interface PendingApproval {
   approval: Approval
   resolve: (allow: boolean) => void
@@ -104,6 +113,17 @@ export function createTimeline(options: {
   const updateJobState = db.prepare('UPDATE jobs SET status = ?, output = ?, error = ?, updated_at = ? WHERE id = ?')
   const updateJobOutput = db.prepare('UPDATE jobs SET output = ?, updated_at = ? WHERE id = ?')
   const selectApprovalsByJob = db.prepare('SELECT * FROM approvals WHERE job_id = ? ORDER BY created_at ASC')
+  const selectUsageByJob = db.prepare('SELECT provider_id, model, input_tokens, output_tokens, duration_ms FROM job_usage WHERE job_id = ?')
+  const upsertUsage = db.prepare(`
+    INSERT INTO job_usage (job_id, provider_id, model, input_tokens, output_tokens, duration_ms)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(job_id) DO UPDATE SET
+      provider_id = excluded.provider_id,
+      model = excluded.model,
+      input_tokens = excluded.input_tokens,
+      output_tokens = excluded.output_tokens,
+      duration_ms = excluded.duration_ms
+  `)
   const insertArtifact = db.prepare(`
     INSERT INTO artifacts (id, job_id, mime_type, byte_size, sha256, content, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -117,7 +137,14 @@ export function createTimeline(options: {
   let eventSeq = 0
   const ring: NumberedStreamEvent[] = []
   const pending = new Map<string, PendingApproval>()
-  let active: { job: Job; controller: AbortController; lastActivityAt: number; watchdog: NodeJS.Timeout } | undefined
+  const queuedProviderIds = new Map<string, string>()
+  let active: {
+    job: Job
+    controller: AbortController
+    lastActivityAt: number
+    watchdog: NodeJS.Timeout
+    steerFn: ((note: string) => Promise<void>) | null
+  } | undefined
   let closing = false
   let running: Promise<void> | undefined
 
@@ -128,8 +155,26 @@ export function createTimeline(options: {
     onEvent(numbered)
   }
 
+  function saveArtifact(jobId: string, content: string, mimeType = 'text/plain; charset=utf-8'): string {
+    const artifactId = randomUUID()
+    const sha = createHash('sha256').update(content, 'utf8').digest('hex')
+    const bytes = Buffer.byteLength(content, 'utf8')
+    insertArtifact.run(artifactId, jobId, mimeType, bytes, sha, content, Date.now())
+    return artifactId
+  }
+
   function hydrateJob(row: JobRow): Job {
     const approvals = (selectApprovalsByJob.all(row.id) as unknown as ApprovalRow[]).map(rowToApproval)
+    const usageRow = selectUsageByJob.get(row.id) as unknown as UsageRow | undefined
+    const usage: JobUsage | null = usageRow
+      ? {
+          providerId: usageRow.provider_id,
+          model: usageRow.model,
+          inputTokens: usageRow.input_tokens,
+          outputTokens: usageRow.output_tokens,
+          durationMs: usageRow.duration_ms,
+        }
+      : null
     return {
       seq: row.seq,
       id: row.id,
@@ -141,6 +186,7 @@ export function createTimeline(options: {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       approvals,
+      usage,
     }
   }
 
@@ -196,18 +242,7 @@ export function createTimeline(options: {
     let artifactId: string | null = null
 
     if (request.artifactContent !== undefined) {
-      artifactId = randomUUID()
-      const sha = createHash('sha256').update(request.artifactContent, 'utf8').digest('hex')
-      const bytes = Buffer.byteLength(request.artifactContent, 'utf8')
-      insertArtifact.run(
-        artifactId,
-        job.id,
-        request.artifactMimeType ?? 'text/plain; charset=utf-8',
-        bytes,
-        sha,
-        request.artifactContent,
-        now,
-      )
+      artifactId = saveArtifact(job.id, request.artifactContent, request.artifactMimeType ?? 'text/plain; charset=utf-8')
     }
 
     const expiresAt = now + config.approvalTtlMs
@@ -276,15 +311,18 @@ export function createTimeline(options: {
       const row = selectNextQueued.get() as unknown as JobRow | undefined
       if (!row) return
       const job = hydrateJob(row)
+      const providerId = queuedProviderIds.get(job.id)
+      queuedProviderIds.delete(job.id)
       const controller = new AbortController()
       const { signal } = controller
       const checkIntervalMs = Math.min(1000, Math.max(25, Math.floor(config.silenceTimeoutMs / 4)))
 
       let timedOut = false
-      const state = {
+      const state: NonNullable<typeof active> = {
         job,
         controller,
         lastActivityAt: Date.now(),
+        steerFn: null,
         watchdog: setInterval(() => {
           if (signal.aborted || job.status === 'waiting') return
           if (Date.now() - state.lastActivityAt >= config.silenceTimeoutMs) {
@@ -322,7 +360,7 @@ export function createTimeline(options: {
       }
 
       try {
-        await executor.run({ jobId: job.id, prompt: job.prompt }, {
+        await executor.run({ jobId: job.id, prompt: job.prompt, providerId }, {
           signal,
           onActivity() {
             state.lastActivityAt = Date.now()
@@ -331,6 +369,20 @@ export function createTimeline(options: {
             if (signal.aborted) return
             state.lastActivityAt = Date.now()
             emit({ type: 'job.tool', data: { jobId: job.id, activity } })
+          },
+          onUsage(usage) {
+            job.usage = usage
+            upsertUsage.run(job.id, usage.providerId, usage.model, usage.inputTokens, usage.outputTokens, usage.durationMs)
+            emit({ type: 'job.usage', data: { jobId: job.id, usage } })
+          },
+          onCompaction(record) {
+            emit({ type: 'compaction.created', data: record })
+          },
+          onSaveArtifact(artifact) {
+            return saveArtifact(job.id, artifact.content, artifact.mimeType)
+          },
+          onSteerReady(steerFn) {
+            state.steerFn = steerFn
           },
           onText(delta) {
             if (signal.aborted) return
@@ -395,6 +447,29 @@ export function createTimeline(options: {
     return { statusCode: 200, body }
   }
 
+  async function runIdempotentAsync<T>(scope: string, key: string, payload: unknown, execute: () => Promise<T>): Promise<{ statusCode: number; body: T }> {
+    const now = Date.now()
+    db.prepare('DELETE FROM idempotency_keys WHERE expires_at <= ?').run(now)
+    const scopeKey = `${scope}:${key}`
+    const requestHash = createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+    const cached = db.prepare('SELECT request_hash, status_code, response_json FROM idempotency_keys WHERE scope_key = ?').get(scopeKey) as {
+      request_hash: string
+      status_code: number
+      response_json: string
+    } | undefined
+    if (cached) {
+      if (cached.request_hash !== requestHash) {
+        throw new RequestError(422, '同一请求标识不能用于不同参数')
+      }
+      return { statusCode: cached.status_code, body: JSON.parse(cached.response_json) as T }
+    }
+    const body = await execute()
+    db.prepare(
+      'INSERT OR REPLACE INTO idempotency_keys (scope_key, request_hash, status_code, response_json, expires_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(scopeKey, requestHash, 200, JSON.stringify(body), now + IDEMPOTENCY_TTL_MS)
+    return { statusCode: 200, body }
+  }
+
   function page(options: { before?: number; limit?: number } = {}): {
     jobs: Job[]
     hasMore: boolean
@@ -437,13 +512,14 @@ export function createTimeline(options: {
     }
   }
 
-  function enqueue(id: string, prompt: string) {
+  function enqueue(id: string, prompt: string, providerId?: string) {
     const existing = selectJobById.get(id) as unknown as JobRow | undefined
     if (existing) {
       if (existing.prompt !== prompt) throw new RequestError(422, '同一发送标识不能用于不同消息')
       return hydrateJob(existing)
     }
     if (!isConfigured()) throw new RequestError(503, '请先配置模型 API Key')
+    if (providerId) queuedProviderIds.set(id, providerId)
     const now = Date.now()
     insertJob.run(id, prompt, 'queued', executor.id, now, now)
     const created = hydrateJob(selectJobById.get(id) as unknown as JobRow)
@@ -452,9 +528,25 @@ export function createTimeline(options: {
     return created
   }
 
+  async function steer(id: string, note: string, actor = 'owner') {
+    const current = active
+    if (!current || current.job.id !== id || current.job.status !== 'running') {
+      throw new RequestError(409, '仅可在任务执行中发送实时纠偏指令')
+    }
+    if (!current.steerFn) {
+      throw new RequestError(409, '当前执行器暂不支持实时插话')
+    }
+    const at = Date.now()
+    await current.steerFn(note)
+    current.lastActivityAt = at
+    recordAudit(db, actor, 'job.steered', { note: note.slice(0, 300) }, { jobId: id })
+    emit({ type: 'job.steered', data: { jobId: id, note, at } })
+  }
+
   function cancel(id: string, actor = 'owner') {
     const row = selectJobById.get(id) as unknown as JobRow | undefined
     if (!row) throw new RequestError(404, '任务不存在')
+    queuedProviderIds.delete(id)
     if (active?.job.id === id) {
       active.controller.abort(new Error('user-cancelled'))
       transition(active.job, 'cancelled', null)
@@ -527,9 +619,11 @@ export function createTimeline(options: {
     page,
     getArtifact,
     enqueue,
+    steer,
     cancel,
     decide,
     runIdempotent,
+    runIdempotentAsync,
     eventsSince,
     lastEventId: () => eventSeq,
     stop,

@@ -31,7 +31,7 @@
 }
 * { box-sizing: border-box }
 body, h1, p, dd { margin: 0 }
-button, textarea, input { font: inherit; color: inherit; border: 0; background: none }
+button, textarea, input, select { font: inherit; color: inherit; border: 0; background: none }
 button {
   display: inline-flex;
   align-items: center;
@@ -96,7 +96,7 @@ h1 {
 .secondary { border: 1px solid var(--line); background: var(--surface) }
 .dialog-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px }
 .dialog-actions button { min-height: 38px; font-size: 13px }
-.full-btn { width: 100%; min-height: 40px; margin-bottom: 14px }
+.full-btn { width: 100%; min-height: 38px; margin-top: 4px }
 .code-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px }
 .token, .composer {
   background: var(--surface);
@@ -117,9 +117,12 @@ input { height: 48px }
 .notice { margin-bottom: 12px; font-size: 14px; text-align: center; line-height: 1.6; color: var(--warning) }
 .composer { border-radius: 22px; padding: 17px 14px 13px 19px }
 textarea { display: block; resize: none; padding: 0; line-height: 1.6; max-height: min(25dvh, 210px) }
-.toolbar { margin-top: 10px }
-.toolbar span { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere }
-.toolbar button { border-radius: 50%; height: 37px; width: 37px; flex: none }
+.toolbar { margin-top: 10px; gap: 8px }
+.toolbar > span { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; flex-wrap: wrap }
+.provider-select { border: 1px solid var(--line); border-radius: 8px; padding: 2px 8px; font-size: 12.5px; color: var(--ink); background: var(--paper); max-width: 210px }
+.toolbar-actions { display: flex; align-items: center; gap: 8px; flex: none }
+.steer-btn { border: 1px solid var(--accent); color: var(--accent); border-radius: 999px; height: 34px; padding: 0 12px; font-size: 13px }
+.toolbar button.send-btn { border-radius: 50%; height: 37px; width: 37px; flex: none; padding: 0 }
 .starters { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 22px }
 .starters button { background: var(--surface); border: 1px solid var(--line); padding: 0 13px; height: 37px; color: var(--muted); border-radius: 20px }
 .starters svg { color: var(--accent) }
@@ -130,6 +133,8 @@ textarea { display: block; resize: none; padding: 0; line-height: 1.6; max-heigh
 article { padding: 12px 0 30px; overflow-wrap: anywhere; line-height: 1.8 }
 time { display: block; font-size: 12px; color: var(--muted); text-align: center; margin-bottom: 16px }
 .question { width: fit-content; max-width: 88%; margin-left: auto; background: var(--tint); border-radius: 18px 18px 3px 18px; padding: 10px 16px; white-space: pre-wrap }
+.steer-list { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-top: 6px }
+.steer-note { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--accent); background: var(--surface); border: 1px dashed var(--accent); border-radius: 10px; padding: 3px 10px; max-width: 85% }
 .turn-head { display: flex; gap: 8px; align-items: center; margin: 23px 0 8px; font-size: 13px; color: var(--muted) }
 .turn-head strong { font: bold 19px Georgia, serif; color: var(--ink) }
 .turn-head button { margin-left: auto; font-size: 13px }
@@ -139,6 +144,11 @@ time { display: block; font-size: 12px; color: var(--muted); text-align: center;
 .tool-pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px }
 .tool-pill.running { border-color: var(--accent); color: var(--accent); background: var(--tint) }
 .tool-pill.error { border-color: var(--warning); color: var(--warning) }
+.usage-line { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; font-size: 11.5px; color: var(--muted) }
+.compaction-divider { margin: 8px 0 22px; padding: 8px 14px; border: 1px dashed var(--line); border-radius: 12px; background: var(--surface); font-size: 12.5px; color: var(--muted) }
+.compaction-divider summary { display: flex; align-items: center; gap: 6px; list-style: none }
+.compaction-divider summary small { margin-left: auto; opacity: .75; font-family: ui-monospace, Consolas, monospace }
+.compaction-body { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--ink); font-size: 13px; line-height: 1.6 }
 .running { color: var(--accent) }
 .running::after { content: '…' }
 .waiting, .failed, [role="alert"] { color: var(--warning) }
@@ -173,12 +183,20 @@ summary svg { margin: 0 6px; vertical-align: middle; color: var(--accent) }
 .load-more { display: flex; justify-content: center; padding: 6px 0 12px }
 .load-more button { background: var(--surface); border: 1px solid var(--line); font-size: 13px; color: var(--muted) }
 
-.toast, dialog { width: min(440px, 92%); border-radius: 16px; border: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow); overflow-wrap: anywhere }
+.toast, dialog { width: min(490px, 94%); border-radius: 16px; border: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow); overflow-wrap: anywhere }
 .toast { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; justify-content: space-between; font-size: 14px; padding: 8px 8px 8px 16px }
-dialog { padding: 22px; color: var(--ink) }
+dialog { padding: 20px; color: var(--ink) }
 dialog::backdrop { background: #101c1855 }
 .dialog-title { font-weight: 600; font-size: 18px }
-dl { display: grid; grid-template-columns: auto 1fr; gap: 10px 12px; font-size: 14px; margin: 16px 0 }
+.dialog-tabs { display: flex; gap: 6px; margin: 14px 0 12px; border-bottom: 1px solid var(--line); padding-bottom: 8px; flex-wrap: wrap }
+.dialog-tabs button { min-height: 30px; font-size: 12.5px; color: var(--muted); border-radius: 8px; padding: 0 10px }
+.dialog-tabs button.active { background: var(--tint); color: var(--ink); font-weight: 600 }
+.tab-pane { display: flex; flex-direction: column; gap: 10px }
+.tab-hint { font-size: 12.5px; color: var(--muted); line-height: 1.5 }
+.inline-form { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line) }
+.inline-form input, .inline-form select, .inline-form textarea { border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font-size: 13px; height: auto; background: var(--paper) }
+.inline-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 10px 12px; font-size: 14px; margin: 12px 0 }
 dt { color: var(--muted) }
 dd { text-align: right }
 .dialog-section { border-top: 1px solid var(--line); padding: 14px 0; margin-bottom: 10px }

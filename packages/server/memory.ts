@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import type { CompactionRecord, MemoryCategory, MemoryItem } from '../shared/protocol.ts'
 import { recordAudit } from './db.ts'
 
 const MAX_CORE_MEMORY_BYTES = 4096
@@ -31,7 +32,6 @@ function truncateUtf8(text: string, maxBytes: number): string {
   const lines = text.split('\n')
   const kept: string[] = []
   let bytes = 0
-  // Keep the most recent lines within budget.
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]!
     const lineBytes = Buffer.byteLength(line + '\n', 'utf8')
@@ -42,6 +42,25 @@ function truncateUtf8(text: string, maxBytes: number): string {
   return kept.join('\n')
 }
 
+function sanitizeSlug(raw: string): string {
+  const clean = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+  if (!clean || clean === 'memory' || clean === 'pending-checkpoints') {
+    return `note-${Date.now()}`
+  }
+  return clean
+}
+
+export interface CompactionLlmTarget {
+  baseUrl: string
+  apiKey: string
+  model: string
+}
+
 export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSecrets: () => string[] = () => []) {
   const memoryDir = join(dataDir, 'memory')
   const trashDir = join(memoryDir, '.trash')
@@ -50,14 +69,18 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
   mkdirSync(memoryDir, { recursive: true, mode: 0o700 })
   mkdirSync(trashDir, { recursive: true, mode: 0o700 })
 
-  function indexEntry(slug: string, rawContent: string) {
+  function indexEntry(slug: string, rawContent: string, category: MemoryCategory = 'general') {
     const content = scrubSecrets(rawContent, getExtraSecrets()).trim()
     if (!content) return
     const now = Date.now()
     db.prepare(`
-      INSERT INTO memory_entries (slug, content, updated_at) VALUES (?, ?, ?)
-      ON CONFLICT(slug) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at
-    `).run(slug, content, now)
+      INSERT INTO memory_entries (slug, content, category, updated_at, deleted_at) VALUES (?, ?, ?, ?, NULL)
+      ON CONFLICT(slug) DO UPDATE SET
+        content = excluded.content,
+        category = excluded.category,
+        updated_at = excluded.updated_at,
+        deleted_at = NULL
+    `).run(slug, content, category, now)
     db.prepare('DELETE FROM memory_fts WHERE slug = ?').run(slug)
     db.prepare('INSERT INTO memory_fts (slug, content) VALUES (?, ?)').run(slug, content)
   }
@@ -67,14 +90,59 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     return truncateUtf8(readFileSync(corePath, 'utf8').trim(), MAX_CORE_MEMORY_BYTES)
   }
 
-  function appendCoreMemory(entry: string, slug = 'core') {
+  function appendCoreMemory(entry: string, slug = 'core', category: MemoryCategory = 'archive') {
     const safe = scrubSecrets(entry, getExtraSecrets()).trim()
     if (!safe) return
     const existing = loadCoreMemory()
     const combined = existing ? `${existing}\n${safe}` : safe
     const bounded = truncateUtf8(combined, MAX_CORE_MEMORY_BYTES)
     writeFileSync(corePath, bounded + '\n', { mode: 0o600 })
-    indexEntry(slug, safe)
+    indexEntry(slug, safe, category)
+  }
+
+  function saveMemory(input: { slug: string; content: string; category?: MemoryCategory }): MemoryItem {
+    const slug = sanitizeSlug(input.slug)
+    const category: MemoryCategory = input.category ?? 'general'
+    const safe = scrubSecrets(input.content, getExtraSecrets()).trim()
+    if (!safe) throw new Error('记忆内容不能为空')
+    const filePath = join(memoryDir, `${slug}.md`)
+    const md = `---\nslug: ${slug}\ncategory: ${category}\nupdated: ${new Date().toISOString()}\n---\n\n${safe}\n`
+    writeFileSync(filePath, md, { mode: 0o600 })
+    indexEntry(slug, safe, category)
+    if (category === 'user' || category === 'decision' || category === 'project') {
+      appendCoreMemory(`- [${category}] (${slug}) ${safe.replace(/\s+/g, ' ').slice(0, 220)}`, slug, category)
+    }
+    recordAudit(db, 'memory', 'memory.saved', { slug, category, bytes: Buffer.byteLength(safe, 'utf8') })
+    return { slug, category, content: safe, updatedAt: Date.now() }
+  }
+
+  function forgetMemory(rawSlug: string): boolean {
+    const slug = sanitizeSlug(rawSlug)
+    const now = Date.now()
+    const res = db.prepare('UPDATE memory_entries SET deleted_at = ? WHERE slug = ? AND deleted_at IS NULL').run(now, slug)
+    db.prepare('DELETE FROM memory_fts WHERE slug = ?').run(slug)
+    const filePath = join(memoryDir, `${slug}.md`)
+    if (existsSync(filePath)) {
+      renameSync(filePath, join(trashDir, `${slug}-${now}.md`))
+    }
+    if (res.changes > 0) {
+      recordAudit(db, 'memory', 'memory.forgotten', { slug })
+      return true
+    }
+    return false
+  }
+
+  function listMemories(category?: MemoryCategory, limit = 50): MemoryItem[] {
+    const safeLimit = Math.max(1, Math.min(200, limit))
+    const rows = category
+      ? db.prepare('SELECT slug, category, content, updated_at FROM memory_entries WHERE deleted_at IS NULL AND category = ? ORDER BY updated_at DESC LIMIT ?').all(category, safeLimit)
+      : db.prepare('SELECT slug, category, content, updated_at FROM memory_entries WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT ?').all(safeLimit)
+    return (rows as { slug: string; category: MemoryCategory; content: string; updated_at: number }[]).map(r => ({
+      slug: r.slug,
+      category: r.category,
+      content: r.content,
+      updatedAt: r.updated_at,
+    }))
   }
 
   function recordWorkspaceCheckpoint(note: string) {
@@ -117,33 +185,112 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
             .join(' ')
         }
         const compact = text.replace(/\s+/g, ' ').trim()
-        if (compact) snippets.push(`[${role === 'user' ? '用户' : 'Dao'}] ${compact.slice(0, 140)}`)
+        if (compact) snippets.push(`[${role === 'user' ? '用户' : 'Dao'}] ${compact.slice(0, 180)}`)
       } catch {
         // Ignore malformed lines during archive extraction.
       }
     }
-    const recent = snippets.slice(-8)
+    const recent = snippets.slice(-12)
     return recent.length ? recent.join('\n') : '（已归档较早的会话记录）'
   }
 
-  function compactSessionIfNeeded(mainSessionPath: string, thresholdBytes: number): boolean {
-    if (!existsSync(mainSessionPath)) return false
+  async function summarizeWithFastLlm(transcript: string, target: CompactionLlmTarget): Promise<string | null> {
+    const base = target.baseUrl.replace(/\/+$/, '')
+    const url = base.endsWith('/v1') ? `${base}/chat/completions` : `${base}/v1/chat/completions`
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${target.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: target.model,
+          temperature: 0.1,
+          max_tokens: 450,
+          messages: [
+            {
+              role: 'system',
+              content: '你是记忆压缩助手。请将对话记录提炼为简洁的中文要点（不超过 300 字），按「用户偏好 / 关键进展与文件 / 待办与决策」分条输出；绝不要包含任何密钥、Token 或密码。',
+            },
+            {
+              role: 'user',
+              content: scrubSecrets(transcript, getExtraSecrets()).slice(0, 6000),
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(12_000),
+      })
+      if (!res.ok) return null
+      const json = await res.json() as { choices?: Array<{ message?: { content?: string } }> }
+      const text = json.choices?.[0]?.message?.content?.trim()
+      return text ? scrubSecrets(text, getExtraSecrets()) : null
+    } catch {
+      return null
+    }
+  }
+
+  async function compactSessionIfNeeded(
+    mainSessionPath: string,
+    thresholdBytes: number,
+    options: { llmTarget?: CompactionLlmTarget | null; afterJobSeq?: number } = {},
+  ): Promise<CompactionRecord | null> {
+    if (!existsSync(mainSessionPath)) return null
     const raw = readFileSync(mainSessionPath, 'utf8')
-    if (Buffer.byteLength(raw, 'utf8') < thresholdBytes) return false
+    const previousBytes = Buffer.byteLength(raw, 'utf8')
+    if (previousBytes < thresholdBytes) return null
 
     const stamp = Date.now()
-    const digest = extractDigestFromJsonl(raw)
-    const slug = `archive-${stamp}`
-    const summaryHeader = `## 归档摘要 (${new Date(stamp).toISOString()})\n${digest}`
-    appendCoreMemory(summaryHeader, slug)
+    const rawDigest = extractDigestFromJsonl(raw)
+    const llmSummary = options.llmTarget ? await summarizeWithFastLlm(rawDigest, options.llmTarget) : null
+    const finalSummary = scrubSecrets(llmSummary || rawDigest, getExtraSecrets()).trim()
 
-    const archivePath = mainSessionPath.replace(/main\.jsonl$/, `archive-${stamp}.jsonl`)
+    const slug = `archive-${stamp}`
+    const archiveFile = `archive-${stamp}.jsonl`
+    const summaryHeader = `## 归档摘要 (${new Date(stamp).toISOString()})\n${finalSummary}`
+    appendCoreMemory(summaryHeader, slug, 'archive')
+
+    const archivePath = mainSessionPath.replace(/main\.jsonl$/, archiveFile)
     renameSync(mainSessionPath, archivePath)
+
+    const seqRow = db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM jobs').get() as { max_seq: number }
+    const afterJobSeq = options.afterJobSeq ?? Number(seqRow.max_seq)
+    const inserted = db.prepare(
+      'INSERT INTO compactions (after_job_seq, summary, archive_file, created_at) VALUES (?, ?, ?, ?)',
+    ).run(afterJobSeq, finalSummary, archiveFile, stamp)
+
     recordAudit(db, 'system', 'session.compacted', {
-      previousBytes: Buffer.byteLength(raw, 'utf8'),
-      archiveFile: `archive-${stamp}.jsonl`,
+      previousBytes,
+      archiveFile,
+      usedLlm: !!llmSummary,
     })
-    return true
+
+    return {
+      id: Number(inserted.lastInsertRowid),
+      afterJobSeq,
+      summary: finalSummary,
+      archiveFile,
+      createdAt: stamp,
+    }
+  }
+
+  function listCompactions(limit = 50): CompactionRecord[] {
+    const rows = db.prepare(
+      'SELECT id, after_job_seq, summary, archive_file, created_at FROM compactions ORDER BY id DESC LIMIT ?',
+    ).all(Math.max(1, Math.min(200, limit))) as {
+      id: number
+      after_job_seq: number
+      summary: string
+      archive_file: string
+      created_at: number
+    }[]
+    return rows.reverse().map(r => ({
+      id: r.id,
+      afterJobSeq: r.after_job_seq,
+      summary: r.summary,
+      archiveFile: r.archive_file,
+      createdAt: r.created_at,
+    }))
   }
 
   function searchMemory(query: string, limit = 5): { slug: string; content: string }[] {
@@ -166,7 +313,7 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
       // Fallback to substring search for short CJK fragments.
     }
     return db.prepare(
-      'SELECT slug, content FROM memory_entries WHERE content LIKE ? ORDER BY updated_at DESC LIMIT ?',
+      'SELECT slug, content FROM memory_entries WHERE deleted_at IS NULL AND content LIKE ? ORDER BY updated_at DESC LIMIT ?',
     ).all(`%${trimmed}%`, safeLimit) as { slug: string; content: string }[]
   }
 
@@ -174,7 +321,7 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     const appendix: string[] = []
     const core = loadCoreMemory()
     if (core) {
-      appendix.push(`以下是已归档的长期记忆与前序会话摘要（仅供背景参考）：\n${core}`)
+      appendix.push(`以下是已归档的长期记忆与前序会话摘要（可使用 memory_search 检索更多细节，使用 memory_save 记录重要事实）：\n${core}`)
     }
     const checkpoints = loadPendingCheckpoints()
     if (checkpoints) {
@@ -186,10 +333,14 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
   return {
     loadCoreMemory,
     appendCoreMemory,
+    saveMemory,
+    forgetMemory,
+    listMemories,
     recordWorkspaceCheckpoint,
     loadPendingCheckpoints,
     clearPendingCheckpoints,
     compactSessionIfNeeded,
+    listCompactions,
     searchMemory,
     buildPromptAppendix,
   }

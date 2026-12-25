@@ -5,8 +5,24 @@ export type ActionKind =
   | 'http.request'
   | 'mcp.call'
   | 'browser.action'
+  | 'computer.action'
 
 export type ExecutionMode = 'autonomous' | 'confirm-writes'
+
+export type ProviderRole = 'primary' | 'fast' | 'vision'
+
+export type ProviderEntry = {
+  id: string
+  name: string
+  baseUrl: string
+  model: string
+  keyHint: string | null
+  roles: ProviderRole[]
+  priority: number
+  enabled: boolean
+  createdAt: number
+  updatedAt: number
+}
 
 export type ToolActivity = {
   id: string
@@ -35,6 +51,14 @@ export type Approval = {
 
 export type JobStatus = 'queued' | 'running' | 'waiting' | 'completed' | 'cancelled' | 'failed'
 
+export type JobUsage = {
+  providerId: string | null
+  model: string | null
+  inputTokens: number
+  outputTokens: number
+  durationMs: number
+}
+
 export type Job = {
   seq: number
   id: string
@@ -46,6 +70,24 @@ export type Job = {
   createdAt: number
   updatedAt: number
   approvals: Approval[]
+  usage?: JobUsage | null
+}
+
+export type CompactionRecord = {
+  id: number
+  afterJobSeq: number
+  summary: string
+  archiveFile: string
+  createdAt: number
+}
+
+export type MemoryCategory = 'user' | 'project' | 'decision' | 'archive' | 'general'
+
+export type MemoryItem = {
+  slug: string
+  category: MemoryCategory
+  content: string
+  updatedAt: number
 }
 
 export type JobsPage = {
@@ -58,6 +100,8 @@ export type JobsPage = {
   executionMode: ExecutionMode
   sandboxIsolated: boolean
   keyHint: string | null
+  providers: ProviderEntry[]
+  compactions: CompactionRecord[]
   lastEventId: number
   hasMore: boolean
   nextBefore: number | null
@@ -73,6 +117,7 @@ export type ProviderStatus = {
   executionMode: ExecutionMode
   sandboxIsolated: boolean
   keyHint: string | null
+  providers: ProviderEntry[]
 }
 
 export type HealthStatus = {
@@ -121,6 +166,9 @@ export type StreamEventPayload =
   | { type: 'job.created'; data: Job }
   | { type: 'job.delta'; data: { jobId: string; delta: string; updatedAt: number } }
   | { type: 'job.tool'; data: { jobId: string; activity: ToolActivity } }
+  | { type: 'job.steered'; data: { jobId: string; note: string; at: number } }
+  | { type: 'job.usage'; data: { jobId: string; usage: JobUsage } }
   | { type: 'job.status'; data: { jobId: string; status: JobStatus; error: string | null; updatedAt: number } }
   | { type: 'approval.created'; data: Approval }
   | { type: 'approval.decided'; data: { jobId: string; approvalId: string; decision: ApprovalDecision; decidedAt: number } }
+  | { type: 'compaction.created'; data: CompactionRecord }

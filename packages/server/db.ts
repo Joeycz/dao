@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -126,10 +126,56 @@ function migrateToV1(db: DatabaseSync) {
     );
   `)
 
-  // Clean up legacy table if migrated.
   if (tables.has('jobs')) {
     const legacy = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'jobs_legacy_v0'").get()
     if (legacy) db.exec('DROP TABLE jobs_legacy_v0;')
+  }
+}
+
+function migrateToV2(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS providers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      base_url TEXT NOT NULL,
+      model TEXT NOT NULL,
+      api_key_enc TEXT NOT NULL,
+      key_hint TEXT NOT NULL,
+      roles_json TEXT NOT NULL,
+      priority INTEGER NOT NULL DEFAULT 0,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_providers_order ON providers(enabled, priority, created_at);
+
+    CREATE TABLE IF NOT EXISTS job_usage (
+      job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+      provider_id TEXT,
+      model TEXT,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS compactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      after_job_seq INTEGER NOT NULL,
+      summary TEXT NOT NULL,
+      archive_file TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_compactions_seq ON compactions(after_job_seq);
+  `)
+
+  const memCols = new Set(
+    (db.prepare('PRAGMA table_info(memory_entries)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!memCols.has('category')) {
+    db.exec("ALTER TABLE memory_entries ADD COLUMN category TEXT NOT NULL DEFAULT 'general';")
+  }
+  if (!memCols.has('deleted_at')) {
+    db.exec('ALTER TABLE memory_entries ADD COLUMN deleted_at INTEGER;')
   }
 }
 
@@ -148,10 +194,11 @@ export function openDatabase(dataDir: string): DatabaseSync {
     db.close()
     throw new Error(`数据库版本 (${currentVersion}) 高于当前服务支持版本 (${SCHEMA_VERSION})`)
   }
-  if (currentVersion < 1) {
+  if (currentVersion < SCHEMA_VERSION) {
     db.exec('BEGIN IMMEDIATE')
     try {
-      migrateToV1(db)
+      if (currentVersion < 1) migrateToV1(db)
+      if (currentVersion < 2) migrateToV2(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

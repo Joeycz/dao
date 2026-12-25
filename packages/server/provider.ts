@@ -1,10 +1,21 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { ExecutionMode, ProviderStatus } from '../shared/protocol.ts'
+import type { ExecutionMode, ProviderEntry, ProviderRole, ProviderStatus } from '../shared/protocol.ts'
 import type { Config } from './config.ts'
 import { recordAudit } from './db.ts'
 
+export interface ResolvedProvider {
+  id: string
+  name: string
+  apiKey: string
+  baseUrl: string
+  model: string
+  roles: ProviderRole[]
+  priority: number
+}
+
 export interface RuntimeProvider {
+  id: string
   apiKey: string
   baseUrl: string
   model: string
@@ -13,6 +24,20 @@ export interface RuntimeProvider {
   executionMode: ExecutionMode
   sandboxIsolated: boolean
   keyHint: string | null
+}
+
+interface ProviderRow {
+  id: string
+  name: string
+  base_url: string
+  model: string
+  api_key_enc: string
+  key_hint: string
+  roles_json: string
+  priority: number
+  enabled: number
+  created_at: number
+  updated_at: number
 }
 
 function maskKey(key: string): string | null {
@@ -30,8 +55,17 @@ function normalizeBaseUrl(raw: string): string {
   return u.href.replace(/\/+$/, '')
 }
 
+function normalizeRoles(roles: ProviderRole[] | undefined): ProviderRole[] {
+  const valid = (roles ?? ['primary', 'fast']).filter(
+    (r): r is ProviderRole => r === 'primary' || r === 'fast' || r === 'vision',
+  )
+  return valid.length ? Array.from(new Set(valid)) : ['primary']
+}
+
 export function createProviderStore(db: DatabaseSync, config: Config, sessionSecret: string) {
-  const encKey = Buffer.from(hkdfSync('sha256', Buffer.from(sessionSecret, 'hex'), Buffer.from('dao-provider-v1'), Buffer.from('aes-256-gcm'), 32))
+  const encKey = Buffer.from(
+    hkdfSync('sha256', Buffer.from(sessionSecret, 'hex'), Buffer.from('dao-provider-v1'), Buffer.from('aes-256-gcm'), 32),
+  )
 
   function encrypt(plaintext: string): string {
     const iv = randomBytes(12)
@@ -61,41 +95,164 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
     db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value)
   }
 
-  let currentApiKey = config.apiKey
-  let currentBaseUrl = config.baseUrl
-  let currentModel = config.model
   let currentMode: ExecutionMode = config.executionMode
-
-  // Load persisted overrides unless enterprise locked provider config via env.
   if (!config.providerLocked) {
-    const savedBaseUrl = readMeta('provider_base_url')
-    const savedModel = readMeta('provider_model')
-    const savedEncKey = readMeta('provider_api_key_enc')
     const savedMode = readMeta('execution_mode')
-    if (savedBaseUrl) currentBaseUrl = savedBaseUrl
-    if (savedModel) currentModel = savedModel
     if (savedMode === 'autonomous' || savedMode === 'confirm-writes') {
       currentMode = config.orgPolicy.requireWriteApproval ? 'confirm-writes' : savedMode
     }
-    if (savedEncKey) {
-      try {
-        currentApiKey = decrypt(savedEncKey)
-      } catch {
-        // Ignore undecryptable legacy entry; fall back to env key.
+  }
+
+  // One-time seamless migration of v1 single meta provider into v2 providers table.
+  if (!config.providerLocked) {
+    const count = Number((db.prepare('SELECT COUNT(*) AS count FROM providers').get() as { count: number }).count)
+    if (count === 0) {
+      const legacyEnc = readMeta('provider_api_key_enc')
+      const legacyBaseUrl = readMeta('provider_base_url') || config.baseUrl
+      const legacyModel = readMeta('provider_model') || config.model
+      if (legacyEnc) {
+        try {
+          const decrypted = decrypt(legacyEnc)
+          const now = Date.now()
+          db.prepare(`
+            INSERT INTO providers (id, name, base_url, model, api_key_enc, key_hint, roles_json, priority, enabled, created_at, updated_at)
+            VALUES ('default', '默认模型', ?, ?, ?, ?, '["primary","fast"]', 0, 1, ?, ?)
+          `).run(legacyBaseUrl, legacyModel, legacyEnc, maskKey(decrypted) || '****', now, now)
+        } catch { /* ignore corrupted legacy key */ }
       }
     }
   }
 
+  function loadDbRows(): ProviderRow[] {
+    if (config.providerLocked) return []
+    return db.prepare('SELECT * FROM providers ORDER BY priority ASC, created_at ASC').all() as unknown as ProviderRow[]
+  }
+
+  function list(): ProviderEntry[] {
+    if (config.providerLocked) {
+      if (!config.apiKey) return []
+      return [{
+        id: 'env-locked',
+        name: '环境变量锁定配置',
+        baseUrl: config.baseUrl,
+        model: config.model,
+        keyHint: maskKey(config.apiKey),
+        roles: ['primary', 'fast', 'vision'],
+        priority: 0,
+        enabled: true,
+        createdAt: 0,
+        updatedAt: 0,
+      }]
+    }
+    const rows = loadDbRows()
+    if (rows.length > 0) {
+      return rows.map(r => ({
+        id: r.id,
+        name: r.name,
+        baseUrl: r.base_url,
+        model: r.model,
+        keyHint: r.key_hint || null,
+        roles: JSON.parse(r.roles_json) as ProviderRole[],
+        priority: r.priority,
+        enabled: r.enabled === 1,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      }))
+    }
+    if (config.apiKey) {
+      return [{
+        id: 'env-default',
+        name: '默认环境变量',
+        baseUrl: config.baseUrl,
+        model: config.model,
+        keyHint: maskKey(config.apiKey),
+        roles: ['primary', 'fast'],
+        priority: 0,
+        enabled: true,
+        createdAt: 0,
+        updatedAt: 0,
+      }]
+    }
+    return []
+  }
+
+  function resolveRole(role: ProviderRole, overrideId?: string): ResolvedProvider[] {
+    if (config.providerLocked) {
+      if (!config.apiKey) return []
+      return [{
+        id: 'env-locked',
+        name: '环境变量锁定配置',
+        apiKey: config.apiKey,
+        baseUrl: config.baseUrl,
+        model: config.model,
+        roles: ['primary', 'fast', 'vision'],
+        priority: 0,
+      }]
+    }
+
+    const allEnabled: ResolvedProvider[] = []
+    for (const row of loadDbRows()) {
+      if (row.enabled !== 1) continue
+      try {
+        const apiKey = decrypt(row.api_key_enc)
+        if (!apiKey) continue
+        allEnabled.push({
+          id: row.id,
+          name: row.name,
+          apiKey,
+          baseUrl: row.base_url,
+          model: row.model,
+          roles: JSON.parse(row.roles_json) as ProviderRole[],
+          priority: row.priority,
+        })
+      } catch { /* skip unreadable entry */ }
+    }
+
+    if (allEnabled.length === 0 && config.apiKey) {
+      allEnabled.push({
+        id: 'env-default',
+        name: '默认环境变量',
+        apiKey: config.apiKey,
+        baseUrl: config.baseUrl,
+        model: config.model,
+        roles: ['primary', 'fast'],
+        priority: 0,
+      })
+    }
+
+    const ordered: ResolvedProvider[] = []
+    const pushUnique = (item: ResolvedProvider | undefined) => {
+      if (item && !ordered.some(x => x.id === item.id)) ordered.push(item)
+    }
+
+    if (overrideId) {
+      pushUnique(allEnabled.find(p => p.id === overrideId))
+    }
+    for (const p of allEnabled) {
+      if (p.roles.includes(role)) pushUnique(p)
+    }
+    // Fallback to primary providers if requested role has no dedicated match (e.g. fast falls back to primary).
+    for (const p of allEnabled) {
+      if (p.roles.includes('primary')) pushUnique(p)
+    }
+    for (const p of allEnabled) {
+      pushUnique(p)
+    }
+    return ordered
+  }
+
   function get(): RuntimeProvider {
+    const primary = resolveRole('primary')[0]
     return {
-      apiKey: currentApiKey,
-      baseUrl: currentBaseUrl,
-      model: currentModel,
-      configured: !!currentApiKey,
+      id: primary?.id ?? 'unconfigured',
+      apiKey: primary?.apiKey ?? '',
+      baseUrl: primary?.baseUrl ?? config.baseUrl,
+      model: primary?.model ?? config.model,
+      configured: !!primary?.apiKey,
       locked: config.providerLocked,
       executionMode: config.orgPolicy.requireWriteApproval ? 'confirm-writes' : currentMode,
       sandboxIsolated: !!config.sandboxSocket,
-      keyHint: maskKey(currentApiKey),
+      keyHint: primary ? maskKey(primary.apiKey) : null,
     }
   }
 
@@ -110,47 +267,129 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
       executionMode: p.executionMode,
       sandboxIsolated: p.sandboxIsolated,
       keyHint: p.keyHint,
+      providers: list(),
     }
   }
 
-  function update(input: { baseUrl: string; model: string; apiKey?: string; executionMode?: ExecutionMode }, actor = 'owner'): RuntimeProvider {
-    if (config.providerLocked) {
-      throw new Error('LOCKED')
+  function allSecrets(): string[] {
+    const keys = new Set<string>()
+    if (config.apiKey) keys.add(config.apiKey)
+    for (const p of resolveRole('primary')) {
+      if (p.apiKey) keys.add(p.apiKey)
     }
+    return Array.from(keys)
+  }
+
+  function upsert(input: {
+    id?: string
+    name?: string
+    baseUrl: string
+    model: string
+    apiKey?: string
+    roles?: ProviderRole[]
+    priority?: number
+    enabled?: boolean
+  }, actor = 'owner'): ProviderEntry {
+    if (config.providerLocked) throw new Error('LOCKED')
+    const id = (input.id?.trim() || randomUUID()).slice(0, 64)
+    const existing = db.prepare('SELECT * FROM providers WHERE id = ?').get(id) as ProviderRow | undefined
     const nextBaseUrl = normalizeBaseUrl(input.baseUrl)
     const nextModel = input.model.trim()
     if (!nextModel) throw new Error('模型名称不能为空')
 
-    const nextApiKey = input.apiKey !== undefined && input.apiKey.trim() !== ''
-      ? input.apiKey.trim()
-      : currentApiKey
-
-    if (!nextApiKey) {
-      throw new Error('请填写有效的 API Key')
-    }
-
-    const nextMode: ExecutionMode = config.orgPolicy.requireWriteApproval
-      ? 'confirm-writes'
-      : (input.executionMode ?? currentMode)
-
-    writeMeta('provider_base_url', nextBaseUrl)
-    writeMeta('provider_model', nextModel)
-    writeMeta('execution_mode', nextMode)
+    let nextApiKeyEnc = existing?.api_key_enc ?? ''
+    let nextKeyHint = existing?.key_hint ?? ''
     if (input.apiKey !== undefined && input.apiKey.trim() !== '') {
-      writeMeta('provider_api_key_enc', encrypt(nextApiKey))
+      const clean = input.apiKey.trim()
+      nextApiKeyEnc = encrypt(clean)
+      nextKeyHint = maskKey(clean) || '****'
+    } else if (!nextApiKeyEnc && config.apiKey) {
+      nextApiKeyEnc = encrypt(config.apiKey)
+      nextKeyHint = maskKey(config.apiKey) || '****'
+    }
+    if (!nextApiKeyEnc) throw new Error('请填写有效的 API Key')
+
+    const nextName = (input.name?.trim() || existing?.name || nextModel).slice(0, 64)
+    const nextRoles = normalizeRoles(input.roles ?? (existing ? JSON.parse(existing.roles_json) as ProviderRole[] : ['primary', 'fast']))
+    const nextPriority = Number.isInteger(input.priority) ? input.priority! : (existing?.priority ?? 0)
+    const nextEnabled = input.enabled === undefined ? (existing ? existing.enabled : 1) : (input.enabled ? 1 : 0)
+    const now = Date.now()
+
+    db.prepare(`
+      INSERT INTO providers (id, name, base_url, model, api_key_enc, key_hint, roles_json, priority, enabled, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        base_url = excluded.base_url,
+        model = excluded.model,
+        api_key_enc = excluded.api_key_enc,
+        key_hint = excluded.key_hint,
+        roles_json = excluded.roles_json,
+        priority = excluded.priority,
+        enabled = excluded.enabled,
+        updated_at = excluded.updated_at
+    `).run(id, nextName, nextBaseUrl, nextModel, nextApiKeyEnc, nextKeyHint, JSON.stringify(nextRoles), nextPriority, nextEnabled, existing?.created_at ?? now, now)
+
+    // Keep legacy meta keys updated for default entry compatibility.
+    if (id === 'default') {
+      writeMeta('provider_base_url', nextBaseUrl)
+      writeMeta('provider_model', nextModel)
+      writeMeta('provider_api_key_enc', nextApiKeyEnc)
     }
 
-    currentBaseUrl = nextBaseUrl
-    currentModel = nextModel
-    currentApiKey = nextApiKey
-    currentMode = nextMode
-
-    recordAudit(db, actor, 'provider.updated', {
+    recordAudit(db, actor, 'provider.upserted', {
+      id,
+      name: nextName,
       baseUrl: nextBaseUrl,
       model: nextModel,
-      executionMode: nextMode,
+      roles: nextRoles,
+      priority: nextPriority,
+      enabled: nextEnabled === 1,
       keyUpdated: !!(input.apiKey && input.apiKey.trim()),
     })
+
+    return {
+      id,
+      name: nextName,
+      baseUrl: nextBaseUrl,
+      model: nextModel,
+      keyHint: nextKeyHint,
+      roles: nextRoles,
+      priority: nextPriority,
+      enabled: nextEnabled === 1,
+      createdAt: existing?.created_at ?? now,
+      updatedAt: now,
+    }
+  }
+
+  function remove(id: string, actor = 'owner'): boolean {
+    if (config.providerLocked) throw new Error('LOCKED')
+    const res = db.prepare('DELETE FROM providers WHERE id = ?').run(id)
+    if (res.changes > 0) {
+      recordAudit(db, actor, 'provider.removed', { id })
+      return true
+    }
+    return false
+  }
+
+  // Backward-compatible single-provider update (updates the first/default primary entry).
+  function update(input: { baseUrl: string; model: string; apiKey?: string; executionMode?: ExecutionMode }, actor = 'owner'): RuntimeProvider {
+    if (config.providerLocked) throw new Error('LOCKED')
+    const currentPrimary = loadDbRows()[0]
+    const targetId = currentPrimary?.id ?? 'default'
+    upsert({
+      id: targetId,
+      name: currentPrimary?.name ?? '主模型',
+      baseUrl: input.baseUrl,
+      model: input.model,
+      apiKey: input.apiKey,
+      roles: currentPrimary ? JSON.parse(currentPrimary.roles_json) as ProviderRole[] : ['primary', 'fast'],
+      priority: currentPrimary?.priority ?? 0,
+      enabled: true,
+    }, actor)
+    if (input.executionMode) {
+      setExecutionMode(input.executionMode, actor)
+    }
     return get()
   }
 
@@ -166,7 +405,12 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
 
   return {
     get,
+    list,
     status,
+    resolveRole,
+    allSecrets,
+    upsert,
+    remove,
     update,
     setExecutionMode,
   }

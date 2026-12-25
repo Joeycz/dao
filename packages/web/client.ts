@@ -3,10 +3,14 @@ import type {
   Approval,
   ApprovalDecision,
   ArtifactPayload,
+  CompactionRecord,
   ExecutionMode,
   Job,
   JobsPage,
   JobStatus,
+  JobUsage,
+  MemoryItem,
+  ProviderEntry,
   ProviderStatus,
   SessionInfo,
   ToolActivity,
@@ -23,6 +27,11 @@ export function requestId() {
 
 const headers = { 'X-Dao-Client': 'web' }
 
+export interface SteerNote {
+  note: string
+  at: number
+}
+
 export interface ClientState {
   instanceId: string
   executor: string
@@ -33,10 +42,13 @@ export interface ClientState {
   executionMode: ExecutionMode
   sandboxIsolated: boolean
   keyHint: string | null
+  providers: ProviderEntry[]
+  compactions: CompactionRecord[]
   hasMore: boolean
   nextBefore: number | null
   jobs: Job[]
   activities: Record<string, ToolActivity[]>
+  steers: Record<string, SteerNote[]>
 }
 
 export type PostResult<T = unknown> =
@@ -116,10 +128,13 @@ export function useServer() {
         executionMode: page.executionMode,
         sandboxIsolated: page.sandboxIsolated,
         keyHint: page.keyHint,
+        providers: page.providers ?? [],
+        compactions: page.compactions ?? [],
         hasMore: page.hasMore,
         nextBefore: page.nextBefore,
         jobs: page.jobs,
         activities: prev?.instanceId === page.instanceId ? prev.activities : {},
+        steers: prev?.instanceId === page.instanceId ? prev.steers : {},
       }))
       setPhase('online')
 
@@ -180,6 +195,48 @@ export function useServer() {
             ...current,
             activities: { ...current.activities, [jobId]: updated },
           }
+        })
+      })
+
+      events.addEventListener('job.steered', event => {
+        alive(event)
+        const { jobId, note, at } = JSON.parse((event as MessageEvent).data) as {
+          jobId: string; note: string; at: number
+        }
+        setState(current => {
+          if (!current) return current
+          const existing = current.steers[jobId] ?? []
+          return {
+            ...current,
+            steers: { ...current.steers, [jobId]: [...existing, { note, at }] },
+          }
+        })
+      })
+
+      events.addEventListener('job.usage', event => {
+        alive(event)
+        const { jobId, usage } = JSON.parse((event as MessageEvent).data) as {
+          jobId: string; usage: JobUsage
+        }
+        setState(current => {
+          if (!current) return current
+          const index = current.jobs.findIndex(item => item.id === jobId)
+          if (index < 0) return current
+          const target = current.jobs[index]!
+          return {
+            ...current,
+            jobs: current.jobs.with(index, { ...target, usage }),
+          }
+        })
+      })
+
+      events.addEventListener('compaction.created', event => {
+        alive(event)
+        const record = JSON.parse((event as MessageEvent).data) as CompactionRecord
+        setState(current => {
+          if (!current) return current
+          if (current.compactions.some(c => c.id === record.id)) return current
+          return { ...current, compactions: [...current.compactions, record] }
         })
       })
 
@@ -328,6 +385,20 @@ export function useServer() {
     }
   }, [])
 
+  const listMemories = useCallback(async (): Promise<{ memories: MemoryItem[]; compactions: CompactionRecord[] }> => {
+    try {
+      const response = await fetch('/api/memories?limit=50', {
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok) return { memories: [], compactions: [] }
+      return await response.json() as { memories: MemoryItem[]; compactions: CompactionRecord[] }
+    } catch {
+      return { memories: [], compactions: [] }
+    }
+  }, [])
+
   const applyProvider = useCallback((p: ProviderStatus) => {
     setState(current => current ? {
       ...current,
@@ -339,10 +410,11 @@ export function useServer() {
       executionMode: p.executionMode,
       sandboxIsolated: p.sandboxIsolated,
       keyHint: p.keyHint,
+      providers: p.providers ?? current.providers,
     } : current)
   }, [])
 
-  return { state, phase, error, setError, post, loadMore, loadingMore, getArtifact, listSessions, applyProvider }
+  return { state, phase, error, setError, post, loadMore, loadingMore, getArtifact, listSessions, listMemories, applyProvider }
 }
 
 export type Post = ReturnType<typeof useServer>['post']

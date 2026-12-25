@@ -4,7 +4,7 @@ import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
 import serveStatic from '@fastify/static'
 import { z } from 'zod'
-import type { HealthStatus, JobsPage } from '../shared/protocol.ts'
+import type { HealthStatus, JobsPage, MemoryCategory, ProviderRole } from '../shared/protocol.ts'
 import { AuthError, createAuthService, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS } from './auth.ts'
 import type { Config } from './config.ts'
 import { listAuditEvents, openDatabase, recordAudit } from './db.ts'
@@ -48,9 +48,33 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/pairing-codes$/,
   /^\/api\/sessions\/[^/]+\/revoke$/,
   /^\/api\/provider$/,
+  /^\/api\/providers$/,
+  /^\/api\/providers\/[^/]+\/delete$/,
   /^\/api\/execution-mode$/,
   /^\/api\/approvals\/[^/]+$/,
+  /^\/api\/memories$/,
+  /^\/api\/memories\/[^/]+\/forget$/,
 ]
+
+async function probeProviderConnection(baseUrl: string, apiKey: string) {
+  const probeBase = baseUrl.replace(/\/+$/, '')
+  const probeUrl = probeBase.endsWith('/v1') ? `${probeBase}/models` : `${probeBase}/v1/models`
+  try {
+    const probe = await fetch(probeUrl, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(8_000),
+    })
+    if (probe.status === 401 || probe.status === 403) {
+      throw new RequestError(400, '模型密钥校验失败（401/403），请检查 API Key')
+    }
+    if (probe.status >= 500) {
+      throw new RequestError(400, `模型上游服务返回 ${probe.status}，请稍后再试`)
+    }
+  } catch (err) {
+    if (err instanceof RequestError) throw err
+    throw new RequestError(400, '无法连接模型接口，请检查 Base URL 与服务端网络')
+  }
+}
 
 export function createApp(config: Config, options: CreateAppOptions = {}) {
   const app = Fastify({ bodyLimit: 128 * 1024, exposeHeadRoutes: false })
@@ -61,16 +85,15 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   const provider = createProviderStore(db, config, auth.sessionSecret)
   const llmProxy = createLlmProxy(provider)
   const localCaller = options.localCaller ?? createLocalCallerInspector({ enabled: config.localCallerGuard })
-  const memory = createMemoryStore(db, dataDir, () => {
-    const key = provider.get().apiKey
-    return key ? [key] : []
-  })
+  const memory = createMemoryStore(db, dataDir, () => provider.allSecrets())
   const notify = options.notify ?? createAuditNotificationSink(db)
   const executor = options.executor ?? createPiAdapter({
     dataDir,
     sandboxSocket: config.sandboxSocket,
     llmProxy,
-    getProvider: () => provider.get(),
+    resolveProviders: (role, overrideId) => provider.resolveRole(role, overrideId),
+    getExecutionMode: () => provider.get().executionMode,
+    getAllSecrets: () => provider.allSecrets(),
     compactThresholdBytes: config.compactThresholdBytes,
     retryDelaysMs: config.retryDelaysMs,
     orgPolicy: config.orgPolicy,
@@ -208,8 +231,6 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       if (!h['x-dao-client'] || h['sec-fetch-site'] === 'cross-site') throw new RequestError(403, '请求来源无效')
       if (!z.uuidv4().safeParse(h['idempotency-key']).success) throw new RequestError(400, '缺少有效的请求标识')
 
-      // Local mode peer-process guard (Dreamshift local-callers model):
-      // block agent-spawned bash/curl child processes from calling human-only control plane APIs.
       const pathOnly = (req.url || '').split('?')[0] || ''
       if (!socket && HUMAN_ONLY_POST_PATHS.some(re => re.test(pathOnly))) {
         const remotePort = req.socket?.remotePort
@@ -244,7 +265,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     const payload: HealthStatus = {
       ok: true,
       service: 'dao',
-      version: '0.2.0',
+      version: '0.3.0',
       instanceId: auth.instanceId,
       executor: executor.displayName,
       configured: p.configured,
@@ -346,23 +367,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       }
 
       if (body.testConnection) {
-        const probeBase = body.baseUrl.replace(/\/+$/, '')
-        const probeUrl = probeBase.endsWith('/v1') ? `${probeBase}/models` : `${probeBase}/v1/models`
-        try {
-          const probe = await fetch(probeUrl, {
-            headers: { Authorization: `Bearer ${effectiveKey}` },
-            signal: AbortSignal.timeout(8_000),
-          })
-          if (probe.status === 401 || probe.status === 403) {
-            throw new RequestError(400, '模型密钥校验失败（401/403），请检查 API Key')
-          }
-          if (probe.status >= 500) {
-            throw new RequestError(400, `模型上游服务返回 ${probe.status}，请稍后再试`)
-          }
-        } catch (err) {
-          if (err instanceof RequestError) throw err
-          throw new RequestError(400, '无法连接模型接口，请检查 Base URL 与服务端网络')
-        }
+        await probeProviderConnection(body.baseUrl, effectiveKey)
       }
 
       try {
@@ -380,6 +385,73 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       return { ok: true, provider: provider.status(executor.displayName) }
     })
 
+    api.get('/providers', async () => ({
+      providers: provider.list(),
+      locked: provider.get().locked,
+    }))
+
+    api.post('/providers', async req => {
+      const session = reqSessions.get(req)!
+      const body = z.object({
+        id: z.string().trim().min(1).max(64).optional(),
+        name: z.string().trim().min(1).max(64).optional(),
+        baseUrl: z.string().trim().url(),
+        model: z.string().trim().min(1).max(128),
+        apiKey: z.string().trim().max(512).optional(),
+        roles: z.array(z.enum(['primary', 'fast', 'vision'])).min(1).max(3).optional(),
+        priority: z.number().int().min(0).max(999).optional(),
+        enabled: z.boolean().optional(),
+        testConnection: z.boolean().optional(),
+      }).parse(req.body)
+
+      if (provider.get().locked) {
+        throw new RequestError(403, '服务端已锁定模型配置')
+      }
+
+      const existingMatch = body.id ? provider.resolveRole('primary', body.id).find(p => p.id === body.id) : undefined
+      const effectiveKey = body.apiKey && body.apiKey.trim() !== ''
+        ? body.apiKey.trim()
+        : (existingMatch?.apiKey || provider.get().apiKey)
+      if (!effectiveKey) throw new RequestError(400, '请填写有效的 API Key')
+
+      if (body.testConnection) {
+        await probeProviderConnection(body.baseUrl, effectiveKey)
+      }
+
+      try {
+        const saved = provider.upsert({
+          id: body.id,
+          name: body.name,
+          baseUrl: body.baseUrl,
+          model: body.model,
+          apiKey: body.apiKey,
+          roles: body.roles as ProviderRole[] | undefined,
+          priority: body.priority,
+          enabled: body.enabled,
+        }, session.deviceName)
+        timeline.start()
+        return { ok: true, entry: saved, provider: provider.status(executor.displayName) }
+      } catch (err) {
+        if (err instanceof Error && err.message === 'LOCKED') {
+          throw new RequestError(403, '服务端已锁定模型配置')
+        }
+        throw new RequestError(400, err instanceof Error ? err.message : '模型配置无效')
+      }
+    })
+
+    api.post('/providers/:id/delete', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      try {
+        const removed = provider.remove(id, session.deviceName)
+        if (!removed) throw new RequestError(404, '模型配置不存在')
+      } catch (err) {
+        if (err instanceof RequestError) throw err
+        throw new RequestError(403, '服务端已锁定模型配置')
+      }
+      return { ok: true, provider: provider.status(executor.displayName) }
+    })
+
     api.post('/execution-mode', async req => {
       const session = reqSessions.get(req)!
       const { mode } = z.object({ mode: z.enum(['autonomous', 'confirm-writes']) }).parse(req.body)
@@ -389,6 +461,39 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         throw new RequestError(403, '当前服务器策略已锁定运行模式')
       }
       return { ok: true, provider: provider.status(executor.displayName) }
+    })
+
+    api.get('/memories', async req => {
+      const query = z.object({
+        category: z.enum(['user', 'project', 'decision', 'archive', 'general']).optional(),
+        limit: z.coerce.number().int().min(1).max(200).optional(),
+      }).parse(req.query)
+      return {
+        memories: memory.listMemories(query.category as MemoryCategory | undefined, query.limit ?? 50),
+        compactions: memory.listCompactions(50),
+        core: memory.loadCoreMemory(),
+      }
+    })
+
+    api.post('/memories', async req => {
+      const body = z.object({
+        slug: z.string().trim().min(1).max(64),
+        content: z.string().trim().min(1).max(4000),
+        category: z.enum(['user', 'project', 'decision', 'general']).optional(),
+      }).parse(req.body)
+      const saved = memory.saveMemory({
+        slug: body.slug,
+        content: body.content,
+        category: body.category as MemoryCategory | undefined,
+      })
+      return { ok: true, memory: saved }
+    })
+
+    api.post('/memories/:slug/forget', async req => {
+      const { slug } = z.object({ slug: z.string().trim().min(1).max(64) }).parse(req.params)
+      const removed = memory.forgetMemory(slug)
+      if (!removed) throw new RequestError(404, '记忆条目不存在')
+      return ok
     })
 
     api.get('/jobs', async req => {
@@ -408,6 +513,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         executionMode: p.executionMode,
         sandboxIsolated: p.sandboxIsolated,
         keyHint: p.keyHint,
+        providers: provider.list(),
+        compactions: memory.listCompactions(50),
         lastEventId: timeline.lastEventId(),
         hasMore: paged.hasMore,
         nextBefore: paged.nextBefore,
@@ -436,7 +543,6 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         : undefined
       const afterId = headerLastId ?? query.after
 
-      // Enforce per-session SSE connection cap by closing the oldest stream.
       const existingForSession = Array.from(clients).filter(c => c.sessionId === session.id)
       while (existingForSession.length >= config.maxSsePerSession) {
         const oldest = existingForSession.shift()!
@@ -486,10 +592,25 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
 
     api.post('/jobs', async req => {
       const key = req.headers['idempotency-key'] as string
-      const body = z.object({ prompt: z.string().trim().min(1).max(16000) }).parse(req.body)
+      const body = z.object({
+        prompt: z.string().trim().min(1).max(16000),
+        providerId: z.string().trim().min(1).max(64).optional(),
+      }).parse(req.body)
       const result = timeline.runIdempotent('jobs:create', key, body, () => {
-        const job = timeline.enqueue(key, body.prompt)
+        const job = timeline.enqueue(key, body.prompt, body.providerId)
         return { ok: true, id: job.id }
+      })
+      return result.body
+    })
+
+    api.post('/jobs/:id/steer', async req => {
+      const session = reqSessions.get(req)!
+      const key = req.headers['idempotency-key'] as string
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      const body = z.object({ note: z.string().trim().min(1).max(4000) }).parse(req.body)
+      const result = await timeline.runIdempotentAsync(`jobs:steer:${id}`, key, { id, ...body }, async () => {
+        await timeline.steer(id, body.note, session.deviceName)
+        return ok
       })
       return result.body
     })

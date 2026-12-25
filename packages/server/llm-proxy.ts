@@ -3,6 +3,11 @@ import { createServer, type Server } from 'node:http'
 import { Readable } from 'node:stream'
 import type { ProviderStore } from './provider.ts'
 
+export interface LlmProxyTarget {
+  baseUrl: string
+  apiKey: string
+}
+
 export interface LlmProxyLease {
   baseUrl: string
   token: string
@@ -10,7 +15,7 @@ export interface LlmProxyLease {
 }
 
 export interface LlmProxy {
-  issueLease(): Promise<LlmProxyLease>
+  issueLease(target?: LlmProxyTarget): Promise<LlmProxyLease>
   close(): Promise<void>
 }
 
@@ -22,11 +27,11 @@ function safeTokenMatch(a: string, b: string): boolean {
 
 /**
  * Out-of-band LLM egress proxy running inside Control Plane:
- * Executor / Pi only receives a short-lived dummy lease token and talks to this loopback proxy;
+ * Executor / Pi only receives a short-lived dummy lease token bound to a specific provider target;
  * real provider API key is injected ONLY at the egress boundary and never enters tool or sandbox memory/env.
  */
 export function createLlmProxy(provider: ProviderStore): LlmProxy {
-  const activeTokens = new Set<string>()
+  const activeLeases = new Map<string, LlmProxyTarget | null>()
   let server: Server | null = null
   let listenUrl: string | null = null
 
@@ -35,26 +40,29 @@ export function createLlmProxy(provider: ProviderStore): LlmProxy {
     server = createServer(async (req, res) => {
       const authHeader = req.headers.authorization || ''
       const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
-      let valid = false
-      for (const token of activeTokens) {
+      let matchedTarget: LlmProxyTarget | null | undefined
+      for (const [token, target] of activeLeases.entries()) {
         if (safeTokenMatch(provided, token)) {
-          valid = true
+          matchedTarget = target
           break
         }
       }
-      if (!valid) {
+      if (matchedTarget === undefined) {
         res.writeHead(401, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'unauthorized-proxy-lease' }))
         return
       }
 
-      const current = provider.get()
-      if (!current.apiKey) {
+      const target = matchedTarget ?? (() => {
+        const p = provider.get()
+        return p.apiKey ? { baseUrl: p.baseUrl, apiKey: p.apiKey } : null
+      })()
+      if (!target || !target.apiKey) {
         res.writeHead(503, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'provider-not-configured' }))
         return
       }
 
       const incomingPath = req.url || '/'
-      const base = current.baseUrl.replace(/\/+$/, '')
+      const base = target.baseUrl.replace(/\/+$/, '')
       const targetPath = base.endsWith('/v1') && incomingPath.startsWith('/v1/')
         ? incomingPath.slice(3)
         : incomingPath
@@ -75,7 +83,7 @@ export function createLlmProxy(provider: ProviderStore): LlmProxy {
           headers: {
             'Content-Type': req.headers['content-type'] || 'application/json',
             Accept: req.headers.accept || '*/*',
-            Authorization: `Bearer ${current.apiKey}`,
+            Authorization: `Bearer ${target.apiKey}`,
           },
           body: req.method === 'GET' || req.method === 'HEAD' ? undefined : bodyBuf,
           signal: controller.signal,
@@ -116,20 +124,20 @@ export function createLlmProxy(provider: ProviderStore): LlmProxy {
   }
 
   return {
-    async issueLease(): Promise<LlmProxyLease> {
+    async issueLease(target?: LlmProxyTarget): Promise<LlmProxyLease> {
       const baseUrl = await ensureStarted()
       const token = `dao-lease-${randomBytes(24).toString('base64url')}`
-      activeTokens.add(token)
+      activeLeases.set(token, target ?? null)
       return {
         baseUrl,
         token,
         revoke() {
-          activeTokens.delete(token)
+          activeLeases.delete(token)
         },
       }
     },
     async close() {
-      activeTokens.clear()
+      activeLeases.clear()
       if (!server) return
       const s = server
       server = null
