@@ -484,6 +484,8 @@ function App() {
   const [secretsList, setSecretsList] = useState<SecretEntry[]>([])
   const [grants, setGrants] = useState<LiveGrant[]>([])
   const [mcpServers, setMcpServers] = useState<McpServerEntry[]>([])
+  const [browserStatus, setBrowserStatus] = useState<{ configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } | null>(null)
+  const [computerDevices, setComputerDevices] = useState<Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>>([])
   const [schedules, setSchedules] = useState<ScheduleEntry[]>([])
   const [newCode, setNewCode] = useState<{ code: string; connectUrl: string; expiresAt: number } | null>(null)
   const [editingModel, setEditingModel] = useState(false)
@@ -530,6 +532,8 @@ function App() {
     setSecretsList(data.secrets)
     setGrants(data.grants)
     setMcpServers(data.servers)
+    setBrowserStatus(data.browserStatus)
+    setComputerDevices(data.computerDevices)
   }
 
   async function switchDialogTab(tab: 'overview' | 'providers' | 'memory' | 'connectors' | 'schedules') {
@@ -627,6 +631,16 @@ function App() {
 
   async function handleRevokeAllGrants() {
     const res = await post('/grants/revoke-all')
+    if (res.status === 'ok') await refreshConnectors()
+  }
+
+  async function handleScrubBrowser() {
+    const res = await post('/browser/scrub')
+    if (res.status === 'ok') await refreshConnectors()
+  }
+
+  async function handleRevokeComputer(deviceId: string) {
+    const res = await post(`/devices/computer/${encodeURIComponent(deviceId)}/revoke`)
     if (res.status === 'ok') await refreshConnectors()
   }
 
@@ -855,6 +869,39 @@ function App() {
       </div>}
 
       {dialogTab === 'connectors' && <div className="tab-pane">
+        <div className="dialog-subtitle">
+          <span>云端浏览器 & 本机桌面控制</span>
+          {browserStatus?.configured && (
+            <button type="button" className="mini" onClick={() => void handleScrubBrowser()}>清空浏览器登录态</button>
+          )}
+        </div>
+        <ul className="device-list">
+          <li>
+            <div>
+              <strong>云端浏览器 (Browser Use)</strong>
+              <small>
+                {browserStatus?.configured
+                  ? `${browserStatus.connected ? '已连接 CDP' : '按需唤醒'} · 高敏站点计数 ${browserStatus.sensitiveOriginsCount}`
+                  : '未挂载（使用 compose.browser.yaml 或设置 DAO_BROWSER_WS_ENDPOINT 启用）'}
+              </small>
+            </div>
+          </li>
+          {computerDevices.length === 0 ? <li>
+            <div>
+              <strong>本机桌面控制 (Computer Use · cua-driver)</strong>
+              <small>暂无已授权的 Desktop 设备（需在桌面端菜单手动开启限时授权，服务端不可远程静默开启）</small>
+            </div>
+          </li> : computerDevices.map(dev => <li key={dev.id}>
+            <div>
+              <strong>{dev.deviceName} ({dev.platform}) · {dev.granted ? '已授权' : '已关闭'}</strong>
+              <small>{dev.granted && dev.expiresAt ? `授权至 ${new Date(dev.expiresAt).toLocaleTimeString('zh-CN')}` : '默认安全关闭'}</small>
+            </div>
+            {dev.granted && (
+              <button type="button" className="mini danger" onClick={() => void handleRevokeComputer(dev.id)}>急停</button>
+            )}
+          </li>)}
+        </ul>
+
         <div className="dialog-subtitle">
           <span><ShieldAlert size={13} /> 生效中授权 ({grants.length})</span>
           {grants.length > 0 && (

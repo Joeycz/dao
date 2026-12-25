@@ -1,4 +1,5 @@
 const { app, BrowserWindow, Menu, dialog, clipboard, ipcMain, session } = require('electron')
+const { randomUUID } = require('node:crypto')
 const { join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { existsSync, readFileSync, writeFileSync } = require('node:fs')
@@ -10,6 +11,7 @@ const {
   isAllowedAppRequestUrl,
   canInvokeSetupIpc,
 } = require('./connect.cjs')
+const { createComputerGuard } = require('./computer-guard.cjs')
 
 const devPort = Number(process.env.DAO_PORT || 5370)
 const devOrigin = new URL(`http://127.0.0.1:${devPort}`).origin
@@ -64,6 +66,139 @@ function startDesktop() {
   let offlineInfo = null
   let setupWindow = null
   let appWindow = null
+  let channelAbort = null
+
+  const computerGuard = createComputerGuard({
+    onChange(st) {
+      rebuildMenu()
+      void syncGuardStatus(st)
+      if (st.granted) startDeviceChannel()
+      else stopDeviceChannel()
+    },
+  })
+
+  async function getSessionCookieHeader(origin) {
+    if (!origin) return ''
+    try {
+      const cookies = await session.defaultSession.cookies.get({ url: origin, name: 'dao_session' })
+      if (!cookies.length) return ''
+      return `dao_session=${cookies[0].value}`
+    } catch {
+      return ''
+    }
+  }
+
+  async function syncGuardStatus(st) {
+    if (!activeOrigin) return
+    const cookie = await getSessionCookieHeader(activeOrigin)
+    if (!cookie) return
+    try {
+      await fetch(`${activeOrigin}/api/device/status`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Dao-Client': 'desktop',
+          'Idempotency-Key': randomUUID(),
+          Cookie: cookie,
+        },
+        body: JSON.stringify({
+          granted: st.granted,
+          expiresAt: st.expiresAt,
+          platform: process.platform,
+        }),
+        signal: AbortSignal.timeout(5000),
+      })
+    } catch { /* ignore when offline */ }
+  }
+
+  function stopDeviceChannel() {
+    if (channelAbort) {
+      channelAbort.abort()
+      channelAbort = null
+    }
+  }
+
+  function startDeviceChannel() {
+    stopDeviceChannel()
+    if (!activeOrigin || !computerGuard.isGranted()) return
+    const controller = new AbortController()
+    channelAbort = controller
+    const origin = activeOrigin
+
+    ;(async () => {
+      const cookie = await getSessionCookieHeader(origin)
+      if (!cookie || controller.signal.aborted) return
+      try {
+        const res = await fetch(`${origin}/api/device/channel?platform=${encodeURIComponent(process.platform)}`, {
+          headers: { Cookie: cookie, Accept: 'text/event-stream' },
+          signal: controller.signal,
+        })
+        if (!res.ok || !res.body) return
+        await syncGuardStatus(computerGuard.status())
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buf = ''
+        while (!controller.signal.aborted) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buf += decoder.decode(value, { stream: true })
+          const frames = buf.split('\n\n')
+          buf = frames.pop() || ''
+          for (const frame of frames) {
+            let evType = 'message'
+            let dataStr = ''
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('event:')) evType = line.slice(6).trim()
+              else if (line.startsWith('data:')) dataStr += line.slice(5).trim()
+            }
+            if (evType === 'computer.revoke') {
+              computerGuard.revoke('remote-kill-switch')
+              return
+            }
+            if (evType === 'computer.command' && dataStr) {
+              const cmd = JSON.parse(dataStr)
+              let payload
+              try {
+                payload = await computerGuard.execute(cmd.tool, cmd.args)
+              } catch (err) {
+                payload = { ok: false, error: err instanceof Error ? err.message : String(err) }
+              }
+              await fetch(`${origin}/api/device/results/${encodeURIComponent(cmd.commandId)}`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Dao-Client': 'desktop',
+                  'Idempotency-Key': randomUUID(),
+                  Cookie: cookie,
+                },
+                body: JSON.stringify(payload),
+                signal: AbortSignal.timeout(10_000),
+              }).catch(() => {})
+            }
+          }
+        }
+      } catch { /* channel closed */ }
+    })()
+  }
+
+  async function confirmAndGrantLocal(minutes) {
+    if (!activeOrigin) {
+      await dialog.showMessageBox({ message: '请先连接并配对 Dao 服务端', buttons: ['确定'] })
+      return
+    }
+    const { response } = await dialog.showMessageBox(appWindow || setupWindow || undefined, {
+      type: 'warning',
+      title: '开启本机桌面控制授权 (Local Guard)',
+      message: `确认授予 Dao 本机桌面控制权限（${minutes} 分钟）？`,
+      detail: 'Dao 将可通过本地 cua-driver 无障碍树协助操作桌面窗口。授权到期自动失效，你随时可按 Cmd/Ctrl+Shift+K 或从菜单一键急停。服务端无法自行开启此权限。',
+      buttons: ['取消', `确认授权 ${minutes} 分钟`],
+      defaultId: 0,
+      cancelId: 0,
+    })
+    if (response === 1) {
+      computerGuard.grant(minutes * 60 * 1000)
+    }
+  }
 
   // Register strict request isolation once on the default session for both onboarding and remote app windows.
   // Only allow sanitized clipboard write so user-initiated "Copy" buttons work; deny all other permissions.
@@ -93,6 +228,27 @@ function startDesktop() {
           { label: `开发模式 · 本机服务 (${devOrigin})`, click: () => void openServer(devOrigin) },
           { type: 'separator' },
           { role: 'quit', label: '退出 Dao' },
+        ],
+      },
+      {
+        label: '本机控制',
+        submenu: [
+          {
+            label: computerGuard.isGranted()
+              ? `状态：已授权至 ${new Date(computerGuard.status().expiresAt).toLocaleTimeString('zh-CN')}`
+              : '状态：已关闭（默认安全，服务端不可远程开启）',
+            enabled: false,
+          },
+          { type: 'separator' },
+          { label: '开启限时授权（30 分钟）…', click: () => void confirmAndGrantLocal(30) },
+          { label: '开启限时授权（2 小时）…', click: () => void confirmAndGrantLocal(120) },
+          { type: 'separator' },
+          {
+            label: '立即急停并撤销本机控制',
+            accelerator: 'CmdOrCtrl+Shift+K',
+            enabled: computerGuard.isGranted(),
+            click: () => computerGuard.revoke('menu-kill-switch'),
+          },
         ],
       },
       { role: 'editMenu' },

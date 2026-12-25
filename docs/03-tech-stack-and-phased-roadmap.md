@@ -1,106 +1,96 @@
-# 03 — Dao（道）v2 技术选型、工程改造清单与分阶段路线图
+# 03 — Dao（道）技术选型、工程清单与分阶段路线图
 
-> **版本**：v2.0（与 [02-architecture-and-security-design.md](02-architecture-and-security-design.md) 严格对齐）
+> **版本**：v0.6.0（与 [02-architecture-and-security-design.md](02-architecture-and-security-design.md) 严格对齐）
 
 ---
 
-## 1. 技术选型（已锁定）
+## 1. 技术选型（已锁定并落地）
 
 | 层次 | 选型 | 选型依据 |
 | --- | --- | --- |
-| **服务端运行时** | **Node.js 24+ (native TS strip) · Fastify 5 · Zod 4** | 零构建直接运行服务端 TS，原生支持 `node:sqlite`，与 Pi SDK / MCP / 办公通道生态无缝衔接 |
-| **持久化存储** | **SQLite (`node:sqlite`, WAL 模式) + `PRAGMA user_version` 迁移 + FTS5** | 零外部数据库依赖，个人单命令即可部署；移除 `locking_mode=EXCLUSIVE` 支持在线热备；企业多用户采用 Multi-Cell 独立 SQLite |
-| **Web 前端** | **React 19 · TypeScript · Vite 8** | 极简单会话主时间线，Web 与 Desktop 瘦客户端共用同一套前端产物 |
-| **桌面端（Phase 1）** | **Electron（纯私网瘦客户端）** | 严格不打包本地 Server；提供自定义私网地址管理、系统原生窗口体验与受限渲染沙箱 |
-| **默认执行器（Phase 1）** | **Pi（`@earendil-works/pi-coding-agent` + DeepSeek）** | 通过 `ExecutorAdapter` 抽象层挂载，开箱支持国内 DeepSeek；二期平滑接入 `DSH` |
-| **零信任私网** | **Headscale + userspace `tailscaled` + 0660 Shared-GID Unix Socket** | 彻底自部署无第三方账号依赖；零公网 Web 端口；支持公网 443 直连与国内反代/自有证书双模式 |
+| **服务端运行时** | **Node.js 24+ (native TS strip) · Fastify 5 · Zod 4** | 零构建直接运行服务端 TS，原生支持 `node:sqlite` 与原生 `WebSocket`，无缝衔接 Pi SDK 与 MCP 生态 |
+| **持久化存储** | **SQLite (`node:sqlite`, WAL) + `PRAGMA user_version` v3 迁移 + FTS5** | 零外部数据库依赖，14 张规范化表支持在线热备；企业多用户采用 Multi-Cell 独立 SQLite |
+| **Web 前端** | **React 19 · TypeScript · Vite 8 · `remark-gfm`** | 极简单会话主时间线（含 `CompactionDivider`、实时插话、多模型/记忆/连接器/定时巡检控制台），Web 与 Desktop 共用产物 |
+| **桌面端** | **Electron（私网瘦客户端 + 本地 Computer Use Local Guard）** | 云端部署引导（阿里云/腾讯云/火山引擎/华为云/Docker）、远端页面零 preload 物理隔离、内置 `cua-driver` 本地硬开关守卫 |
+| **执行器与多模型** | **Pi (`@earendil-works/pi-coding-agent`) + 多 Provider 角色路由与故障降级** | 统一 `ExecutorAdapter` 抽象层，支持 `primary`/`fast`/`vision` 角色分配、`sub_run` 隔离上下文、Live Steering 与出境 LLM 代理 |
+| **连接器与自动化** | **`@modelcontextprotocol/sdk` + 纯 Node CDP + `cua-driver` + Cron Cheap Gate** | Stdio/HTTP 标准 MCP Host、零 Playwright 膨胀的纯 Node 24 CDP ARIA 浏览器驱动、无障碍树桌面操控与 0-Token Cheap Gate 定时巡检 |
+| **零信任私网与沙箱** | **Headscale + userspace `tailscaled` + `dao-sandbox` + `dao-browser`** | 零公网 Web 端口、`0660` 共享 GID 移除 `CAP_DAC_OVERRIDE`、双/三容器物理隔离、本机内核进程防伪校验 |
 
 ---
 
-## 2. 目录结构规划（v2 目标形态）
+## 2. 当前工程目录（`v0.6.0`）
 
 ```text
 dao/
+├── Dockerfile                                   # Dao 控制面容器（共享 GID 1001）
+├── Dockerfile.sandbox                           # 独立工作区执行沙箱容器（零 /data、零密钥）
+├── Dockerfile.browser                           # 独立云端无头 Chromium 容器（仅内部 CDP）
+├── compose.yaml                                 # 控制面 + 沙箱双容器编排
+├── compose.browser.yaml                         # 可选云端浏览器叠加编排
+├── deploy/mesh/                                 # Headscale 自建零信任私网 + 国内反代模式 + mesh.sh
 ├── docs/
 │   ├── 01-landscape-and-benchmark-research.md
-│   ├── 02-architecture-and-security-design.md   # v2 架构与零信任安全契约
+│   ├── 02-architecture-and-security-design.md   # 架构、执行器与零信任纵深防御方案
 │   ├── 03-tech-stack-and-phased-roadmap.md      # 本文件
-│   └── architecture-diagram.html                # v2 交互式架构图（单文件）
+│   └── architecture-diagram.html                # v0.6.0 单文件可交互式架构图
 ├── packages/
-│   ├── shared/
-│   │   └── protocol.ts              # 通用 ActionRequest / Approval / Job / SSE 增量事件契约
+│   ├── shared/protocol.ts                       # ActionRequest / Provider / Secret / MCP / Schedule / SSE 契约
 │   ├── server/
-│   │   ├── main.ts                  # 启动入口、0660 共享组 Socket、优雅停机
-│   │   ├── config.ts                # 环境变量解析、DAO_OWNER_LOGIN、安全校验
-│   │   ├── db.ts                    # SQLite WAL + PRAGMA user_version 迁移器 + 6+2 张核心表
-│   │   ├── auth.ts                  # instance_id / session_secret / 短期配对码 / Cookie+Bearer / 限流
-│   │   ├── app.ts                   # Fastify 路由、分页 API、Artifacts 懒加载、增量 SSE 与背压治理
-│   │   ├── timeline.ts              # 单车道队列、看门狗、审批 TTL、通用幂等表、actionHash 校验
-│   │   ├── memory.ts                # MEMORY.md 读写、Secret 扫描、压缩前强刷、FTS5 检索
-│   │   ├── notify.ts                # NotificationSink 接口（Phase 1 Noop/Log，Phase 2 Push/IM）
-│   │   └── executors/
-│   │       ├── types.ts             # ExecutorAdapter 统一接口
-│   │       └── pi.ts                # PiAdapter（受控工作区、重试、脱敏 stderr、Checkpoint 防脑裂、上下文压缩）
-│   ├── web/
-│   │   ├── client.ts                # 分页拉取 + 增量 SSE (Last-Event-ID) + 全动作 Outbox/重试
-│   │   ├── main.tsx                 # 配对、设备管理/吊销、对话主视图
-│   │   └── Timeline.tsx             # 通用 ApprovalCard（按需拉取 Artifact 预览）
-│   └── desktop/
-│       ├── main.cjs                 # 纯私网瘦客户端（可配置私网地址、修复 data: 拦截、沙箱安全策略）
-│       └── package.json
-├── deploy/
-│   └── mesh/
-│       ├── compose.yaml             # 全容器加固 + 共享 GID 移除 CAP_DAC_OVERRIDE
-│       ├── mesh.sh                  # up / pair（短期一次性码）/ invite / nodes / revoke / down
-│       └── headscale/               # config.yaml（支持 ACME 与反代双模式）+ policy.hujson
-└── tests/
-    ├── db-and-auth.test.ts          # 迁移、配对限流、密钥解耦、单设备吊销、幂等重放
-    ├── timeline-robustness.test.ts  # 增量 SSE、Artifact 懒加载、看门狗超时、审批 TTL、重启防重放
-    ├── pi.test.ts                   # 受控工作区 TOCTOU、重试、Checkpoint 防脑裂、上下文压缩
-    └── web.test.ts                  # 端到端配对、断线重发、审批 actionHash 校验、懒加载预览
+│   │   ├── main.ts / config.ts / db.ts          # 入口、环境变量、SQLite WAL v3 迁移器
+│   │   ├── auth.ts / localcaller.ts             # 三权解耦配对、Cookie/Bearer、单设备吊销、内核进程防伪
+│   │   ├── provider.ts / llm-proxy.ts           # 多模型注册表、角色路由、出境代理租约注入
+│   │   ├── memory.ts                            # MEMORY.md + FTS5 + LLM 预压缩强刷 + 密钥擦除
+│   │   ├── secrets.ts / web-tools.ts / mcp.ts   # 三级凭证金库 + Live Accesses、web_fetch/search、标准 MCP Host
+│   │   ├── scheduler.ts                         # 5 段 Cron + 确定性 Cheap Gate
+│   │   ├── sandbox-worker.ts                    # 独立沙箱 Unix Socket 执行服务
+│   │   ├── browser/{sensitive-sites,cdp,tools}.ts  # 纯 Node CDP ARIA 浏览器 + 敏感站点清痕
+│   │   ├── device-channel.ts / computer-tools.ts   # Desktop 反向通道 + RealtimeStreamDriver 预留 + 桌面工具
+│   │   ├── timeline.ts / app.ts / notify.ts     # 单车道队列、看门狗、实时插话、增量 SSE、Fastify 路由
+│   │   └── executors/{types,pi}.ts              # ExecutorAdapter 与 PiAdapter（7 工位工具 + 4 记忆工具 + sub_run）
+│   ├── web/                                     # React 19 单会话前端 + 控制台
+│   └── desktop/                                 # Electron 云端引导、私网瘦客户端与 computer-guard.cjs (cua-driver)
+└── tests/                                       # 32 项端到端与安全边界回归测试
 ```
 
 ---
 
 ## 3. 分阶段交付路线图
 
-### Phase 1 — v0.1 稳固内核闭环（已完成：Pi + Web + Desktop 私网瘦客户端）
+### 已完成里程碑（`v0.1.0 → v0.6.0`）
 
-按三大改造批次推进，全部核心能力与回归测试均已落地通过：
+- **`v0.1.0` — 稳固内核闭环与云端引导**
+  - [x] SQLite WAL + `PRAGMA user_version` 迁移、三权解耦配对与单设备吊销、分页 + `artifacts` 懒加载 + 增量 SSE、全局幂等与 `actionHash` 强校验、90s 看门狗 + 24h 审批 TTL；
+  - [x] Headscale 自建私网（公网 443 与国内反代双模式、共享 GID `0660` Socket 移除 `CAP_DAC_OVERRIDE`）；
+  - [x] Desktop 云端部署引导（阿里云/腾讯云/火山引擎/华为云/Docker + `dao://connect` 一键接入）与 Web 加密热配置模型。
+- **`v0.2.0` — 工位全自主 + 外围零信任纵深防御**
+  - [x] 解锁 `ls / find / grep / read / write / edit / bash`，默认 `autonomous` 模式（高危命令强制审批）；
+  - [x] 落地 `dao-sandbox` 双容器隔离、控制面 `llm-proxy.ts` 出境密钥注入与 `localcaller.ts` 内核进程防伪。
+- **`v0.3.0` — 单会话长周期底座**
+  - [x] 多模型注册表（`primary` / `fast` / `vision`）、优先级自动降级、Token 用量统计与会话快捷切换；
+  - [x] 长期记忆工具（`memory_search/save/list/forget`）、Fast 模型 Pre-Compaction Flush 与 `CompactionDivider`；
+  - [x] `sub_run` 上下文隔离（`SessionManager.inMemory` + 产物落 `artifacts`）与运行中实时插话（Live Steering）。
+- **`v0.4.0` — 连接器生态、三级金库与主动巡检**
+  - [x] 标准 MCP Host（Stdio & Streamable HTTP）+ 内置 `web_fetch` / `web_search`；
+  - [x] 三级凭证金库（`auto`/`ask`/`never` + `credential://` 出站注入）与 Live Accesses 一键急停；
+  - [x] 5 段 Cron 调度器 + 确定性 Cheap Gate（无变化 0 Token 跳过）。
+- **`v0.5.0` — 隔离云端 Browser Use**
+  - [x] 独立 `dao-browser` 容器（`Dockerfile.browser` + `compose.browser.yaml`）与纯 Node 24 CDP ARIA 无障碍快照驱动；
+  - [x] 敏感站点（云控制台/金融/支付/登录）审批门禁、每轮结束及空闲自动清理 Cookies/Storage 与截图产物预览。
+- **`v0.6.0` — 受控 Desktop Computer Use（`cua-driver`）**
+  - [x] Desktop 反向控制通道（`DeviceChannel`）+ `computer-guard.cjs` 本地硬开关守卫（默认关闭、本地限时授权、服务端永不可静默开启、本地与远端双向急停）；
+  - [x] 接入 `cua-driver` 无障碍树工具集与高敏本机应用二次审批；预留 `RealtimeStreamDriver` 接口以承接未来 Skydive 类 WebRTC 实时视觉模型。
 
-- **Batch 1 · 存储、鉴权与同步内核重构（已完成）**
-  - [x] 拆分 SQLite 核心表 + `PRAGMA user_version` 迁移，移除 `locking_mode=EXCLUSIVE` 支持在线热备；
-  - [x] 拆分 `instance_id`、`session_secret` 与短期一次性配对码；`/api/pair` 加限流；`sessions` 支持 Cookie/Bearer 与单设备吊销；
-  - [x] 改造 `/api/jobs` 分页 + `/api/artifacts/:id` 懒加载 + 增量 SSE（`job.delta` / `Last-Event-ID` / 连接上限 / 温和背压）；
-  - [x] 统一 `idempotency_keys` 覆盖 `/jobs`、`/approvals/:id`、`/cancel`，审批提交强校验 `actionHash`。
-- **Batch 2 · 执行器抽象、Pi 生产加固与记忆闭环（已完成）**
-  - [x] 抽离 `ExecutorAdapter` 与通用 `ActionRequest` / `Approval` 协议；
-  - [x] `timeline` 补齐 90s 静默看门狗、24h 审批 TTL 与 5s 优雅停机超时；
-  - [x] `PiAdapter` 补齐有界指数退避重试、服务端脱敏 `stderr` 诊断日志、工具写盘后 Checkpoint 防脑裂、以及水位触发的 Pre-Compaction Memory Flush（`MEMORY.md` + FTS5）。
-- **Batch 3 · 私网加固与 Desktop 瘦客户端落地（已完成）**
-  - [x] `deploy/mesh/compose.yaml` 全容器加固，用共享 GID 1001 + `0660` Socket 彻底移除 `gateway` 的 `CAP_DAC_OVERRIDE`；
-  - [x] `mesh.sh` 增加短期一次性 `pair`、`sessions`、`revoke-session` 命令，Headscale 兼容国内反代/自有证书模式（`compose.proxy.yaml`）；`DAO_OWNER_LOGIN` 参数化；
-  - [x] `packages/desktop/main.cjs` 改为私网瘦客户端优先（支持自定义私网地址与配置持久化，修复 `data:` URL 拦截 Bug）；
-  - [x] 完成 14 项核心安全、健壮性与端到端回归测试（`npm run check && npm test` 全绿）。
+### 下一阶段演进（`v0.7+`）
 
-### Phase 2 — v0.2 物理沙箱拆分、真实工具生态、DSH 与移动端（iOS / Android / 鸿蒙）
-
-- [ ] **物理隔离硬门禁**：拆分 `dao-control` 与 `dao-sandbox` 双容器，上线 `Sealed Vault` 带外凭证代理与 `Secret Scrubber`；
-- [ ] **类 Muse 工具能力开放**：在双容器隔离前提下，安全开放受控 Shell、白名单 HTTP、MCP Client、Playwright 受控浏览器（高敏站点自动清痕）与定时 Cheap Gate 任务；
-- [ ] **接入 `DSH`（deepseek-harness）**：实现 `DSHAdapter`，支持安装选型或跨执行器归一化切换；
-- [ ] **无侵入私网 + Secure Context**：私网全链路 HTTPS 化，Desktop 瘦客户端内嵌 `tsnet` 本地回环代理（不覆盖用户本机 Tailscale 账号）；
-- [ ] **移动端与带外推送**：基于已预留的 Bearer 鉴权 + `NotificationSink`，接入钉钉 Stream / 飞书长连接与 iOS / Android / 鸿蒙原生瘦客户端（Push Kit + 生物识别审批）。
-
-### Phase 3 — v0.3 企业级 Multi-Cell 管控
-
-- [ ] `org-policy.json` 企业只读强制策略叠加（子 Cell 只能收紧不能放宽）；
-- [ ] 企业 OIDC / SSO 网关集成与一人一 Cell 编排脚本；
-- [ ] 集中式脱敏审计导出（SIEM）与 Token 成本配额熔断。
+- [ ] **第二执行器 `DSHAdapter`**（deepseek-harness），跨执行器切换自动归一化私有推理签名；
+- [ ] **实时多模态操控**：当开源或多厂商开放 WebRTC 实时屏幕+语音 Computer Use 协议后，实现 `RealtimeStreamDriver` 插件；
+- [ ] **移动端原生壳与带外推送**：基于已预留的 Bearer 鉴权 + `NotificationSink`，接入钉钉 Stream / 飞书长连接及 iOS / Android / 鸿蒙 Push Kit + 生物识别审批；
+- [ ] **企业级 Multi-Cell 管控**：OIDC/SSO 网关、一人一 Cell 自动化编排、SIEM 审计导出与成本配额熔断。
 
 ---
 
-## 4. 反膨胀红线
+## 4. 长期坚持的反膨胀红线
 
-- Phase 1 不在未做双容器隔离前给 `Pi` 开放 `bash` 或任意联网工具；
-- Phase 1 不在 Desktop 中塞入本地 Server、不引入 Postgres / Redis / 独立向量库；
-- Phase 1 不做多会话文件夹与多 Bot 群聊 UI，始终保持单会话心智。
+- 始终坚持单会话、单连续时间线极简交互，不退化为复杂多文件夹/多 Bot 群聊重壳；
+- 所有扩展能力（Shell / HTTP / MCP / Browser / Computer Use）必须先立隔离与急停边界，再开放给模型；
+- 不引入重型外部中间件（Postgres / Redis / 独立向量库），保持个人单机一键启动与企业 Multi-Cell 复制的极低运维成本。

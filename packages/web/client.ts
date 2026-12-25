@@ -407,17 +407,23 @@ export function useServer() {
     secrets: SecretEntry[]
     grants: LiveGrant[]
     servers: McpServerEntry[]
+    browserStatus: { configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } | null
+    computerDevices: Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>
   }> => {
     try {
-      const [sRes, mRes] = await Promise.all([
+      const [sRes, mRes, bRes, cRes] = await Promise.all([
         fetch('/api/secrets', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
         fetch('/api/mcp', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
+        fetch('/api/browser/status', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
+        fetch('/api/devices/computer', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
       ])
       const sData = sRes.ok ? await sRes.json() as { secrets: SecretEntry[]; grants: LiveGrant[] } : { secrets: [], grants: [] }
       const mData = mRes.ok ? await mRes.json() as { servers: McpServerEntry[] } : { servers: [] }
-      return { secrets: sData.secrets, grants: sData.grants, servers: mData.servers }
+      const bData = bRes.ok ? await bRes.json() as { configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } : null
+      const cData = cRes.ok ? await cRes.json() as { devices: Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }> } : { devices: [] }
+      return { secrets: sData.secrets, grants: sData.grants, servers: mData.servers, browserStatus: bData, computerDevices: cData.devices }
     } catch {
-      return { secrets: [], grants: [], servers: [] }
+      return { secrets: [], grants: [], servers: [], browserStatus: null, computerDevices: [] }
     }
   }, [])
 

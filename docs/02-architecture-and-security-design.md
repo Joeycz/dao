@@ -1,11 +1,11 @@
-# 02 — Dao（道）v2 架构、执行器、私网与零信任安全设计方案
+# 02 — Dao（道）架构、执行器、私网与零信任安全设计方案
 
-> **版本**：v2.0（结合 Phase 1 范围收敛与代码级架构审计修订）
-> **状态**：Phase 1 编码重构与验收的唯一架构契约
+> **版本**：v2.6（同步至 `v0.6.0` 已落地架构）
+> **状态**：`v0.1.0 → v0.6.0` 单会话完整能力与零信任纵深防御均已落地并通过 32 项自动化回归测试
 > **核心决策锁定**：
 > 1. **全云端单一真源执行**：所有状态、记忆、工作区与执行器均运行在自部署服务端（Single-Cell）；Web、Desktop 及后续移动端全部作为无状态/轻缓存客户端通过私网同步。
-> 2. **一期执行器策略**：先抽离统一 `ExecutorAdapter` 协议，一期专注跑通并打牢 **`Pi`（DeepSeek）** 端到端闭环；**`DSH`（deepseek-harness）** 作为第二适配器留到二期接入。
-> 3. **一期桌面端定位**：`packages/desktop`（Electron）一期严格定位为**私网瘦客户端**（可配置自建私网地址，不内置本地 Dao Server）。
+> 2. **外围零信任 + 工位全自主**：放弃「改每个文件都弹窗」的低效模式，转向「工作区自由干活 + 外围强隔离」（双容器物理沙箱、出境 LLM/凭证代理、内核进程防伪、三级权限金库、敏感站点自动清痕与 Desktop 本地硬开关守卫）。
+> 3. **模型无关执行与渐进演进**：以 `Pi` 为核心跑通多模型角色路由与自动降级、`sub_run` 隔离、Live Steering、标准 MCP、CDP ARIA 浏览器与 `cua-driver` 桌面操控；为未来 `DSH` 及 Skydive 类 WebRTC 实时视觉模型预留 `ExecutorAdapter` / `RealtimeStreamDriver` 标准化接口。
 
 ---
 
@@ -198,12 +198,16 @@ export interface ExecutorAdapter {
 - **审批防偷梁换柱**：前端提交 `POST /api/approvals/:id` 时必须回传 `{ decision, actionHash }`；服务端校验 `actionHash` 一致后才放行，且文件写盘前依旧保留二次 `lstat` + `nlink === 1` + `O_NOFOLLOW` + `ctimeMs` 校验。
 - **本机模式明确边界**：在文档和启动提示中明确声明「本机 `127.0.0.1` 裸跑仅用于开发调试；生产部署必须走容器 + 私网 Socket 隔离」。
 
-### 5.3 Phase 2 硬安全门禁（开放 Shell / Browser / MCP 前必做）
+### 5.3 已落地外围纵深防御（`v0.2.0 → v0.6.0`）
 
-> **铁律**：在完成以下物理拆分前，Phase 1 严禁给 `Pi` 注册 `bash`、任意 HTTP `fetch`、浏览器或外部 MCP 工具。
-
-1. **双容器隔离**：
-   - **`dao-control`（控制面容器）**：持有 `dao.db`、`session_secret`、Sealed Vault（`DEEPSEEK_API_KEY` 与第三方连接器凭证）、Sentinel 策略引擎与对外 API；
-   - **`dao-sandbox`（执行沙箱容器）**：仅挂载 `/workspace`，`--network=none` 或仅连内部受控 Proxy Socket，环境变量与文件系统中**零密钥、零 DB 挂载**。
-2. **带外凭证代理（Surrogate Handle + Secret Scrubber）**：
-   - 沙箱内的模型与工具只见逻辑句柄（如 `credential://github/work`）；所有 LLM 与外部 HTTP 请求经 `dao-control` 代理在出境边界替换注入真实凭证，并对响应体执行双向密钥擦除。
+1. **双容器物理隔离 + 出境代理（`v0.2.0`）**：
+   - **`dao` 控制面容器**：独占 `/data`（`dao.db`、`session_secret`、AES-256-GCM 加密模型密钥与凭证金库）、`llm-proxy.ts` 出境代理与 Sentinel 引擎；
+   - **`dao-sandbox` 沙箱容器**（`Dockerfile.sandbox`）：仅挂载 `/workspace` 与 `0660` 共享 Socket，零 `/data`、零 API Key、`cap_drop: [ALL]`、`read_only: true`、PIDs/内存硬限；
+   - **本机内核调用者进程防伪**（`localcaller.ts`）：本机开发模式下反查 TCP 对端进程树（Fail-Closed），禁止 `bash` 子进程调用配对、审批、模型、金库、MCP、定时任务与设备急停等人类专属管理接口。
+2. **三级凭证金库 + Live Accesses 一键急停（`v0.4.0`）**：
+   - `secrets.ts`（独立 HKDF 派生的 AES-256-GCM 密钥）实现 `auto` / `ask` / `never` 三级治理与 `credential://<name>` 句柄替换；`ask` 凭证与 `ask` MCP 工具审批通过后签发 15 分钟限时租约，可在控制台随时单条撤销或一键急停全部；响应体双向执行 `scrubSecrets` 脱敏擦除。
+3. **隔离云端浏览器 + 敏感站点清痕（`v0.5.0`）**：
+   - 独立 `dao-browser` 容器（`Dockerfile.browser` + `compose.browser.yaml`）无权访问 `/data` 与 `/workspace`；纯 Node 24 原生 WebSocket CDP 驱动提取 ARIA 无障碍元素树（`@eN`）；云控制台、银行、支付、登录等高敏站点访问与高危点击触发 `browser.action` 审批，并在每轮结束及 30 分钟空闲时自动执行 `Network.clearBrowserCookies` + `Storage.clearDataForOrigin`。
+4. **Desktop Computer Use 本地硬开关守卫（`v0.6.0`）**：
+   - `packages/desktop/computer-guard.cjs` 实现 Dreamshift 式 Local Guard：默认关闭（Fail-Closed）、仅允许人类在 Desktop 本地弹窗确认开启限时租约（30m / 2h，到期自动收回）、**服务端物理上不存在任何可远程开启的接口**、支持本地 `Cmd/Ctrl+Shift+K` 与远端双向一键急停；仅白名单透传 `cua-driver` 无障碍树命令，钥匙串/系统设置/终端等高敏本机应用叠加 Sentinel `computer.action` 二次审批。
+   - `packages/server/device-channel.ts` 同步预留 `RealtimeStreamDriver` 接口，用于未来平滑对接 Skydive 类 WebRTC 实时画面+语音操控模型，当前保持 100% 模型无关。

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>道（dao）v2 — 架构设计交互图</title>
+  <title>道（dao）v0.6 — 架构设计交互图</title>
   <style>
     :root {
       --bg: #f6f5f1;
@@ -518,8 +518,8 @@
     <div class="brand">
       <div class="mark">道</div>
       <div>
-        <h1>Dao 架构设计交互图 <span class="ver-pill">v2.0</span></h1>
-        <span class="sub">Pi 优先 · Desktop 纯私网瘦客户端 · 健壮性 / 可扩展性 / 安全性审计修订版</span>
+        <h1>Dao 架构设计交互图 <span class="ver-pill">v0.6.0</span></h1>
+        <span class="sub">全云端单会话自主运行时 · 双/三容器隔离 · 多模型 / 长期记忆 / MCP / Browser CDP / cua-driver</span>
       </div>
     </div>
 
@@ -529,16 +529,16 @@
       <button class="pill" data-flow="sync">2. 增量同步</button>
       <button class="pill" data-flow="approve">3. 审批与防脑裂</button>
       <button class="pill" data-flow="resilience">4. 看门狗与压缩</button>
-      <button class="pill" data-flow="phase2">5. 二期演进</button>
+      <button class="pill" data-flow="phase2">5. 外部生态与操控</button>
     </div>
 
     <div class="spacer"></div>
 
     <div class="group" id="filterGroup">
       <button class="pill active" data-filter="all">全部</button>
-      <button class="pill" data-filter="fix">一期重构</button>
-      <button class="pill" data-filter="ready">已就绪</button>
-      <button class="pill" data-filter="p2">二期演进</button>
+      <button class="pill" data-filter="fix">已落地核心</button>
+      <button class="pill" data-filter="ready">稳态运行</button>
+      <button class="pill" data-filter="p2">v0.7+ 演进</button>
       <button class="pill" data-filter="sec">安全边界</button>
     </div>
 
@@ -561,11 +561,11 @@
   <div class="layout">
     <div class="canvas-wrap">
       <div class="legend">
-        <span class="lg-item"><span class="lg-dot" style="background:var(--red)"></span>一期架构重构重点（解 P0/P1 审计问题）</span>
-        <span class="lg-item"><span class="lg-dot" style="background:var(--green)"></span>一期核心已就绪 / 保留设计</span>
-        <span class="lg-item"><span class="lg-dot" style="background:var(--purple)"></span>二期演进（接口已在一期预留）</span>
+        <span class="lg-item"><span class="lg-dot" style="background:var(--red)"></span>v0.2–v0.6 核心安全与长周期架构（已落地）</span>
+        <span class="lg-item"><span class="lg-dot" style="background:var(--green)"></span>已验证稳态组件（32 项回归测试全绿）</span>
+        <span class="lg-item"><span class="lg-dot" style="background:var(--purple)"></span>v0.7+ 演进插槽（接口已预留）</span>
         <span class="lg-item"><span class="lg-line"></span>零信任权限边界</span>
-        <span class="lg-item"><span class="lg-line red"></span>二期物理容器拆分红线</span>
+        <span class="lg-item"><span class="lg-line red"></span>物理容器隔离红线（dao-control / dao-sandbox / dao-browser）</span>
       </div>
 
       <div class="svg-shell">
@@ -598,10 +598,10 @@
           <!-- Phase 2 Container Split Line -->
           <line class="split-line" x1="20" y1="572" x2="1160" y2="572" />
           <rect class="split-pill" x="190" y="562" width="496" height="20" />
-          <text class="split-text" x="438" y="575.5" text-anchor="middle">二期硬安全门禁：开放 bash / 浏览器 / MCP 前，执行层物理拆入独立 dao-sandbox 容器</text>
+          <text class="split-text" x="438" y="575.5" text-anchor="middle">已落地物理容器隔离：dao-control（密钥/DB）⇄ dao-sandbox（仅 /workspace）⇄ dao-browser（仅 CDP）</text>
 
           <rect class="zone-rect exec" x="20" y="606" width="740" height="180" />
-          <text class="zone-label exec" x="36" y="626">L4 · 执行平面（ExecutorAdapter · 一期跑通 Pi，二期扩展 DSH）</text>
+          <text class="zone-label exec" x="36" y="626">L4 · 执行平面（PiAdapter 全工具 + sub_run + MCP/CDP/cua-driver · 预留 DSH）</text>
 
           <rect class="zone-rect" x="782" y="606" width="378" height="180" />
           <text class="zone-label" x="798" y="626">L5 · 外部模型与带外生态</text>
@@ -728,15 +728,15 @@
         tradeoff: "一套 Web 前端覆盖浏览器和 Electron 瘦客户端，确保个人与精干团队把精力聚焦在云端内核。"
       },
       {
-        id: "desktop", layer: "L1 · Client (已锁定)", x: 380, y: 50, w: 340, h: 58,
-        title: "Desktop 私网瘦客户端 (Electron)", sub: "可配置私网 URL · 不打包本地 Server",
-        status: "fix", sec: false,
-        files: ["packages/desktop/main.cjs", "packages/desktop/package.json"],
-        desc: "一期严格定位为云端 Dao 的私网瘦客户端壳，提供原生窗口、沙箱渲染与受控外链拦截，绝不内置本地服务端。",
+        id: "desktop", layer: "L1 · Client (v0.6 已落地)", x: 380, y: 50, w: 340, h: 58,
+        title: "Desktop 瘦客户端 + Local Guard", sub: "云端引导 · 零 Preload · cua-driver 硬开关",
+        status: "ready", sec: true,
+        files: ["packages/desktop/main.cjs", "packages/desktop/connect.cjs", "packages/desktop/computer-guard.cjs"],
+        desc: "提供阿里云/腾讯云/火山引擎/华为云/Docker 首次引导与 dao://connect 一键接入；v0.6 新增 Dreamshift 式 Local Guard，仅在人类本地限时授权后通过反向通道执行 cua-driver 桌面操控。",
         fixes: [
-          { tag: "p1", text: "改为私网地址优先，支持自定义配置并持久化私网 Origin（不再写死 http://dao.mesh.internal，本机地址仅作开发切换）" },
-          { tag: "p1", text: "修复 onBeforeRequest 对 data: URI 误杀（new URL('data:...').origin === 'null'）" },
-          { tag: "p2", text: "二期可选内嵌 tsnet 用户态代理映射至 127.0.0.1:<随机端口>，不覆盖系统 Tailscale 且自动获得 Secure Context" }
+          { tag: "ok", text: "远端应用窗口零 preload 物理隔离，仅本地 file:// 引导页拥有配置 IPC 权限" },
+          { tag: "ok", text: "Local Guard 默认关闭（Fail-Closed），服务端永不可远程静默开启，支持 Cmd/Ctrl+Shift+K 与远端双向急停" },
+          { tag: "p2", text: "后续可选内嵌 tsnet 用户态代理及 RealtimeStreamDriver（Skydive 类 WebRTC 实时视觉模型）" }
         ],
         rules: [
           "sandbox: true, contextIsolation: true, nodeIntegration: false",
@@ -925,19 +925,19 @@
         tradeoff: "一期保持「允许一次 / 拒绝」最简高安全模型，二期再按需引入限时租约与 Live Accesses 一键急停。"
       },
       {
-        id: "vault", layer: "Security · Phase 2 Gate", x: 800, y: 432, w: 164, h: 92,
-        title: "Sealed Vault [二期]", sub: "虚拟句柄替换代理", sub2: "LLM / Egress Proxy",
-        status: "p2", sec: true,
-        files: ["docs/02-architecture-and-security-design.md"],
-        desc: "二期开放 Shell / 浏览器 / MCP 前的必选安全门禁：模型与沙箱永远只见 credential:// 句柄，真实密钥只在控制面出境边界注入。",
+        id: "vault", layer: "Security · v0.2–v0.4 已落地", x: 800, y: 432, w: 164, h: 92,
+        title: "Sealed Vault + Proxy", sub: "LLM/credential:// 代理", sub2: "auto/ask/never + 急停",
+        status: "ready", sec: true,
+        files: ["packages/server/llm-proxy.ts", "packages/server/secrets.ts", "packages/server/localcaller.ts"],
+        desc: "控制面出境 LLM 代理与三级凭证金库：Pi/沙箱仅见单轮 lease 与 credential:// 句柄，真实密钥只在出境边界注入，返回体双向执行 Secret Scrubber 擦除。",
         fixes: [
-          { tag: "p2", text: "控制面代理全部 LLM 与外部 HTTP 请求，响应体双向执行 Secret Scrubber 擦除" },
-          { tag: "p2", text: "配合 dao-control / dao-sandbox 双容器物理隔离，杜绝 Prompt Injection 窃取 API Key" }
+          { tag: "ok", text: "llm-proxy.ts 按单轮签发短期 lease，支持多模型故障转移目标动态绑定" },
+          { tag: "ok", text: "secrets.ts 支持 auto/ask/never 三级策略 + Live Accesses 一键急停；localcaller.ts 阻断 bash 子进程冒充人类调用控制面" }
         ],
         rules: [
-          "一期未拆分容器前，严禁给 Pi 开放 bash / 任意 fetch / 外部 MCP"
+          "所有密钥独立 HKDF AES-256-GCM 加密存库，只写不回显"
         ],
-        tradeoff: "先用严格的工具集限制保证一期安全，二期按硬门禁一步到位上双容器 + 带外代理。"
+        tradeoff: "用极轻的 Node 控制面出境代理替代重型网关，同时彻底隔绝 Prompt Injection 窃取密钥。"
       },
       {
         id: "workspace", layer: "Security · Sandbox", x: 982, y: 432, w: 160, h: 92,
@@ -973,19 +973,19 @@
         tradeoff: "不自研 Agent Loop，用极薄适配层稳稳接住社区执行器。"
       },
       {
-        id: "pi", layer: "L4 · Phase 1 Executor", x: 286, y: 650, w: 224, h: 84,
-        title: "PiAdapter (Phase 1 默认)", sub: "DeepSeek · 文本读写审批", sub2: "@earendil-works/pi",
+        id: "pi", layer: "L4 · v0.6 Core Executor", x: 286, y: 650, w: 224, h: 84,
+        title: "PiAdapter (v0.6 完整能力)", sub: "7 工位 + 记忆 + sub_run", sub2: "MCP / CDP / cua-driver",
         status: "ready", sec: false,
-        files: ["packages/server/executors/pi.ts", "tests/pi.test.ts"],
-        desc: "一期优先跑通并打磨到生产稳定的默认执行器：屏蔽宿主个人配置/扩展/MCP，仅暴露受控工作区读写编辑工具。",
+        files: ["packages/server/executors/pi.ts", "packages/server/sandbox-worker.ts", "packages/server/mcp.ts"],
+        desc: "工位全自主默认执行器：开放 ls/find/grep/read/write/edit/bash（隔离在 dao-sandbox）、4 记忆工具、sub_run 上下文隔离、Live Steering、标准 MCP、CDP ARIA 浏览器与 cua-driver 桌面操控。",
         fixes: [
-          { tag: "ok", text: "保留 InMemoryCredentialStore、sequential 工具执行与 CLI 前缀字面量化防护" },
-          { tag: "p0", text: "接入内存/上下文水位检查与 Pre-Compaction Flush，解决单会话长聊撞 65536 上下文上限" }
+          { tag: "ok", text: "支持多模型角色路由（primary/fast/vision）与无副作用自动降级、Token 用量统计" },
+          { tag: "ok", text: "支持 Fast 模型 Pre-Compaction Flush、CompactionDivider 与运行中实时插话（session.steer）" }
         ],
         rules: [
-          "一期不注册 bash/网络工具；二期完成双容器拆分后再逐步开放扩展能力"
+          "高危命令、ask 级连接器/凭证、敏感站点与高敏桌面应用强制经 Sentinel 审批与审计"
         ],
-        tradeoff: "先集中精力把 Pi + DeepSeek 单执行器链路做到零明显短板，再接入第二执行器。"
+        tradeoff: "基于单会话心智承载全套代理基础设施，复杂调研通过 sub_run 隔离防主上下文膨胀。"
       },
       {
         id: "dsh", layer: "L4 · Phase 2 Executor", x: 548, y: 650, w: 194, h: 84,
@@ -1018,18 +1018,19 @@
         tradeoff: "国内直连开箱可用，同时保持标准 OpenAI-compatible 协议便于切换其他国产模型或 Ollama。"
       },
       {
-        id: "ext", layer: "L5 · External (二期)", x: 982, y: 650, w: 160, h: 84,
-        title: "外部 API / 推送 [二期]", sub: "办公 / 浏览器 / Push", sub2: "白名单 + 脱敏出站",
-        status: "p2", sec: false,
-        files: ["docs/02-architecture-and-security-design.md"],
-        desc: "承载二期外部业务动作（GitHub/办公 API/受控浏览器）以及带外消息推送（APNs/FCM/鸿蒙 Push/钉钉 Stream）。",
+        id: "ext", layer: "L5 · v0.4–v0.6 已落地", x: 982, y: 650, w: 160, h: 84,
+        title: "MCP / 浏览器 / 巡检", sub: "Stdio·HTTP · dao-browser", sub2: "Cron Cheap Gate",
+        status: "ready", sec: true,
+        files: ["packages/server/mcp.ts", "packages/server/browser/cdp.ts", "packages/server/scheduler.ts"],
+        desc: "承载标准 MCP Server（Stdio / Streamable HTTP）、内置联网检索、隔离云端 Chromium（CDP ARIA 树 + 敏感站点自动清痕）与带 0-Token Cheap Gate 的定时巡检。",
         fixes: [
-          { tag: "p2", text: "业务出站强制经 Sealed Vault 替换虚拟句柄，高敏站点任务结束自动清空浏览器状态" }
+          { tag: "ok", text: "所有外部出站均走 Sealed Vault 句柄替换与双向密钥擦除；敏感站点每轮结束自动清空 Cookies/Storage" },
+          { tag: "ok", text: "Cron 定时巡检先跑确定性沙箱门控命令，无变化 0 Token 跳过模型调用" }
         ],
         rules: [
-          "默认拒绝未在白名单的写操作域名，高风险动作必经 Sentinel 人工审批"
+          "浏览器容器与控制面物理隔离，零 /data 与零密钥访问"
         ],
-        tradeoff: "先打稳一期文件与控制面内核，二期再按风险分级放开外部生态。"
+        tradeoff: "纯 Node 24 WebSocket CDP + ARIA 快照免除重型 Playwright 浏览器包体积，兼顾精度与容器轻量。"
       }
     ];
 
@@ -1069,18 +1070,18 @@
       },
       phase2: {
         steps: [
-          { text: "<strong>硬安全门禁</strong>：开放 <code>bash / 浏览器 / MCP</code> 前，沿红线物理拆分为 <code>dao-control</code> 与 <code>dao-sandbox</code> 双容器（沙箱零密钥、零 DB）。", nodes: ["sentinel", "vault", "adapter", "pi"], edges: ["e-sent-vault", "e-pi-sent"] },
-          { text: "沙箱内所有 LLM 与外部 API 请求经 <code>Sealed Vault</code> 代理在出境瞬间替换 <code>credential://</code> 虚拟句柄并做双向密钥擦除。", nodes: ["vault", "llm", "ext"], edges: ["e-vault-llm", "e-vault-ext"] },
-          { text: "执行器层通过同一 <code>ExecutorAdapter</code> 接口挂载 <code>DSHAdapter</code>（deepseek-harness），跨执行器切换自动剥离私有 thinking 签名。", nodes: ["adapter", "dsh"], edges: ["e-adapter-dsh"] },
-          { text: "通过一期预留的 <code>Bearer 鉴权</code> 与 <code>NotificationSink</code>，平滑接入 <code>iOS / Android / 鸿蒙</code> Push 唤醒、生物审批与 <code>tsnet</code> 无侵入私网。", nodes: ["mobile", "headscale", "notify", "ext"], edges: ["e-mob-hs", "e-sse-notify", "e-notify-ext"] }
+          { text: "<strong>v0.2 物理隔离与出境代理</strong>：<code>dao-sandbox</code> 隔离执行 <code>bash</code>（零密钥零 DB），<code>llm-proxy.ts</code> 单轮注入真实 API Key，<code>localcaller.ts</code> 防子进程冒充人类。", nodes: ["sentinel", "vault", "adapter", "pi"], edges: ["e-sent-vault", "e-pi-sent"] },
+          { text: "<strong>v0.4 标准 MCP + 三级金库 + Cheap Gate</strong>：Stdio/HTTP MCP 与 <code>web_fetch</code> 经 <code>credential://</code> 句柄出站，<code>Live Accesses</code> 一键急停；Cron 无变化 0 Token 跳过。", nodes: ["vault", "llm", "ext"], edges: ["e-vault-llm", "e-vault-ext"] },
+          { text: "<strong>v0.5 隔离云端 Browser Use</strong>：<code>dao-browser</code> 容器经纯 Node CDP 输出 ARIA 树（<code>@eN</code>），敏感站点审批并在每轮结束后自动清空 Cookies/Storage。", nodes: ["pi", "sentinel", "ext"], edges: ["e-pi-sent", "e-vault-ext"] },
+          { text: "<strong>v0.6 Desktop Computer Use</strong>：Desktop 人类本地开启 <code>Local Guard</code> 限时租约后，经反向通道安全调用 <code>cua-driver</code>，支持本地与远端双向一键急停；并预留 <code>DSH</code> 与 <code>RealtimeStreamDriver</code>。", nodes: ["desktop", "headscale", "adapter", "dsh"], edges: ["e-desk-hs", "e-adapter-dsh"] }
         ]
       }
     };
 
     const STATUS_META = {
-      fix: { label: "一期重构 (P0/P1)", color: "var(--red)", cls: "fix" },
-      ready: { label: "一期已就绪", color: "var(--green)", cls: "ready" },
-      p2: { label: "二期演进", color: "var(--purple)", cls: "p2" }
+      fix: { label: "核心已落地", color: "var(--red)", cls: "fix" },
+      ready: { label: "已验证稳态", color: "var(--green)", cls: "ready" },
+      p2: { label: "v0.7+ 演进", color: "var(--purple)", cls: "p2" }
     };
 
     let selectedId = "queue";
