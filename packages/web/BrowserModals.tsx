@@ -175,9 +175,30 @@ export function RemoteBrowserModal({ takeover, post, onClose }: {
   }, [])
 
   function toViewportCoords(event: React.MouseEvent<HTMLImageElement>): { x: number; y: number } {
-    const rect = imgRef.current!.getBoundingClientRect()
-    const x = Math.round(((event.clientX - rect.left) / Math.max(1, rect.width)) * frameSize.width)
-    const y = Math.round(((event.clientY - rect.top) / Math.max(1, rect.height)) * frameSize.height)
+    const img = imgRef.current!
+    const rect = img.getBoundingClientRect()
+    const natW = img.naturalWidth || frameSize.width || 1280
+    const natH = img.naturalHeight || frameSize.height || 800
+    // Compute exact rendered content rectangle even if aspect-ratio letterboxing ever occurs.
+    const boxRatio = rect.width / Math.max(1, rect.height)
+    const imgRatio = natW / Math.max(1, natH)
+    let drawW = rect.width
+    let drawH = rect.height
+    let offsetX = 0
+    let offsetY = 0
+    if (Math.abs(boxRatio - imgRatio) > 0.01) {
+      if (boxRatio > imgRatio) {
+        drawW = rect.height * imgRatio
+        offsetX = (rect.width - drawW) / 2
+      } else {
+        drawH = rect.width / imgRatio
+        offsetY = (rect.height - drawH) / 2
+      }
+    }
+    const relX = (event.clientX - rect.left - offsetX) / Math.max(1, drawW)
+    const relY = (event.clientY - rect.top - offsetY) / Math.max(1, drawH)
+    const x = Math.round(relX * frameSize.width)
+    const y = Math.round(relY * frameSize.height)
     return { x: Math.max(0, Math.min(frameSize.width, x)), y: Math.max(0, Math.min(frameSize.height, y)) }
   }
 

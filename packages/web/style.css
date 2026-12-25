@@ -195,6 +195,8 @@ dialog::backdrop { background: #101c1855 }
 .tab-hint { font-size: 12.5px; color: var(--muted); line-height: 1.5 }
 .inline-form { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line) }
 .inline-form input, .inline-form select, .inline-form textarea { border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font-size: 13px; height: auto; background: var(--paper) }
+.inline-form .token input { border: 0; border-radius: 0; padding: 0; height: 42px; background: none; font-size: 14.5px }
+.inline-form .checkbox-row input { border: 0; padding: 0; width: 16px; height: 16px; background: none }
 .inline-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 10px 12px; font-size: 14px; margin: 12px 0 }
 dt { color: var(--muted) }
@@ -226,8 +228,8 @@ dd { text-align: right }
 .takeover-banner small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px }
 .browser-nav { display: flex; gap: 6px; align-items: center }
 .browser-nav input, .browser-ime input { flex: 1; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 13px; height: 34px; background: var(--paper) }
-.browser-stage { position: relative; background: #111; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); aspect-ratio: 16 / 10; display: flex; align-items: center; justify-content: center; outline: none }
-.browser-stage img { width: 100%; height: 100%; object-fit: contain; cursor: pointer; display: block }
+.browser-stage { position: relative; background: #141716; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; outline: none; min-height: 260px }
+.browser-stage img { width: auto; height: auto; max-width: 100%; max-height: 58dvh; cursor: crosshair; display: block; border-radius: 6px }
 .stage-placeholder { color: #ccc; font-size: 13px; padding: 20px; text-align: center }
 .browser-ime { display: flex; gap: 6px; align-items: center }
 .takeover-footer { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 10px }

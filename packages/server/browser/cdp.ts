@@ -776,6 +776,25 @@ export function createCdpBrowserManager(options: {
     } else if (input.kind === 'text') {
       if (input.text) {
         await send('Input.insertText', { text: input.text })
+        // Verify active input received text (some headless builds drop CJK insertText if focus wasn't editable);
+        // fallback cleanly via native value setter without duplicating already-inserted text.
+        await send('Runtime.evaluate', {
+          expression: `(() => {
+            const el = document.activeElement;
+            if (!el || (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA")) return;
+            const txt = ${JSON.stringify(input.text)};
+            if (typeof el.value === "string" && el.value.endsWith(txt)) return;
+            const start = typeof el.selectionStart === "number" ? el.selectionStart : el.value.length;
+            const end = typeof el.selectionEnd === "number" ? el.selectionEnd : el.value.length;
+            const next = el.value.slice(0, start) + txt + el.value.slice(end);
+            const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+            if (setter) setter.call(el, next); else el.value = next;
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+          })()`,
+          returnByValue: true,
+        }).catch(() => {})
       }
     } else if (input.kind === 'nav') {
       if (input.action === 'goto' && input.url) {
