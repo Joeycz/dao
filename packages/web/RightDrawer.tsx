@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
-  Activity, Globe, Lock, Settings2, ShieldCheck, X,
+  Activity, Globe, Lock, Maximize2, Settings2, ShieldCheck, X,
 } from 'lucide-react'
 import type { AuditEvent, LiveGrant } from '../shared/protocol.ts'
 import { LiveBrowserViewport } from './BrowserModals.tsx'
@@ -105,6 +105,25 @@ export function RightDrawer({
 }) {
   const [events, setEvents] = useState<AuditEvent[]>([])
   const [grants, setGrants] = useState<LiveGrant[]>([])
+  const [customWidth, setCustomWidth] = useState<number | null>(null)
+
+  function startResize(event: React.MouseEvent<HTMLDivElement>) {
+    event.preventDefault()
+    const startX = event.clientX
+    const aside = event.currentTarget.parentElement
+    const startW = aside ? aside.getBoundingClientRect().width : (tab === 'browser' ? 600 : 360)
+    const onMove = (ev: MouseEvent) => {
+      const maxW = Math.max(420, Math.floor(window.innerWidth * 0.84))
+      const next = Math.max(340, Math.min(maxW, Math.round(startW + (startX - ev.clientX))))
+      setCustomWidth(next)
+    }
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
 
   async function refreshAudit() {
     const [evs, v] = await Promise.all([listAudit(60), listVaultAndMcp()])
@@ -122,7 +141,17 @@ export function RightDrawer({
     .map(ev => ({ ev, info: describeAuditEvent(ev) }))
     .filter((x): x is { ev: AuditEvent; info: { title: string; detail: string } } => x.info !== null)
 
-  return <aside className={`drawer ${tab === 'browser' ? 'wide' : ''}`} aria-label="右侧状态与浏览器面板">
+  return <aside
+    className={`drawer ${tab === 'browser' ? 'wide' : ''}`}
+    style={customWidth ? { width: `${customWidth}px` } : undefined}
+    aria-label="右侧状态与浏览器面板"
+  >
+    <div
+      className="drawer-resizer"
+      onMouseDown={startResize}
+      onDoubleClick={() => setCustomWidth(null)}
+      title="拖动调整宽度（双击还原）"
+    />
     <div className="drawer-head">
       <div className="drawer-agent">
         <img src="/dao.svg" width="28" height="28" alt="道" />
@@ -133,9 +162,16 @@ export function RightDrawer({
           </small>
         </div>
       </div>
-      {!state.pendingTakeover && (
-        <button type="button" aria-label="收起侧边栏" onClick={onClose}><X size={18} /></button>
-      )}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        {tab === 'browser' && state.browserConfigured && (
+          <button type="button" className="mini" onClick={onExpandBrowser} title="放大为大窗口操作">
+            <Maximize2 size={14} />放大
+          </button>
+        )}
+        {!state.pendingTakeover && (
+          <button type="button" aria-label="收起侧边栏" onClick={onClose}><X size={18} /></button>
+        )}
+      </div>
     </div>
 
     <div className="drawer-tabs" role="tablist">

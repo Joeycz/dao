@@ -262,11 +262,6 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
       <span className={`live-dot ${streamStatus}`} />
       <span>{navBusy ? '页面加载中…' : streamStatus === 'live' ? '实时交互已连接' : streamStatus === 'error' ? '连接异常' : '正在连接远程浏览器…'}</span>
       <span className="live-title" title={title}>{title}</span>
-      {onExpandToggle && (
-        <button type="button" className="mini" onClick={onExpandToggle} title={expanded ? '回到侧边栏' : '全屏放大'}>
-          {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-        </button>
-      )}
     </div>
 
     {takeover && <div className="takeover-banner">
@@ -296,6 +291,11 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
         aria-label="远程浏览器地址栏"
       />
       <button type="submit" className="mini" disabled={navBusy}>{navBusy ? '加载' : '前往'}</button>
+      {onExpandToggle && (
+        <button type="button" className="mini" onClick={onExpandToggle} title={expanded ? '收进右侧边栏' : '全屏放大窗口'}>
+          {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+        </button>
+      )}
       <button type="button" className="mini danger" onClick={() => void post('/browser/scrub')} title="立即清空 Cookies 与存储">
         <Trash2 size={13} />
       </button>
@@ -384,24 +384,32 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
   </div>
 }
 
-export function RemoteBrowserModal({ takeover, post, onClose }: {
+export function RemoteBrowserModal({ takeover, post, onClose, onDock }: {
   takeover: BrowserTakeoverRequest | null
   post: Post
   onClose: () => void
+  onDock?: () => void
 }) {
   return <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="远程浏览器实时接管">
     <div className="modal-card browser-modal">
       <div className="dialog-title">
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-          <Globe size={18} />{takeover ? '接管远程浏览器' : '远程云端浏览器实时视图'}
+          <Globe size={18} />{takeover ? '接管远程浏览器' : '远程云端浏览器'}
         </span>
-        {!takeover && <button type="button" aria-label="关闭" onClick={onClose}><X size={19} /></button>}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {onDock && (
+            <button type="button" className="mini" onClick={onDock} title="收进右侧边栏并排查看对话">
+              <Minimize2 size={14} />收进侧栏
+            </button>
+          )}
+          {!takeover && <button type="button" aria-label="关闭" onClick={onClose}><X size={19} /></button>}
+        </div>
       </div>
       <LiveBrowserViewport
         takeover={takeover}
         post={post}
         expanded
-        onExpandToggle={!takeover ? onClose : undefined}
+        onExpandToggle={onDock ?? onClose}
         onFinished={onClose}
       />
     </div>

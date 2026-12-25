@@ -474,6 +474,7 @@ function App() {
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('approvals')
   const [browserModalOpen, setBrowserModalOpen] = useState(false)
   const [editingModel, setEditingModel] = useState(false)
+  const handledTakeoverIdRef = useRef<string | null>(null)
 
   const offline = phase === 'offline'
   const needsModelSetup = !!state && !state.configured && !state.providerLocked
@@ -484,13 +485,20 @@ function App() {
     }
   }, [state])
 
-  // Auto-open right drawer to live remote browser whenever the Agent requests human takeover.
+  // Auto-open large modal once per new takeover request so QR codes / captchas are crisp and easy to click;
+  // user can still dock into the resizable side drawer anytime.
   useEffect(() => {
-    if (state?.pendingTakeover && !browserModalOpen) {
-      setDrawerTab('browser')
-      setDrawerOpen(true)
+    const id = state?.pendingTakeover?.id ?? null
+    if (!id) {
+      handledTakeoverIdRef.current = null
+      return
     }
-  }, [state?.pendingTakeover?.id, browserModalOpen])
+    if (handledTakeoverIdRef.current !== id) {
+      handledTakeoverIdRef.current = id
+      setDrawerOpen(false)
+      setBrowserModalOpen(true)
+    }
+  }, [state?.pendingTakeover?.id])
 
   const openDrawer = useCallback((tab: DrawerTab) => {
     setBrowserModalOpen(false)
@@ -719,6 +727,11 @@ function App() {
       <RemoteBrowserModal
         takeover={state.pendingTakeover}
         post={post}
+        onDock={() => {
+          setBrowserModalOpen(false)
+          setDrawerTab('browser')
+          setDrawerOpen(true)
+        }}
         onClose={() => {
           setBrowserModalOpen(false)
           if (state.pendingTakeover) {
