@@ -1,0 +1,25 @@
+services:
+  dao:
+    build:
+      context: .
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5370:5370"
+    environment:
+      - DEEPSEEK_API_KEY
+      - DAO_MODEL
+      - DAO_BASE_URL
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:5370/').then(r=>process.exit(r.ok?0:1))"]
+      interval: 5s
+      retries: 12
+volumes:
+  data:

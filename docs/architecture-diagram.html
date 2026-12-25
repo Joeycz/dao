@@ -1,0 +1,1319 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>道（dao）v2 — 架构设计交互图</title>
+  <style>
+    :root {
+      --bg: #f6f5f1;
+      --surface: #ffffff;
+      --surface-2: #efede6;
+      --ink: #191816;
+      --ink-2: #4f4c45;
+      --muted: #7f7b72;
+      --line: rgba(25, 24, 22, 0.12);
+      --line-strong: rgba(25, 24, 22, 0.25);
+      --accent: #0f766e;
+      --accent-soft: #e4f4f1;
+      --blue: #1d4ed8;
+      --blue-soft: #e8f0fe;
+      --amber: #b45309;
+      --amber-soft: #fef3c7;
+      --red: #b91c1c;
+      --red-soft: #fee2e2;
+      --green: #15803d;
+      --green-soft: #dcfce7;
+      --purple: #6d28d9;
+      --purple-soft: #f3e8ff;
+      --gray: #4b5563;
+      --gray-soft: #f3f4f6;
+      --zone-bg: rgba(255, 255, 255, 0.65);
+      --zone-net: rgba(232, 240, 254, 0.56);
+      --zone-sec: rgba(254, 243, 199, 0.36);
+      --zone-exec: rgba(243, 232, 255, 0.25);
+      --shadow: 0 8px 28px rgba(25, 24, 22, 0.08);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0f0f0e;
+      --surface: #191917;
+      --surface-2: #242421;
+      --ink: #f3f2ed;
+      --ink-2: #bbb8ae;
+      --muted: #848177;
+      --line: rgba(243, 242, 237, 0.11);
+      --line-strong: rgba(243, 242, 237, 0.25);
+      --accent: #2dd4bf;
+      --accent-soft: rgba(45, 212, 191, 0.14);
+      --blue: #60a5fa;
+      --blue-soft: rgba(96, 165, 250, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.16);
+      --green: #4ade80;
+      --green-soft: rgba(74, 222, 128, 0.14);
+      --purple: #a78bfa;
+      --purple-soft: rgba(167, 139, 250, 0.14);
+      --gray: #9ca3af;
+      --gray-soft: rgba(156, 163, 175, 0.14);
+      --zone-bg: rgba(25, 25, 23, 0.72);
+      --zone-net: rgba(29, 78, 216, 0.11);
+      --zone-sec: rgba(180, 83, 9, 0.11);
+      --zone-exec: rgba(109, 40, 217, 0.10);
+      --shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--ink);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Top Bar */
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+      padding: 10px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 10px;
+      position: sticky;
+      top: 0;
+      z-index: 30;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-right: 4px;
+    }
+    .mark {
+      width: 31px; height: 31px;
+      border-radius: 8px;
+      background: var(--ink);
+      color: var(--surface);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 15px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      line-height: 1.2;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .ver-pill {
+      font-size: 10px;
+      font-family: var(--mono);
+      background: var(--accent-soft);
+      color: var(--accent);
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-weight: 700;
+    }
+    .brand span.sub {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      appearance: none;
+      border: 1px solid var(--line);
+      background: var(--surface-2);
+      color: var(--ink-2);
+      padding: 4.5px 8.5px;
+      border-radius: 7px;
+      font-size: 11.5px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.14s ease;
+    }
+    .pill:hover { border-color: var(--line-strong); color: var(--ink); }
+    .pill.active {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: var(--surface);
+      font-weight: 600;
+    }
+    .pill.accent {
+      background: var(--accent-soft);
+      border-color: transparent;
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .pill.accent:hover { border-color: var(--accent); }
+    .spacer { flex: 1; }
+
+    /* Stepper Bar */
+    .flowbar {
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--line);
+      padding: 9px 18px;
+      display: none;
+      align-items: center;
+      gap: 12px;
+      font-size: 12.5px;
+      flex-wrap: wrap;
+    }
+    .flowbar.show { display: flex; }
+    .step-badge {
+      background: var(--accent);
+      color: #fff;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+      font-family: var(--mono);
+    }
+    .step-text { flex: 1; min-width: 240px; color: var(--ink); line-height: 1.5; }
+    .step-text code {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    /* Main Split Layout */
+    .layout {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 380px;
+      min-height: 0;
+    }
+    @media (max-width: 1140px) {
+      .layout { grid-template-columns: 1fr; }
+      .inspector { border-left: none; border-top: 1px solid var(--line); max-height: none; }
+    }
+
+    /* Canvas Area */
+    .canvas-wrap {
+      overflow: auto;
+      padding: 16px 18px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 11.5px;
+      color: var(--ink-2);
+      align-items: center;
+    }
+    .lg-item { display: inline-flex; align-items: center; gap: 6px; }
+    .lg-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+    .lg-line { width: 22px; height: 0; border-top: 2px dashed var(--amber); display: inline-block; }
+    .lg-line.red { border-top-color: var(--red); }
+
+    .svg-shell {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      box-shadow: var(--shadow);
+      padding: 10px;
+      min-width: 1020px;
+    }
+    svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      user-select: none;
+    }
+
+    /* SVG Zones */
+    .zone-rect {
+      fill: var(--zone-bg);
+      stroke: var(--line-strong);
+      stroke-width: 1.2;
+      stroke-dasharray: 5 4;
+      rx: 14;
+    }
+    .zone-rect.net { fill: var(--zone-net); stroke: var(--blue); stroke-opacity: 0.45; }
+    .zone-rect.sec { fill: var(--zone-sec); stroke: var(--amber); stroke-opacity: 0.55; }
+    .zone-rect.exec { fill: var(--zone-exec); stroke: var(--purple); stroke-opacity: 0.42; }
+    .zone-label {
+      font-size: 11px;
+      font-weight: 700;
+      fill: var(--muted);
+      letter-spacing: 0.03em;
+      paint-order: stroke;
+      stroke: var(--surface);
+      stroke-width: 5px;
+      stroke-linejoin: round;
+    }
+    .zone-label.net { fill: var(--blue); }
+    .zone-label.sec { fill: var(--amber); }
+    .zone-label.exec { fill: var(--purple); }
+
+    /* Phase 2 Split Line */
+    .split-line {
+      stroke: var(--red);
+      stroke-width: 1.6;
+      stroke-dasharray: 6 5;
+      stroke-opacity: 0.72;
+    }
+    .split-pill {
+      fill: var(--red-soft);
+      stroke: var(--red);
+      stroke-width: 1;
+      stroke-opacity: 0.55;
+      rx: 9;
+    }
+    .split-text {
+      font-size: 10.2px;
+      font-weight: 700;
+      fill: var(--red);
+    }
+
+    /* SVG Nodes */
+    .node {
+      cursor: pointer;
+      transition: opacity 0.2s ease;
+    }
+    .node rect.box {
+      fill: var(--surface);
+      stroke: var(--line-strong);
+      stroke-width: 1.4;
+      rx: 11;
+      transition: stroke 0.15s ease, fill 0.15s ease, stroke-width 0.15s ease;
+    }
+    .node:hover rect.box { stroke: var(--ink); stroke-width: 2; }
+    .node.selected rect.box { stroke: var(--accent); stroke-width: 2.6; fill: var(--accent-soft); }
+    .node.hl-step rect.box { stroke: var(--accent); stroke-width: 2.6; fill: var(--accent-soft); }
+    .node.hl-sec rect.box { stroke: var(--amber); stroke-width: 2.2; fill: var(--amber-soft); }
+    .node.hl-fix rect.box { stroke: var(--red); stroke-width: 2.2; fill: var(--red-soft); }
+    .node.dimmed { opacity: 0.22; }
+
+    .node text.title {
+      font-size: 12.2px;
+      font-weight: 700;
+      fill: var(--ink);
+    }
+    .node text.sub {
+      font-size: 10.2px;
+      fill: var(--ink-2);
+    }
+    .node text.sub2 {
+      font-size: 9.6px;
+      fill: var(--muted);
+      font-family: var(--mono);
+    }
+    .node text.tag {
+      font-size: 9px;
+      font-weight: 700;
+      font-family: var(--mono);
+    }
+
+    /* SVG Edges */
+    .edge {
+      fill: none;
+      stroke: var(--line-strong);
+      stroke-width: 1.55;
+      stroke-linejoin: round;
+      transition: opacity 0.2s ease, stroke 0.2s ease, stroke-width 0.2s ease;
+    }
+    .edge.dashed { stroke-dasharray: 5 4; }
+    .edge.sec-edge { stroke: var(--amber); stroke-width: 1.9; stroke-dasharray: 4 3; }
+    .edge.active {
+      stroke: var(--accent);
+      stroke-width: 2.8;
+      stroke-dasharray: 7 5;
+      animation: flowDash 0.9s linear infinite;
+    }
+    .edge.dimmed { opacity: 0.13; }
+    .edge-label {
+      font-size: 9.2px;
+      fill: var(--muted);
+      font-family: var(--mono);
+    }
+    .edge-label.active { fill: var(--accent); font-weight: 700; }
+    .edge-label.dimmed { opacity: 0.15; }
+
+    @keyframes flowDash {
+      from { stroke-dashoffset: 24; }
+      to { stroke-dashoffset: 0; }
+    }
+
+    /* Inspector Panel */
+    .inspector {
+      background: var(--surface);
+      border-left: 1px solid var(--line);
+      padding: 18px 18px 28px;
+      overflow-y: auto;
+      max-height: calc(100vh - 58px);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .ins-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 12px;
+    }
+    .ins-head h2 { margin: 0 0 4px; font-size: 16px; line-height: 1.3; }
+    .ins-head .layer { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+    .status-chip {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .status-chip.fix { background: var(--red-soft); color: var(--red); }
+    .status-chip.ready { background: var(--green-soft); color: var(--green); }
+    .status-chip.p2 { background: var(--purple-soft); color: var(--purple); }
+
+    .sec-block {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .sec-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      text-transform: uppercase;
+    }
+    .sec-body {
+      font-size: 12.8px;
+      line-height: 1.62;
+      color: var(--ink-2);
+    }
+    .sec-body ul { margin: 0; padding-left: 17px; }
+    .sec-body li { margin-bottom: 5px; }
+
+    .badge {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      margin-right: 4px;
+      vertical-align: 1px;
+    }
+    .badge.p0 { background: var(--red-soft); color: var(--red); }
+    .badge.p1 { background: var(--amber-soft); color: var(--amber); }
+    .badge.p2 { background: var(--purple-soft); color: var(--purple); }
+    .badge.ok { background: var(--green-soft); color: var(--green); }
+
+    .code-chip {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 11.2px;
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      padding: 3px 7px;
+      border-radius: 6px;
+      color: var(--ink);
+      margin: 2px 4px 2px 0;
+    }
+    .callout {
+      border-left: 3px solid var(--amber);
+      background: var(--amber-soft);
+      padding: 9px 11px;
+      border-radius: 0 8px 8px 0;
+      font-size: 12.2px;
+      line-height: 1.55;
+      color: var(--ink);
+    }
+    .callout.teal {
+      border-left-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .callout.red {
+      border-left-color: var(--red);
+      background: var(--red-soft);
+    }
+
+    /* Checklist Modal */
+    dialog.plan-modal {
+      width: min(920px, 94vw);
+      max-height: 86vh;
+      border: 1px solid var(--line-strong);
+      border-radius: 16px;
+      background: var(--surface);
+      color: var(--ink);
+      padding: 0;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    dialog.plan-modal::backdrop {
+      background: rgba(0, 0, 0, 0.45);
+      backdrop-filter: blur(2px);
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface-2);
+    }
+    .modal-head h3 { margin: 0; font-size: 15px; }
+    .modal-body {
+      padding: 16px 20px 22px;
+      overflow-y: auto;
+      max-height: calc(86vh - 58px);
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+    }
+    .plan-card {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 13px 14px;
+      background: var(--bg);
+    }
+    .plan-card h4 {
+      margin: 0 0 8px;
+      font-size: 13.5px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .plan-card ul {
+      margin: 0;
+      padding-left: 17px;
+      font-size: 12.3px;
+      line-height: 1.6;
+      color: var(--ink-2);
+    }
+    .plan-card li { margin-bottom: 5px; }
+  </style>
+</head>
+<body>
+  <!-- Top Controls -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="mark">道</div>
+      <div>
+        <h1>Dao 架构设计交互图 <span class="ver-pill">v2.0</span></h1>
+        <span class="sub">Pi 优先 · Desktop 纯私网瘦客户端 · 健壮性 / 可扩展性 / 安全性审计修订版</span>
+      </div>
+    </div>
+
+    <div class="group" id="flowGroup">
+      <button class="pill active" data-flow="overview">架构总览</button>
+      <button class="pill" data-flow="pair">1. 私网与配对</button>
+      <button class="pill" data-flow="sync">2. 增量同步</button>
+      <button class="pill" data-flow="approve">3. 审批与防脑裂</button>
+      <button class="pill" data-flow="resilience">4. 看门狗与压缩</button>
+      <button class="pill" data-flow="phase2">5. 二期演进</button>
+    </div>
+
+    <div class="spacer"></div>
+
+    <div class="group" id="filterGroup">
+      <button class="pill active" data-filter="all">全部</button>
+      <button class="pill" data-filter="fix">一期重构</button>
+      <button class="pill" data-filter="ready">已就绪</button>
+      <button class="pill" data-filter="p2">二期演进</button>
+      <button class="pill" data-filter="sec">安全边界</button>
+    </div>
+
+    <button class="pill accent" id="planBtn">改造清单</button>
+    <button class="pill" id="themeBtn">深色</button>
+  </header>
+
+  <!-- Flow Walkthrough Stepper -->
+  <div class="flowbar" id="flowBar">
+    <span class="step-badge" id="stepBadge">STEP 1/4</span>
+    <div class="step-text" id="stepText"></div>
+    <div class="group">
+      <button class="pill" id="prevStep">上一步</button>
+      <button class="pill" id="playStep">自动播放</button>
+      <button class="pill active" id="nextStep">下一步</button>
+    </div>
+  </div>
+
+  <!-- Main Layout -->
+  <div class="layout">
+    <div class="canvas-wrap">
+      <div class="legend">
+        <span class="lg-item"><span class="lg-dot" style="background:var(--red)"></span>一期架构重构重点（解 P0/P1 审计问题）</span>
+        <span class="lg-item"><span class="lg-dot" style="background:var(--green)"></span>一期核心已就绪 / 保留设计</span>
+        <span class="lg-item"><span class="lg-dot" style="background:var(--purple)"></span>二期演进（接口已在一期预留）</span>
+        <span class="lg-item"><span class="lg-line"></span>零信任权限边界</span>
+        <span class="lg-item"><span class="lg-line red"></span>二期物理容器拆分红线</span>
+      </div>
+
+      <div class="svg-shell">
+        <svg viewBox="0 0 1180 804" id="archSvg" aria-label="Dao v2 系统架构交互图">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+              <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="currentColor" style="color:var(--line-strong)"/>
+            </marker>
+            <marker id="arrow-active" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--accent)"/>
+            </marker>
+            <marker id="arrow-sec" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+              <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--amber)"/>
+            </marker>
+          </defs>
+
+          <!-- Layer Zones -->
+          <rect class="zone-rect" x="20" y="18" width="1140" height="104" />
+          <text class="zone-label" x="36" y="38">L1 · 客户端层（全瘦客户端 · 全部执行在云端 · 单会话主时间线）</text>
+
+          <rect class="zone-rect net" x="20" y="148" width="1140" height="106" />
+          <text class="zone-label net" x="440" y="168">L2 · 零信任自建私网层（无公网 Web 端口 · 全容器加固 · 移除 CAP_DAC_OVERRIDE）</text>
+
+          <rect class="zone-rect" x="20" y="284" width="740" height="260" />
+          <text class="zone-label" x="36" y="304">L3 · Dao 控制平面（Node 24 + Fastify + SQLite WAL · Single-Cell · 在线热备兼容）</text>
+
+          <rect class="zone-rect sec" x="782" y="284" width="378" height="260" />
+          <text class="zone-label sec" x="798" y="304">安全门禁与隔离边界（Sentinel 通用审批 + Sealed Vault）</text>
+
+          <!-- Phase 2 Container Split Line -->
+          <line class="split-line" x1="20" y1="572" x2="1160" y2="572" />
+          <rect class="split-pill" x="190" y="562" width="496" height="20" />
+          <text class="split-text" x="438" y="575.5" text-anchor="middle">二期硬安全门禁：开放 bash / 浏览器 / MCP 前，执行层物理拆入独立 dao-sandbox 容器</text>
+
+          <rect class="zone-rect exec" x="20" y="606" width="740" height="180" />
+          <text class="zone-label exec" x="36" y="626">L4 · 执行平面（ExecutorAdapter · 一期跑通 Pi，二期扩展 DSH）</text>
+
+          <rect class="zone-rect" x="782" y="606" width="378" height="180" />
+          <text class="zone-label" x="798" y="626">L5 · 外部模型与带外生态</text>
+
+          <!-- Orthogonal Edges (verified zero node collisions) -->
+          <g id="edgesLayer">
+            <!-- L1 -> L2 -->
+            <path id="e-web-hs" class="edge" d="M 195 108 L 195 180" marker-end="url(#arrow)" />
+            <path id="e-desk-hs" class="edge" d="M 550 108 L 550 132 L 260 132 L 260 180" marker-end="url(#arrow)" />
+            <path id="e-mob-hs" class="edge dashed" d="M 945 108 L 945 140 L 325 140 L 325 180" marker-end="url(#arrow)" />
+
+            <!-- Inside L2 -->
+            <path id="e-hs-ts" class="edge" d="M 380 210 L 440 210" marker-end="url(#arrow)" />
+            <path id="e-ts-sock" class="edge sec-edge" d="M 780 210 L 840 210" marker-end="url(#arrow-sec)" />
+            <text id="el-ts-sock" class="edge-label" x="810" y="201" text-anchor="middle">0660 GID</text>
+
+            <!-- L2 <-> L3 -->
+            <path id="e-sock-auth" class="edge" d="M 990 240 L 990 268 L 143 268 L 143 318" marker-end="url(#arrow)" />
+            <path id="e-sse-ts" class="edge dashed" d="M 645 318 L 645 240" marker-end="url(#arrow)" />
+            <text id="el-sse-ts" class="edge-label" x="653" y="262">SSE delta</text>
+
+            <!-- Inside L3 -->
+            <path id="e-auth-queue" class="edge" d="M 248 351 L 286 351" marker-end="url(#arrow)" />
+            <path id="e-queue-sse" class="edge" d="M 510 351 L 548 351" marker-end="url(#arrow)" />
+            <path id="e-queue-db" class="edge" d="M 398 384 L 398 432" marker-end="url(#arrow)" />
+            <path id="e-queue-mem" class="edge" d="M 340 384 L 340 408 L 143 408 L 143 432" marker-end="url(#arrow)" />
+            <path id="e-sse-notify" class="edge dashed" d="M 645 384 L 645 432" marker-end="url(#arrow)" />
+
+            <!-- L3 <-> Security -->
+            <path id="e-sent-queue" class="edge" d="M 840 384 L 840 408 L 456 408 L 456 384" marker-end="url(#arrow)" />
+            <path id="e-sent-vault" class="edge sec-edge" d="M 882 384 L 882 432" marker-end="url(#arrow-sec)" />
+            <path id="e-sent-ws" class="edge sec-edge" d="M 1062 384 L 1062 432" marker-end="url(#arrow-sec)" />
+
+            <!-- L3 <-> L4 (across split corridor) -->
+            <path id="e-queue-adapter" class="edge" d="M 286 368 L 267 368 L 267 552 L 143 552 L 143 650" marker-end="url(#arrow)" />
+            <path id="e-adapter-pi" class="edge" d="M 248 692 L 286 692" marker-end="url(#arrow)" />
+            <path id="e-adapter-dsh" class="edge dashed" d="M 143 734 L 143 768 L 645 768 L 645 734" marker-end="url(#arrow)" />
+
+            <!-- L4 -> Security & L5 -->
+            <path id="e-pi-sent" class="edge sec-edge" d="M 446 650 L 446 588 L 771 588 L 771 351 L 800 351" marker-end="url(#arrow-sec)" />
+            <path id="e-pi-ws" class="edge sec-edge" d="M 482 650 L 482 596 L 752 596 L 752 552 L 1062 552 L 1062 524" marker-end="url(#arrow-sec)" />
+            <path id="e-pi-llm" class="edge" d="M 398 734 L 398 750 L 882 750 L 882 734" marker-end="url(#arrow)" />
+
+            <!-- Security / Notify -> L5 (Phase 2) -->
+            <path id="e-vault-llm" class="edge sec-edge dashed" d="M 882 524 L 882 650" marker-end="url(#arrow-sec)" />
+            <path id="e-vault-ext" class="edge sec-edge dashed" d="M 935 524 L 935 588 L 1045 588 L 1045 650" marker-end="url(#arrow-sec)" />
+            <path id="e-notify-ext" class="edge dashed" d="M 716 524 L 716 602 L 1098 602 L 1098 650" marker-end="url(#arrow)" />
+          </g>
+
+          <!-- Nodes Rendered via JS -->
+          <g id="nodesLayer"></g>
+        </svg>
+      </div>
+    </div>
+
+    <!-- Right Inspector Panel -->
+    <aside class="inspector" id="inspector"></aside>
+  </div>
+
+  <!-- Phase 1 Refactor Checklist Dialog -->
+  <dialog class="plan-modal" id="planModal" aria-label="Phase 1 架构改造清单">
+    <div class="modal-head">
+      <h3>Dao v2 一期改造与二期演进清单</h3>
+      <button class="pill" id="closePlan">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="plan-card">
+        <h4><span class="badge p0">Batch 1</span> 存储、鉴权与增量同步</h4>
+        <ul>
+          <li>新增 <code>PRAGMA user_version</code> 迁移器，拆分 <code>meta / pairing_codes / sessions / jobs / approvals / artifacts / idempotency_keys / audit_events</code>，移除 <code>locking_mode=EXCLUSIVE</code> 支持热备。</li>
+          <li>大文件预览剥离进 <code>artifacts</code> 表按需懒加载；SSE 改推 <code>job.delta</code> 增量，支持 <code>?limit=30</code> 分页与 <code>Last-Event-ID</code>，消除双倍快照与写放大。</li>
+          <li>解耦 <code>instance_id</code>、<code>session_secret</code> 与短期一次性配对码；<code>/api/pair</code> 限流；支持 Cookie + Bearer 与单设备吊销。</li>
+          <li>全局 <code>idempotency_keys</code> 覆盖 <code>/jobs</code>、<code>/approvals/:id</code>、<code>/cancel</code>，审批提交强校验 <code>actionHash</code>。</li>
+        </ul>
+      </div>
+      <div class="plan-card">
+        <h4><span class="badge p0">Batch 2</span> 执行器、看门狗与记忆</h4>
+        <ul>
+          <li>抽离 <code>ExecutorAdapter</code> 与通用 <code>ActionRequest</code> 协议，一期实现并打牢 <code>PiAdapter</code>（DeepSeek）。</li>
+          <li>补齐 90s 流式静默看门狗、24h 审批过期 TTL、5s 优雅停机宽限窗口，彻底杜绝单车道死锁。</li>
+          <li><code>PiAdapter</code> 开启有界指数退避重试（仅网络/429/5xx）、保留服务端脱敏 stderr 诊断日志。</li>
+          <li>工具写盘后立即写入 Checkpoint 消除「已改文件但总结失败」的脑裂；加入 75% 水位 Pre-Compaction Memory Flush（<code>MEMORY.md</code> + FTS5）。</li>
+        </ul>
+      </div>
+      <div class="plan-card">
+        <h4><span class="badge p1">Batch 3</span> 私网加固与桌面瘦客户端</h4>
+        <ul>
+          <li><code>deploy/mesh/compose.yaml</code> 补齐 <code>dao</code> 与 <code>headscale</code> 的 <code>read_only / cap_drop: ALL / no-new-privileges</code>。</li>
+          <li>用共享 GID + <code>0660</code> Socket 彻底移除 <code>gateway</code> 的 <code>CAP_DAC_OVERRIDE</code>。</li>
+          <li><code>Headscale</code> 支持直连 443 与国内反代/自有证书双模式；<code>DAO_OWNER_LOGIN</code> 参数化。</li>
+          <li><code>Desktop</code> 锁定私网瘦客户端定位：支持配置私网地址、修复 <code>data:</code> 拦截 Bug、开发本机地址降级为菜单切换。</li>
+        </ul>
+      </div>
+      <div class="plan-card">
+        <h4><span class="badge p2">Phase 2</span> 沙箱门禁、DSH 与多端</h4>
+        <ul>
+          <li><strong>硬门禁</strong>：开放 <code>bash / 浏览器 / MCP</code> 前必须物理拆分为 <code>dao-control</code> + <code>dao-sandbox</code> 双容器与 <code>Sealed Vault</code> 带外凭证代理。</li>
+          <li>接入 <code>DSHAdapter</code>（deepseek-harness），跨执行器剥离私有 thinking 签名。</li>
+          <li>私网 HTTPS 化 + Desktop 内嵌 <code>tsnet</code> 本地回环代理（不覆盖系统 Tailscale，恢复浏览器 Secure Context）。</li>
+          <li>接入 <code>NotificationSink</code>（iOS / Android / 鸿蒙 Push Kit / 钉钉 Stream）与原生移动端壳。</li>
+        </ul>
+      </div>
+    </div>
+  </dialog>
+
+  <script>
+    const NODES = [
+      // L1 Clients
+      {
+        id: "web", layer: "L1 · Client", x: 40, y: 50, w: 310, h: 58,
+        title: "Web SPA (React 19)", sub: "分页拉取 · 增量 SSE · 全动作 Outbox",
+        status: "fix", sec: false,
+        files: ["packages/web/client.ts", "packages/web/Timeline.tsx", "packages/web/main.tsx"],
+        desc: "单会话极简前端，与 Desktop 共享同一套静态产物。v2 改造彻底消除重连双倍全量快照与大文件预览 DOM 膨胀。",
+        fixes: [
+          { tag: "p0", text: "去掉建连后 GET /state + SSE 首帧的重复全量推送，改为 GET /api/jobs?limit=30 分页 + Last-Event-ID 增量同步" },
+          { tag: "p0", text: "ApprovalCard 默认展示短摘要，展开时才按 artifactId 懒加载完整预览" },
+          { tag: "p1", text: "审批与取消请求纳入 Idempotency-Key 重试，提交时回传 actionHash；新增设备列表/单设备吊销 UI" }
+        ],
+        rules: [
+          "保留 Markdown skipHtml 与禁外链图片 / javascript: 协议防 XSS",
+          "保留所有 POST 必带 X-Dao-Client 与 UUIDv4 Idempotency-Key"
+        ],
+        tradeoff: "一套 Web 前端覆盖浏览器和 Electron 瘦客户端，确保个人与精干团队把精力聚焦在云端内核。"
+      },
+      {
+        id: "desktop", layer: "L1 · Client (已锁定)", x: 380, y: 50, w: 340, h: 58,
+        title: "Desktop 私网瘦客户端 (Electron)", sub: "可配置私网 URL · 不打包本地 Server",
+        status: "fix", sec: false,
+        files: ["packages/desktop/main.cjs", "packages/desktop/package.json"],
+        desc: "一期严格定位为云端 Dao 的私网瘦客户端壳，提供原生窗口、沙箱渲染与受控外链拦截，绝不内置本地服务端。",
+        fixes: [
+          { tag: "p1", text: "改为私网地址优先，支持自定义配置并持久化私网 Origin（不再写死 http://dao.mesh.internal，本机地址仅作开发切换）" },
+          { tag: "p1", text: "修复 onBeforeRequest 对 data: URI 误杀（new URL('data:...').origin === 'null'）" },
+          { tag: "p2", text: "二期可选内嵌 tsnet 用户态代理映射至 127.0.0.1:<随机端口>，不覆盖系统 Tailscale 且自动获得 Secure Context" }
+        ],
+        rules: [
+          "sandbox: true, contextIsolation: true, nodeIntegration: false",
+          "禁用下载与隐式跳转，外链弹窗由用户手动复制地址"
+        ],
+        tradeoff: "放弃本机内嵌 Server，换取单真源架构与零跨端数据同步冲突。"
+      },
+      {
+        id: "mobile", layer: "L1 · Client (二期)", x: 750, y: 50, w: 390, h: 58,
+        title: "移动端 iOS / Android / 鸿蒙 [二期]", sub: "Bearer 鉴权 · 带外 Push 唤醒 · 生物审批",
+        status: "p2", sec: false,
+        files: ["docs/02-architecture-and-security-design.md", "docs/03-tech-stack-and-phased-roadmap.md"],
+        desc: "二期扩展的多端瘦客户端，直接复用一期 REST + 增量 SSE + Artifacts 协议，重点解决手机后台断流后的审批触达。",
+        fixes: [
+          { tag: "p1", text: "一期已在服务端提前打通 Authorization: Bearer 鉴权与 NotificationSink 钩子，避免二期返工" },
+          { tag: "p2", text: "对接 APNs / FCM / 鸿蒙 Push Kit 及钉钉 Stream，本地 Keychain / HUKS 存设备 Token + 生物识别审批" }
+        ],
+        rules: [
+          "同样不存业务真源，所有执行与文件留在云端 Single-Cell"
+        ],
+        tradeoff: "一期用浏览器响应式适配过渡，把多原生端联调放到内核稳固之后。"
+      },
+
+      // L2 Mesh
+      {
+        id: "headscale", layer: "L2 · Private Mesh", x: 40, y: 180, w: 340, h: 60,
+        title: "Headscale 控制与中继", sub: "443 TLS / 国内反代双模式 · 3478/udp",
+        status: "fix", sec: true,
+        files: ["deploy/mesh/headscale/config.yaml", "deploy/mesh/compose.yaml", "deploy/mesh/mesh.sh"],
+        desc: "完全自部署的私网控制面与嵌入式 DERP 中继，零第三方 Tailscale 账号依赖，个人与企业均可独立运维。",
+        fixes: [
+          { tag: "p1", text: "补齐容器加固：cap_drop: [ALL] + security_opt: [no-new-privileges:true]" },
+          { tag: "p1", text: "新增国内友好模式：除直连 443 TLS-ALPN-01 外，支持前置 Nginx/Caddy 反代或自有证书，不再强绑公网 443" },
+          { tag: "p1", text: "mesh.sh 新增短期一次性配对码签发命令（pair），替代直接打印永久 pairing-key" }
+        ],
+        rules: [
+          "ACL 策略 policy.hujson 仅放行成员访问 tag:dao 对应服务端口",
+          "禁用外部更新检查、logtail 与 taildrop"
+        ],
+        tradeoff: "相比商业 SaaS 隧道多了域名/证书维护，但换来完全自主可控与企业内网可落地的核心优势。"
+      },
+      {
+        id: "tailscaled", layer: "L2 · Private Mesh", x: 440, y: 180, w: 340, h: 60,
+        title: "userspace tailscaled 网关", sub: "cap_drop: ALL · 共享 GID · 无 DAC_OVERRIDE",
+        status: "fix", sec: true,
+        files: ["deploy/mesh/compose.yaml", "deploy/mesh/mesh.sh"],
+        desc: "独立的无特权用户态私网代理容器，不触碰宿主机网卡、不挂载 /data 业务卷，仅将认证后流量转发至共享 Socket。",
+        fixes: [
+          { tag: "p1", text: "彻底移除 cap_add: [DAC_OVERRIDE]，改为 group_add: ['1001'] 访问 0660 共享组 Socket" },
+          { tag: "p2", text: "二期从 --http=80 升级为私网 HTTPS（内网 CA / 私有域名证书），彻底恢复浏览器 Secure Context" }
+        ],
+        rules: [
+          "只读挂载 socket 卷，绝不挂载 SQLite、密钥或工作区卷",
+          "严格覆盖并透传 tailscale-user-login / x-forwarded-host"
+        ],
+        tradeoff: "拿掉 CAP_DAC_OVERRIDE 后，即便最靠外的网络网关容器被攻破也无法越权读取容器内任何受保护文件。"
+      },
+      {
+        id: "unixsock", layer: "L2 · Zero-Trust Boundary", x: 840, y: 180, w: 300, h: 60,
+        title: "0660 Shared-GID Socket", sub: "/data/run/http.sock · 零公网 Web 端口",
+        status: "fix", sec: true,
+        files: ["packages/server/main.ts", "Dockerfile", "deploy/mesh/compose.yaml"],
+        desc: "Dao 控制面在私网部署下仅监听本地 Unix Socket，物理消除公网扫描与未授权直连风险。",
+        fixes: [
+          { tag: "p1", text: "Dockerfile 创建固定组 dao-sock (GID 1001)，Socket 设为 0660，消除网关提权需求" },
+          { tag: "p1", text: "deploy/mesh/compose.yaml 为 dao 容器补齐 read_only / tmpfs / cap_drop: ALL / no-new-privileges" }
+        ],
+        rules: [
+          "生产必须走 Socket + 容器隔离；本机 127.0.0.1 仅明确声明为开发调试模式"
+        ],
+        tradeoff: "比 TCP 端口隔离更彻底，且不暴露任何宿主机监听端口。"
+      },
+
+      // L3 Control Plane
+      {
+        id: "auth", layer: "L3 · Control Plane", x: 38, y: 318, w: 210, h: 66,
+        title: "鉴权、限流与配对", sub: "短期配对码 · Cookie/Bearer",
+        status: "fix", sec: true,
+        files: ["packages/server/auth.ts", "packages/server/app.ts", "packages/server/config.ts"],
+        desc: "统一校验私网身份头、Host/Origin 与会话有效性，管理设备配对与细粒度吊销。",
+        fixes: [
+          { tag: "p1", text: "解耦三组秘密：永久 instance_id、内部 session_secret、短期一次性可轮换 pairing_code（轮换不再踢掉已登录设备）" },
+          { tag: "p1", text: "POST /api/pair 增加令牌桶限流与失败指数退避，记录 audit_events" },
+          { tag: "p1", text: "支持 Cookie + Authorization: Bearer 双鉴权、单设备吊销、以及 DAO_OWNER_LOGIN 环境变量参数化" }
+        ],
+        rules: [
+          "全响应保留严格 CSP / no-store / nosniff / no-referrer",
+          "配对码与会话令牌仅在库中存 SHA-256 / HMAC 哈希"
+        ],
+        tradeoff: "一期一次把 Cookie/Bearer 和设备表做干净，二期接 iOS / Android / 鸿蒙零改造成本。"
+      },
+      {
+        id: "queue", layer: "L3 · Control Plane", x: 286, y: 318, w: 224, h: 66,
+        title: "单车道队列 & 看门狗", sub: "90s 静默中止 · 24h TTL · 幂等",
+        status: "fix", sec: false,
+        files: ["packages/server/timeline.ts"],
+        desc: "维持单会话严格串行顺序，统筹任务排队、看门狗监控、审批挂起/超时、全局幂等与优雅停机。",
+        fixes: [
+          { tag: "p0", text: "新增 90s 流式静默看门狗（waiting 态暂停计时）与 24h 审批 TTL，根治上游卡死导致队列永久死锁" },
+          { tag: "p1", text: "全局 idempotency_keys 表覆盖 /jobs、/approvals/:id、/cancel（弱网重试审批不再 409）" },
+          { tag: "p1", text: "stop() 增加 5s 优雅停机宽限窗口，防止容器被 SIGKILL 强杀" }
+        ],
+        rules: [
+          "保留重启后对未完成 running/waiting 任务的 Fail-Closed 标记（绝不自动重放副作用）"
+        ],
+        tradeoff: "先保证单车道 100% 确定性与零竞态，二期再按需为纯只读调研扩展并行 Sub-Run。"
+      },
+      {
+        id: "sse", layer: "L3 · Control Plane", x: 548, y: 318, w: 194, h: 66,
+        title: "增量 SSE & 背压治理", sub: "job.delta · Last-Event-ID",
+        status: "fix", sec: false,
+        files: ["packages/server/app.ts"],
+        desc: "向在线客户端实时推送细粒度任务增量事件，彻底解决大文件内联写放大与弱网断线风暴。",
+        fixes: [
+          { tag: "p0", text: "流式输出改为只推送增量 job.delta（几十字节），不再每 120ms 序列化并广播整条含 2MiB 预览的 Job" },
+          { tag: "p0", text: "建连不再重发全量 Snapshot，支持 Last-Event-ID 断点补发（过旧返回 resync）" },
+          { tag: "p1", text: "限制单 session 最大并发 SSE 连接数（默认 5），背压时允许 5s drain 缓冲并折叠 delta 而非立刻杀流" }
+        ],
+        rules: [
+          "保留 20s 心跳与 X-Accel-Buffering: no 直通头"
+        ],
+        tradeoff: "事件粒度变细后，弱网手机和低带宽私网中继上的同步开销直接下降两个数量级。"
+      },
+      {
+        id: "mem", layer: "L3 · Memory Engine", x: 38, y: 432, w: 210, h: 92,
+        title: "记忆与压缩引擎", sub: "75% 压缩前强刷", sub2: "MEMORY.md + FTS5",
+        status: "fix", sec: false,
+        files: ["packages/server/memory.ts", "packages/server/executors/pi.ts"],
+        desc: "攻克单会话「一直聊下去必然撞上下文窗口」的致命难题，零向量库依赖实现长期记忆。",
+        fixes: [
+          { tag: "p0", text: "监控会话 token / 文件水位（默认 75%），触发 Pre-Compaction Flush 提取关键事实落盘后滚动归档旧段" },
+          { tag: "p1", text: "维护 ≤4KB 明文 MEMORY.md + SQLite FTS5 中文全文检索，写入前强制正则 Secret 扫描" }
+        ],
+        rules: [
+          "历史删除进入 .trash/ 保留可回溯，绝不把 API Key 写入记忆文件"
+        ],
+        tradeoff: "明文 Markdown + FTS5 足够稳定透明，人类随时可直接打开校验或纠偏。"
+      },
+      {
+        id: "db", layer: "L3 · Persistence", x: 286, y: 432, w: 224, h: 92,
+        title: "SQLite WAL (v1 迁移)", sub: "8 张规范化表 · 兼容热备", sub2: "PRAGMA user_version",
+        status: "fix", sec: false,
+        files: ["packages/server/db.ts"],
+        desc: "基于 Node 24 内置 node:sqlite 的零依赖单文件持久化层，完成表拆分与版本化迁移治理。",
+        fixes: [
+          { tag: "p0", text: "大体积文件预览拆分至独立 artifacts 表，jobs 表不再膨胀；低频检查点写库消除 120ms 全量写放大" },
+          { tag: "p1", text: "移除 PRAGMA locking_mode=EXCLUSIVE，改用 WAL + busy_timeout=5000，支持 sqlite3 .backup / Litestream 在线热备" },
+          { tag: "p1", text: "新增 PRAGMA user_version 顺序迁移器，补齐 sessions / pairing_codes / idempotency_keys / audit_events 表" }
+        ],
+        rules: [
+          "开启 PRAGMA foreign_keys=ON，所有写操作保证事务原子性"
+        ],
+        tradeoff: "单文件 WAL 让个人一键部署门槛降到最低，企业多用户只需每 Cell 独立一个 DB。"
+      },
+      {
+        id: "notify", layer: "L3 · Event Hook (预留)", x: 548, y: 432, w: 194, h: 92,
+        title: "NotificationSink [预留]", sub: "审批/完成带外提醒钩子", sub2: "Phase 2 Push / IM",
+        status: "p2", sec: false,
+        files: ["packages/server/notify.ts"],
+        desc: "控制面标准通知事件接口：任务完成、失败或产生待审批动作时异步触发，解耦传输层与移动推送渠道。",
+        fixes: [
+          { tag: "p1", text: "一期落地极简接口与审计日志实现（Noop/Log），为二期留好标准插槽" },
+          { tag: "p2", text: "二期接入 APNs / FCM / 鸿蒙 Push Kit / 钉钉 Stream / 飞书长连接" }
+        ],
+        rules: [
+          "推送正文仅含脱敏标题与深链 ID，绝不经第三方推送通道传输文件正文或敏感内容"
+        ],
+        tradeoff: "接口成本极低（几十行代码），却决定后期移动端是否需要动控制面核心逻辑。"
+      },
+
+      // Security Boundary Column
+      {
+        id: "sentinel", layer: "Security · Sentinel", x: 800, y: 318, w: 342, h: 66,
+        title: "Sentinel 通用审批门禁", sub: "ActionRequest · actionHash 绑定 · 审计",
+        status: "fix", sec: true,
+        files: ["packages/shared/protocol.ts", "packages/server/timeline.ts"],
+        desc: "确定性策略与人工审批中枢，一期将协议从 write/edit 泛化为通用 ActionRequest，并增加内容哈希防篡改校验。",
+        fixes: [
+          { tag: "p1", text: "审批单抽象为 kind (file.write/edit | shell | http | mcp | browser) + summary + artifactId + actionHash" },
+          { tag: "p1", text: "POST /approvals/:id 强校验客户端回传的 actionHash，确保所见即所写；所有决策记入 audit_events" },
+          { tag: "p1", text: "预留只读企业策略文件 DAO_ORG_POLICY_PATH（只能收紧不能放宽）" }
+        ],
+        rules: [
+          "Agent 永远无权自批；任何未知动作默认 Fail-Closed 拒绝或转人工确认"
+        ],
+        tradeoff: "一期保持「允许一次 / 拒绝」最简高安全模型，二期再按需引入限时租约与 Live Accesses 一键急停。"
+      },
+      {
+        id: "vault", layer: "Security · Phase 2 Gate", x: 800, y: 432, w: 164, h: 92,
+        title: "Sealed Vault [二期]", sub: "虚拟句柄替换代理", sub2: "LLM / Egress Proxy",
+        status: "p2", sec: true,
+        files: ["docs/02-architecture-and-security-design.md"],
+        desc: "二期开放 Shell / 浏览器 / MCP 前的必选安全门禁：模型与沙箱永远只见 credential:// 句柄，真实密钥只在控制面出境边界注入。",
+        fixes: [
+          { tag: "p2", text: "控制面代理全部 LLM 与外部 HTTP 请求，响应体双向执行 Secret Scrubber 擦除" },
+          { tag: "p2", text: "配合 dao-control / dao-sandbox 双容器物理隔离，杜绝 Prompt Injection 窃取 API Key" }
+        ],
+        rules: [
+          "一期未拆分容器前，严禁给 Pi 开放 bash / 任意 fetch / 外部 MCP"
+        ],
+        tradeoff: "先用严格的工具集限制保证一期安全，二期按硬门禁一步到位上双容器 + 带外代理。"
+      },
+      {
+        id: "workspace", layer: "Security · Sandbox", x: 982, y: 432, w: 160, h: 92,
+        title: "受控工作区", sub: "O_NOFOLLOW · ctimeMs", sub2: "禁隐藏/软硬链/2MiB",
+        status: "ready", sec: true,
+        files: ["packages/server/executors/pi.ts", "tests/pi.test.ts"],
+        desc: "一期已验证的强文件安全边界：逻辑路径固定为 /workspace，拒绝越界遍历、点文件、软硬链接与超 2 MiB 文件。",
+        fixes: [
+          { tag: "ok", text: "保留并延续已测试通过的审批前/后双检 lstat、nlink===1、O_NOFOLLOW 与 ctimeMs TOCTOU 防护" }
+        ],
+        rules: [
+          "目录创建延迟至用户审批通过并二次核验版本之后",
+          "文件模式统一 0600，目录模式统一 0700"
+        ],
+        tradeoff: "二期拆分为独立 dao-sandbox 容器时，仅挂载此 /workspace 卷，不挂载任何 /data 敏感文件。"
+      },
+
+      // L4 Executor Layer
+      {
+        id: "adapter", layer: "L4 · Executor Adapter", x: 38, y: 650, w: 210, h: 84,
+        title: "ExecutorAdapter 适配层", sub: "脱敏 stderr · 退避重试", sub2: "Checkpoint 防脑裂",
+        status: "fix", sec: false,
+        files: ["packages/server/executors/types.ts", "packages/server/executors/pi.ts"],
+        desc: "将执行器与控制面队列彻底解耦：屏蔽 Pi 与未来 DSH 的 SDK 差异，统一错误分类、脱敏诊断、重试与状态检查点。",
+        fixes: [
+          { tag: "p0", text: "工具写盘成功后立即落盘 Checkpoint，解决「磁盘已改但总结失败」导致的下一轮失忆脑裂" },
+          { tag: "p1", text: "开启有限次指数退避重试（仅 429/5xx/网络超时），并向服务端 stderr 打结构化脱敏诊断日志" },
+          { tag: "p1", text: "彻底剥离 timeline.ts 对 PiConfig / DEEPSEEK_API_KEY 的强耦合" }
+        ],
+        rules: [
+          "严禁把上游响应体、鉴权头或宿主机绝对路径透传给前端 UI"
+        ],
+        tradeoff: "不自研 Agent Loop，用极薄适配层稳稳接住社区执行器。"
+      },
+      {
+        id: "pi", layer: "L4 · Phase 1 Executor", x: 286, y: 650, w: 224, h: 84,
+        title: "PiAdapter (Phase 1 默认)", sub: "DeepSeek · 文本读写审批", sub2: "@earendil-works/pi",
+        status: "ready", sec: false,
+        files: ["packages/server/executors/pi.ts", "tests/pi.test.ts"],
+        desc: "一期优先跑通并打磨到生产稳定的默认执行器：屏蔽宿主个人配置/扩展/MCP，仅暴露受控工作区读写编辑工具。",
+        fixes: [
+          { tag: "ok", text: "保留 InMemoryCredentialStore、sequential 工具执行与 CLI 前缀字面量化防护" },
+          { tag: "p0", text: "接入内存/上下文水位检查与 Pre-Compaction Flush，解决单会话长聊撞 65536 上下文上限" }
+        ],
+        rules: [
+          "一期不注册 bash/网络工具；二期完成双容器拆分后再逐步开放扩展能力"
+        ],
+        tradeoff: "先集中精力把 Pi + DeepSeek 单执行器链路做到零明显短板，再接入第二执行器。"
+      },
+      {
+        id: "dsh", layer: "L4 · Phase 2 Executor", x: 548, y: 650, w: 194, h: 84,
+        title: "DSHAdapter [二期]", sub: "deepseek-harness", sub2: "跨执行器签名归一化",
+        status: "p2", sec: false,
+        files: ["docs/03-tech-stack-and-phased-roadmap.md"],
+        desc: "二期作为国内第二内置执行器挂载到同一套 ExecutorAdapter 接口，共享 Sentinel 审批、记忆引擎与工作区隔离。",
+        fixes: [
+          { tag: "p2", text: "跨执行器切换遵循归一化红线：剥离私有 thinking 签名，外来工具调用降级为文本摘要" }
+        ],
+        rules: [
+          "同样受控于 dao-sandbox 容器隔离与 Sealed Vault 出站策略"
+        ],
+        tradeoff: "二期以独立 Adapter 增量合入，不影响一期 Pi 的稳定性与发布节奏。"
+      },
+
+      // L5 External
+      {
+        id: "llm", layer: "L5 · External", x: 800, y: 650, w: 164, h: 84,
+        title: "LLM API 服务", sub: "DeepSeek / 兼容端点", sub2: "一期直连 · 二期经 Proxy",
+        status: "ready", sec: false,
+        files: ["packages/server/config.ts", ".env.example"],
+        desc: "默认对接 DeepSeek OpenAI-compatible 端点，也支持自部署或兼容接口；密钥仅由服务端持有，不落盘进会话。",
+        fixes: [
+          { tag: "p2", text: "二期双容器拆分后，由 dao-control 内置 LLM Proxy 统一代理并注入 API Key，沙箱零可见" }
+        ],
+        rules: [
+          "所有上游错误经分类映射后再提示用户，屏蔽原始 Key 与响应头"
+        ],
+        tradeoff: "国内直连开箱可用，同时保持标准 OpenAI-compatible 协议便于切换其他国产模型或 Ollama。"
+      },
+      {
+        id: "ext", layer: "L5 · External (二期)", x: 982, y: 650, w: 160, h: 84,
+        title: "外部 API / 推送 [二期]", sub: "办公 / 浏览器 / Push", sub2: "白名单 + 脱敏出站",
+        status: "p2", sec: false,
+        files: ["docs/02-architecture-and-security-design.md"],
+        desc: "承载二期外部业务动作（GitHub/办公 API/受控浏览器）以及带外消息推送（APNs/FCM/鸿蒙 Push/钉钉 Stream）。",
+        fixes: [
+          { tag: "p2", text: "业务出站强制经 Sealed Vault 替换虚拟句柄，高敏站点任务结束自动清空浏览器状态" }
+        ],
+        rules: [
+          "默认拒绝未在白名单的写操作域名，高风险动作必经 Sentinel 人工审批"
+        ],
+        tradeoff: "先打稳一期文件与控制面内核，二期再按风险分级放开外部生态。"
+      }
+    ];
+
+    const FLOWS = {
+      overview: { steps: [] },
+      pair: {
+        steps: [
+          { text: "用户从 <code>Web</code> 或 <code>Desktop 私网瘦客户端</code>（可配自定义私网 URL）接入自建 <code>Headscale</code>（支持 443 直连或国内反代双模式）。", nodes: ["web", "desktop", "headscale"], edges: ["e-web-hs", "e-desk-hs"] },
+          { text: "流量经 <code>userspace tailscaled</code> 网关容器转发；v2 改用 <code>共享 GID 1001 + 0660 Socket</code>，彻底移除 <code>CAP_DAC_OVERRIDE</code>。", nodes: ["headscale", "tailscaled", "unixsock"], edges: ["e-hs-ts", "e-ts-sock"] },
+          { text: "<code>POST /api/pair</code> 经过令牌桶限流，核验短期一次性配对码（与永久 <code>instance_id</code> 和 <code>session_secret</code> 解耦），支持 <code>DAO_OWNER_LOGIN</code>。", nodes: ["unixsock", "auth"], edges: ["e-sock-auth"] },
+          { text: "鉴权通过后写入带设备元信息的 <code>sessions</code> 表（兼容 Cookie 与二期 Bearer）并记入 <code>audit_events</code>，支持随时单设备吊销。", nodes: ["auth", "db"], edges: ["e-auth-queue", "e-queue-db"] }
+        ]
+      },
+      sync: {
+        steps: [
+          { text: "前端携带唯一 <code>UUIDv4 Idempotency-Key</code> 发送指令；全局 <code>idempotency_keys</code> 表统一覆盖 <code>/jobs</code>、<code>/approvals/:id</code> 与 <code>/cancel</code>。", nodes: ["web", "auth", "queue", "db"], edges: ["e-web-hs", "e-hs-ts", "e-ts-sock", "e-sock-auth", "e-auth-queue", "e-queue-db"] },
+          { text: "页面初始化或断线重连仅分页拉取 <code>GET /api/jobs?limit=30</code>（不含 2 MiB 预览正文），随后建立 SSE 携带 <code>Last-Event-ID</code>，彻底告别双倍全量快照。", nodes: ["web", "sse", "db"], edges: ["e-sse-ts", "e-queue-sse", "e-queue-db"] },
+          { text: "<code>PiAdapter</code> 流式输出时，服务端仅广播几十字节的增量 <code>job.delta</code> 并低频刷盘，消除 120ms 全量重写写放大。", nodes: ["queue", "adapter", "pi", "llm", "sse"], edges: ["e-queue-adapter", "e-adapter-pi", "e-pi-llm", "e-queue-sse", "e-sse-ts"] },
+          { text: "遇到慢网 <code>writableNeedDrain</code> 时允许 5s 温和缓冲与 delta 折叠，并限制单会话最大并发 SSE 连接，根治断线重连死循环。", nodes: ["sse", "tailscaled"], edges: ["e-sse-ts"] }
+        ]
+      },
+      approve: {
+        steps: [
+          { text: "<code>PiAdapter</code> 发起受控写/编辑请求，经通用 <code>ActionRequest</code> 送入 <code>Sentinel 门禁</code> 计算内容摘要 <code>actionHash</code>。", nodes: ["pi", "sentinel"], edges: ["e-pi-sent"] },
+          { text: "完整写入预览存入独立 <code>artifacts</code> 表，SSE 仅推送轻量审批摘要与 <code>artifactId</code>，前端展开卡片时再按需懒加载。", nodes: ["sentinel", "queue", "db", "sse", "web"], edges: ["e-sent-queue", "e-queue-db", "e-queue-sse", "e-sse-ts"] },
+          { text: "用户点击批准并回传 <code>actionHash</code> + <code>Idempotency-Key</code>；服务端二次核验 <code>ctimeMs</code> 与 <code>O_NOFOLLOW</code> 后原子落盘 <code>/workspace</code>。", nodes: ["sentinel", "workspace", "pi"], edges: ["e-sent-ws", "e-pi-ws"] },
+          { text: "落盘成功瞬间立即在 <code>ExecutorAdapter</code> 写入 Checkpoint 摘要：即使后续模型总结网络失败，下一轮也不会对已改文件失忆脑裂。", nodes: ["pi", "adapter", "db"], edges: ["e-adapter-pi", "e-queue-adapter", "e-queue-db"] }
+        ]
+      },
+      resilience: {
+        steps: [
+          { text: "<code>running</code> 态启动 <strong>90s 静默看门狗</strong>（等待审批暂停计时），审批单附带 <strong>24h TTL</strong>，彻底消灭单车道永久死锁。", nodes: ["queue", "sentinel"], edges: ["e-sent-queue"] },
+          { text: "上游 DeepSeek 偶发 429/5xx 时，<code>ExecutorAdapter</code> 执行有界指数退避重试（绝不重放副作用）并向 stderr 打脱敏结构化诊断日志。", nodes: ["adapter", "pi", "llm"], edges: ["e-adapter-pi", "e-pi-llm"] },
+          { text: "会话接近上下文 75% 水位时，<code>记忆与压缩引擎</code> 先强刷关键事实进 <code>MEMORY.md</code>（经密钥扫描）+ <code>FTS5</code>，再滚动压缩旧段。", nodes: ["queue", "mem", "db"], edges: ["e-queue-mem", "e-queue-db"] },
+          { text: "收到 <code>SIGTERM</code> 给 5s 优雅收尾窗口；异常重启后未完成的 <code>running/waiting</code> 任务一律 Fail-Closed 标记失败，不自动重放写操作。", nodes: ["queue", "db", "sse"], edges: ["e-queue-db", "e-queue-sse"] }
+        ]
+      },
+      phase2: {
+        steps: [
+          { text: "<strong>硬安全门禁</strong>：开放 <code>bash / 浏览器 / MCP</code> 前，沿红线物理拆分为 <code>dao-control</code> 与 <code>dao-sandbox</code> 双容器（沙箱零密钥、零 DB）。", nodes: ["sentinel", "vault", "adapter", "pi"], edges: ["e-sent-vault", "e-pi-sent"] },
+          { text: "沙箱内所有 LLM 与外部 API 请求经 <code>Sealed Vault</code> 代理在出境瞬间替换 <code>credential://</code> 虚拟句柄并做双向密钥擦除。", nodes: ["vault", "llm", "ext"], edges: ["e-vault-llm", "e-vault-ext"] },
+          { text: "执行器层通过同一 <code>ExecutorAdapter</code> 接口挂载 <code>DSHAdapter</code>（deepseek-harness），跨执行器切换自动剥离私有 thinking 签名。", nodes: ["adapter", "dsh"], edges: ["e-adapter-dsh"] },
+          { text: "通过一期预留的 <code>Bearer 鉴权</code> 与 <code>NotificationSink</code>，平滑接入 <code>iOS / Android / 鸿蒙</code> Push 唤醒、生物审批与 <code>tsnet</code> 无侵入私网。", nodes: ["mobile", "headscale", "notify", "ext"], edges: ["e-mob-hs", "e-sse-notify", "e-notify-ext"] }
+        ]
+      }
+    };
+
+    const STATUS_META = {
+      fix: { label: "一期重构 (P0/P1)", color: "var(--red)", cls: "fix" },
+      ready: { label: "一期已就绪", color: "var(--green)", cls: "ready" },
+      p2: { label: "二期演进", color: "var(--purple)", cls: "p2" }
+    };
+
+    let selectedId = "queue";
+    let currentFlow = "overview";
+    let currentFilter = "all";
+    let stepIdx = 0;
+    let playTimer = null;
+
+    const svgNS = "http://www.w3.org/2000/svg";
+    const nodesLayer = document.getElementById("nodesLayer");
+
+    function createSVG(tag, attrs = {}) {
+      const el = document.createElementNS(svgNS, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      return el;
+    }
+
+    function buildNodes() {
+      nodesLayer.innerHTML = "";
+      for (const n of NODES) {
+        const g = createSVG("g", { class: "node", "data-id": n.id });
+        g.appendChild(createSVG("rect", { class: "box", x: n.x, y: n.y, width: n.w, height: n.h }));
+        const sm = STATUS_META[n.status];
+        g.appendChild(createSVG("circle", { cx: n.x + 14, cy: n.y + 18, r: 4.2, fill: sm.color }));
+        const t = createSVG("text", { class: "title", x: n.x + 25, y: n.y + 22 });
+        t.textContent = n.title;
+        g.appendChild(t);
+        const s = createSVG("text", { class: "sub", x: n.x + 14, y: n.y + 42 });
+        s.textContent = n.sub;
+        g.appendChild(s);
+        if (n.sub2) {
+          const s2 = createSVG("text", { class: "sub2", x: n.x + 14, y: n.y + 60 });
+          s2.textContent = n.sub2;
+          g.appendChild(s2);
+        }
+        if (n.sec) {
+          const tag = createSVG("text", {
+            class: "tag",
+            x: n.x + n.w - 10,
+            y: n.y + n.h - 9,
+            "text-anchor": "end",
+            fill: "var(--amber)"
+          });
+          tag.textContent = "BOUNDARY";
+          g.appendChild(tag);
+        }
+        g.addEventListener("click", () => {
+          selectedId = n.id;
+          renderInspector();
+          applyHighlights();
+        });
+        nodesLayer.appendChild(g);
+      }
+    }
+
+    const TAG_LABEL = { p0: "P0 修复", p1: "P1 修复", p2: "二期演进", ok: "保留优势" };
+
+    function renderInspector() {
+      const n = NODES.find((x) => x.id === selectedId) || NODES[0];
+      const sm = STATUS_META[n.status];
+      const calloutCls = n.status === "fix" ? "red" : n.sec ? "" : "teal";
+      document.getElementById("inspector").innerHTML = `
+        <div class="ins-head">
+          <div>
+            <h2>${n.title}</h2>
+            <div class="layer">${n.layer}</div>
+          </div>
+          <span class="status-chip ${sm.cls}">${sm.label}</span>
+        </div>
+
+        <div class="sec-block">
+          <div class="sec-title">职责与定位</div>
+          <div class="sec-body">${n.desc}</div>
+        </div>
+
+        <div class="sec-block">
+          <div class="sec-title">v2 审计修订与设计要点</div>
+          <div class="sec-body">
+            <ul>${n.fixes.map((f) => `<li><span class="badge ${f.tag}">${TAG_LABEL[f.tag]}</span>${f.text}</li>`).join("")}</ul>
+          </div>
+        </div>
+
+        <div class="sec-block">
+          <div class="sec-title">不变量与硬约束</div>
+          <div class="sec-body"><ul>${n.rules.map((r) => `<li>${r}</li>`).join("")}</ul></div>
+        </div>
+
+        <div class="sec-block">
+          <div class="sec-title">对应文件 / 契约</div>
+          <div>${n.files.map((f) => `<span class="code-chip">${f}</span>`).join("")}</div>
+        </div>
+
+        <div class="callout ${calloutCls}">
+          <strong>工程取舍：</strong>${n.tradeoff}
+        </div>
+      `;
+    }
+
+    function applyHighlights() {
+      const flow = FLOWS[currentFlow];
+      const activeStep = flow.steps[stepIdx] || null;
+      const bar = document.getElementById("flowBar");
+      bar.classList.toggle("show", flow.steps.length > 0);
+      if (activeStep) {
+        document.getElementById("stepBadge").textContent = `STEP ${stepIdx + 1}/${flow.steps.length}`;
+        document.getElementById("stepText").innerHTML = activeStep.text;
+      }
+
+      document.querySelectorAll(".node").forEach((el) => {
+        const id = el.dataset.id;
+        const n = NODES.find((x) => x.id === id);
+        el.classList.remove("selected", "hl-step", "hl-sec", "hl-fix", "dimmed");
+        if (id === selectedId) el.classList.add("selected");
+
+        if (activeStep) {
+          if (activeStep.nodes.includes(id)) el.classList.add("hl-step");
+          else el.classList.add("dimmed");
+        } else if (currentFilter !== "all") {
+          const match = currentFilter === "sec" ? n.sec : n.status === currentFilter;
+          if (!match) el.classList.add("dimmed");
+          else if (currentFilter === "sec") el.classList.add("hl-sec");
+          else if (currentFilter === "fix") el.classList.add("hl-fix");
+        }
+      });
+
+      document.querySelectorAll(".edge").forEach((el) => {
+        el.classList.remove("active", "dimmed");
+        const isBaseSec = el.classList.contains("sec-edge");
+        el.setAttribute("marker-end", isBaseSec ? "url(#arrow-sec)" : "url(#arrow)");
+        if (activeStep) {
+          if (activeStep.edges.includes(el.id)) {
+            el.classList.add("active");
+            el.setAttribute("marker-end", "url(#arrow-active)");
+          } else {
+            el.classList.add("dimmed");
+          }
+        } else if (currentFilter === "sec" && !isBaseSec) {
+          el.classList.add("dimmed");
+        }
+      });
+
+      document.querySelectorAll(".edge-label").forEach((el) => {
+        const edgeId = el.id.replace(/^el-/, "e-");
+        el.classList.remove("active", "dimmed");
+        if (activeStep) {
+          if (activeStep.edges.includes(edgeId)) el.classList.add("active");
+          else el.classList.add("dimmed");
+        }
+      });
+    }
+
+    function stopPlay() {
+      if (playTimer) {
+        clearInterval(playTimer);
+        playTimer = null;
+        document.getElementById("playStep").textContent = "自动播放";
+      }
+    }
+
+    document.querySelectorAll("#flowGroup .pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        stopPlay();
+        currentFlow = btn.dataset.flow;
+        stepIdx = 0;
+        document.querySelectorAll("#flowGroup .pill").forEach((b) => b.classList.toggle("active", b === btn));
+        if (FLOWS[currentFlow].steps.length > 0) {
+          selectedId = FLOWS[currentFlow].steps[0].nodes[0];
+          renderInspector();
+        }
+        applyHighlights();
+      });
+    });
+
+    document.querySelectorAll("#filterGroup .pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        stopPlay();
+        currentFlow = "overview";
+        document.querySelectorAll("#flowGroup .pill").forEach((b) => b.classList.toggle("active", b.dataset.flow === "overview"));
+        currentFilter = btn.dataset.filter;
+        document.querySelectorAll("#filterGroup .pill").forEach((b) => b.classList.toggle("active", b === btn));
+        applyHighlights();
+      });
+    });
+
+    document.getElementById("prevStep").addEventListener("click", () => {
+      stopPlay();
+      const len = FLOWS[currentFlow].steps.length;
+      if (!len) return;
+      stepIdx = (stepIdx - 1 + len) % len;
+      selectedId = FLOWS[currentFlow].steps[stepIdx].nodes[0];
+      renderInspector();
+      applyHighlights();
+    });
+
+    document.getElementById("nextStep").addEventListener("click", () => {
+      stopPlay();
+      const len = FLOWS[currentFlow].steps.length;
+      if (!len) return;
+      stepIdx = (stepIdx + 1) % len;
+      selectedId = FLOWS[currentFlow].steps[stepIdx].nodes[0];
+      renderInspector();
+      applyHighlights();
+    });
+
+    document.getElementById("playStep").addEventListener("click", (e) => {
+      if (playTimer) return stopPlay();
+      const len = FLOWS[currentFlow].steps.length;
+      if (!len) return;
+      e.target.textContent = "暂停";
+      playTimer = setInterval(() => {
+        stepIdx = (stepIdx + 1) % len;
+        selectedId = FLOWS[currentFlow].steps[stepIdx].nodes[0];
+        renderInspector();
+        applyHighlights();
+      }, 2500);
+    });
+
+    document.getElementById("themeBtn").addEventListener("click", (e) => {
+      const dark = document.documentElement.dataset.theme === "dark";
+      document.documentElement.dataset.theme = dark ? "light" : "dark";
+      e.target.textContent = dark ? "深色" : "浅色";
+    });
+
+    const planModal = document.getElementById("planModal");
+    document.getElementById("planBtn").addEventListener("click", () => planModal.showModal());
+    document.getElementById("closePlan").addEventListener("click", () => planModal.close());
+    planModal.addEventListener("click", (e) => {
+      if (e.target === planModal) planModal.close();
+    });
+
+    buildNodes();
+    renderInspector();
+    applyHighlights();
+  </script>
+</body>
+</html>

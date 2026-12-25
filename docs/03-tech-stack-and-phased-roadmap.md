@@ -1,116 +1,106 @@
-# 03 — 技术选型、目录规划与分阶段路线图
+# 03 — Dao（道）v2 技术选型、工程改造清单与分阶段路线图
 
-> 本文档确立 `dao`（道）的技术栈选型依据、未来的模块化目录蓝图、分阶段交付里程碑、反膨胀红线，以及**进入 Phase 1 编码前需要拍板的 4 个核心决策**。
-
----
-
-## 1. 技术选型与取舍论证
-
-| 层次 | 选型 | 选择理由 | 被否决方案与取舍原因 |
-| --- | --- | --- | --- |
-| **控制平面与运行时** | **Node.js 22+ · TypeScript (ESM, strict) · Fastify 5 · Zod 4** | 与 `@modelcontextprotocol/sdk`、Playwright、WebAuthn、钉钉/飞书 SDK 生态无缝契合；与作者主力全栈及 Dreamshift `server/` 一致，迭代快且类型契约严谨；Fastify 插件化清晰、吞吐充裕 | **Rust / Go**：虽然适合 `zhi` 这类纯本地 CLI/扫描器，但编写大量 OAuth、MCP 连接器、IM SDK 与浏览器编排胶水代码的迭代速度显著慢于 TS；核心沙箱边界交由 OCI 容器与内核完成，不需要靠语言本身充当隔离层 |
-| **存储与全文检索** | **SQLite（`WAL` 模式，`better-sqlite3` 或 `node:sqlite`）+ FTS5（CJK 分词）+ 明文 Markdown** | 零外部依赖，个人 `docker compose up` 或单命令即可启动；单 Cell 并发写入在 WAL 下足够可靠；复用 `zhi` 验证过的中文 FTS5 方案与 Dreamshift 兼容的 Markdown 记忆目录 | **PostgreSQL / Redis / 独立向量库**：在单机与个人自部署场景属于过度基建，大幅抬高部署门槛；企业多 Cell 场景天然按 Cell 拆分独立 SQLite 文件，故障域反而更小 |
-| **前端界面** | **React 19 · TypeScript · Vite · Tailwind CSS（响应式 PWA）** | 一套代码同时覆盖桌面宽屏与手机主屏幕安装；支持键盘优先操作（如 Dreamshift 的 `1–9` 审批快捷键）、WebAuthn Passkey 与 Web Push 通知 | **Electron / iOS Swift / Android Kotlin**：多端 UI 对等会带来数倍维护负担，是单人及精干团队最大的时间黑洞 |
-| **沙箱与执行器** | **Rootless Docker / OCI CLI 封装 + 受限子进程驱动** | 直接复用操作系统级容器隔离（`--cap-drop=ALL`、只读根、网络受控），零额外重型 Docker SDK 依赖；本机无 Docker 时优雅降级为受限进程驱动 | **自研 VM / Firecracker 集群**：对个人自部署与初期 MVP 过重，可作为未来企业托管版可选驱动 |
-| **工具与浏览器协议** | **官方 `@modelcontextprotocol/sdk`（Stdio & Streamable HTTP）+ Playwright** | 直接接入社区存量 MCP 工具生态，避免造私有插件协议；受控浏览器与敏感站点清理可确定性测试 | **私有工具协议**：生态封闭且增加维护负担 |
-| **秘密存储** | **macOS Keychain / Linux AES-256-GCM 加密文件（或 root 只读目录）** | 无外部 SaaS 依赖；密钥永不写入 `.env` 给子进程继承或落入日志 | **明文 JSON / 环境变量直传 Agent**：一旦遭遇 Prompt Injection 即全盘泄露 |
+> **版本**：v2.0（与 [02-architecture-and-security-design.md](02-architecture-and-security-design.md) 严格对齐）
 
 ---
 
-## 2. 未来编码阶段的模块化目录蓝图
+## 1. 技术选型（已锁定）
 
-> 注：**当前 Phase 0 不创建以下源码目录或空文件**，仅作架构对齐与后续编码蓝图。
+| 层次 | 选型 | 选型依据 |
+| --- | --- | --- |
+| **服务端运行时** | **Node.js 24+ (native TS strip) · Fastify 5 · Zod 4** | 零构建直接运行服务端 TS，原生支持 `node:sqlite`，与 Pi SDK / MCP / 办公通道生态无缝衔接 |
+| **持久化存储** | **SQLite (`node:sqlite`, WAL 模式) + `PRAGMA user_version` 迁移 + FTS5** | 零外部数据库依赖，个人单命令即可部署；移除 `locking_mode=EXCLUSIVE` 支持在线热备；企业多用户采用 Multi-Cell 独立 SQLite |
+| **Web 前端** | **React 19 · TypeScript · Vite 8** | 极简单会话主时间线，Web 与 Desktop 瘦客户端共用同一套前端产物 |
+| **桌面端（Phase 1）** | **Electron（纯私网瘦客户端）** | 严格不打包本地 Server；提供自定义私网地址管理、系统原生窗口体验与受限渲染沙箱 |
+| **默认执行器（Phase 1）** | **Pi（`@earendil-works/pi-coding-agent` + DeepSeek）** | 通过 `ExecutorAdapter` 抽象层挂载，开箱支持国内 DeepSeek；二期平滑接入 `DSH` |
+| **零信任私网** | **Headscale + userspace `tailscaled` + 0660 Shared-GID Unix Socket** | 彻底自部署无第三方账号依赖；零公网 Web 端口；支持公网 443 直连与国内反代/自有证书双模式 |
+
+---
+
+## 2. 目录结构规划（v2 目标形态）
 
 ```text
 dao/
-├── README.md
-├── LICENSE
-├── .gitignore
 ├── docs/
 │   ├── 01-landscape-and-benchmark-research.md
-│   ├── 02-architecture-and-security-design.md
-│   └── 03-tech-stack-and-phased-roadmap.md
-├── packages/                        # [Phase 1 创建]
-│   ├── shared/                      # Zod 契约、事件模型、策略 Schema、Error 枚举
+│   ├── 02-architecture-and-security-design.md   # v2 架构与零信任安全契约
+│   ├── 03-tech-stack-and-phased-roadmap.md      # 本文件
+│   └── architecture-diagram.html                # v2 交互式架构图（单文件）
+├── packages/
+│   ├── shared/
+│   │   └── protocol.ts              # 通用 ActionRequest / Approval / Job / SSE 增量事件契约
 │   ├── server/
-│   │   ├── app.ts                   # Fastify 实例、Host/Origin 校验、Unix Socket 监听
-│   │   ├── db/                      # SQLite WAL Schema、迁移、Idempotency 缓存、FTS5 索引
-│   │   ├── timeline/                # 单主时间线存储、Main Serial Lane、SSE 广播与心跳
-│   │   ├── runner/                  # JobRun 状态机、Sub-Run 隔离、Stop-Judge、看门狗、Handover
-│   │   ├── relay/                   # [Phase 2] Stdio Relay 进程与 offset 热续接
-│   │   ├── engines/                 # ModelEngine 接口：Native API Tool-Loop / CLI Adapter
-│   │   ├── executors/               # ExecutorDriver：LocalProcess / ContainerExecutor
-│   │   ├── sentinel/                # 确定性策略求值器、Approval Broker (rev 绑定)、Live Accesses
-│   │   ├── vault/                   # Sealed Vault、Surrogate Handle 映射、带外 HTTP 凭证代理、Secret Scrubber
-│   │   ├── callers/                 # 内核级本地调用者进程校验 (SO_PEERCRED / lsof, Fail-Closed)
-│   │   ├── memory/                  # Markdown 读写、Pre-Compaction Flush、Secret 扫描、.trash
-│   │   ├── scheduler/               # Cron 调度与确定性 Cheap Gate
-│   │   ├── browser/                 # [Phase 2] Playwright 受控实例与敏感站点会话自动擦除
-│   │   └── channels/                # [Phase 2] 钉钉 Stream / 飞书 / Telegram / Web Push 适配器
-│   └── web/                         # React 19 响应式 PWA（单主时间线、审批卡、Live Accesses、审计回放）
-├── deploy/                          # [Phase 1/2 创建]
-│   ├── docker-compose.yml           # 个人一键自部署（单容器 + SQLite 卷）
-│   ├── docker-compose.mesh.yml      # Private Mesh Profile（Tailscale/Headscale Sidecar）
-│   └── org-policy.example.json      # [Phase 3] 企业强制策略覆盖模板
-└── tests/                           # 策略引擎/状态机/防伪校验单测 + Playwright E2E
+│   │   ├── main.ts                  # 启动入口、0660 共享组 Socket、优雅停机
+│   │   ├── config.ts                # 环境变量解析、DAO_OWNER_LOGIN、安全校验
+│   │   ├── db.ts                    # SQLite WAL + PRAGMA user_version 迁移器 + 6+2 张核心表
+│   │   ├── auth.ts                  # instance_id / session_secret / 短期配对码 / Cookie+Bearer / 限流
+│   │   ├── app.ts                   # Fastify 路由、分页 API、Artifacts 懒加载、增量 SSE 与背压治理
+│   │   ├── timeline.ts              # 单车道队列、看门狗、审批 TTL、通用幂等表、actionHash 校验
+│   │   ├── memory.ts                # MEMORY.md 读写、Secret 扫描、压缩前强刷、FTS5 检索
+│   │   ├── notify.ts                # NotificationSink 接口（Phase 1 Noop/Log，Phase 2 Push/IM）
+│   │   └── executors/
+│   │       ├── types.ts             # ExecutorAdapter 统一接口
+│   │       └── pi.ts                # PiAdapter（受控工作区、重试、脱敏 stderr、Checkpoint 防脑裂、上下文压缩）
+│   ├── web/
+│   │   ├── client.ts                # 分页拉取 + 增量 SSE (Last-Event-ID) + 全动作 Outbox/重试
+│   │   ├── main.tsx                 # 配对、设备管理/吊销、对话主视图
+│   │   └── Timeline.tsx             # 通用 ApprovalCard（按需拉取 Artifact 预览）
+│   └── desktop/
+│       ├── main.cjs                 # 纯私网瘦客户端（可配置私网地址、修复 data: 拦截、沙箱安全策略）
+│       └── package.json
+├── deploy/
+│   └── mesh/
+│       ├── compose.yaml             # 全容器加固 + 共享 GID 移除 CAP_DAC_OVERRIDE
+│       ├── mesh.sh                  # up / pair（短期一次性码）/ invite / nodes / revoke / down
+│       └── headscale/               # config.yaml（支持 ACME 与反代双模式）+ policy.hujson
+└── tests/
+    ├── db-and-auth.test.ts          # 迁移、配对限流、密钥解耦、单设备吊销、幂等重放
+    ├── timeline-robustness.test.ts  # 增量 SSE、Artifact 懒加载、看门狗超时、审批 TTL、重启防重放
+    ├── pi.test.ts                   # 受控工作区 TOCTOU、重试、Checkpoint 防脑裂、上下文压缩
+    └── web.test.ts                  # 端到端配对、断线重发、审批 actionHash 校验、懒加载预览
 ```
 
 ---
 
-## 3. 分阶段研发路线图（防止摊子铺大烂尾）
+## 3. 分阶段交付路线图
 
-### Phase 0 — 调研与架构定稿（当前已完成）
-- 完成 Meta Muse、Dreamshift、OpenClaw、Letta、OpenHands 及自有项目 `zhi` 深度调研；
-- 输出总体架构、单会话分层记忆、私网接入 Profile、零信任安全模型与技术栈规划。
+### Phase 1 — v0.1 稳固内核闭环（当前阶段：Pi + Web + Desktop 私网瘦客户端）
 
-### Phase 1 — v0.1 Kernel MVP（目标：7–10 天可交付、可运行、可核验）
-只打穿最硬的垂直闭环，确保每一行代码都扎实可测试：
-- [ ] **单主时间线 PWA**：消息流 + `JobCard` 折叠进度卡 + `ApprovalCard` 审批卡 + `DoneCard` 交付摘要 + 一键终止；
-- [ ] **双车道执行器**：Main Serial Lane 轻量响应 + 隔离的后台 `JobRun` Sub-Run（Native API Tool-Loop + 标准 MCP Client）；
-- [ ] **Sentinel 核心门禁**：确定性 `allow | ask | deny` 策略引擎 + 参数 `rev` 绑定 + Live Accesses 一键吊销 + 不可篡改 `audit_events` 审计回放；
-- [ ] **带外凭证代理（Surrogate Handle）**：内置示例 HTTP/GitHub 工具，模型只见虚拟引用，真实 Token 仅在宿主机边界注入 + 双向 Secret Scrubber；
-- [ ] **同机进程防伪**：本机回环调用者校验（Fail-Closed 拒绝 Agent 自批）；
-- [ ] **三层透明记忆**：Markdown 记忆读写（含 Secret 扫描）、压缩前强刷与 SQLite FTS5 中文检索；
-- [ ] **韧性与部署**：`Idempotency-Key` + SSE 20s 心跳断线重连 + `docker-compose.yml` 一键自部署 + 核心安全边界单元测试与 Playwright E2E。
+按三大改造批次推进，每批次配套自动化测试全绿：
 
-### Phase 2 — 容器沙箱、受控浏览器与零公网移动审批（v0.2）
-- [ ] **`ContainerExecutor` + 出站代理网关**：Rootless OCI 容器默认隔离，全流量经宿主机 Sentinel 域名白名单代理；
-- [ ] **Playwright 受控浏览器**：高敏站点回合结束自动清痕；
-- [ ] **零公网移动端审批**：接入 **钉钉 Stream**（及可选飞书/Telegram）长连接收发任务与审批卡；补充 **WebAuthn Passkey** 生物验证审批与 RFC 8291 Web Push；
-- [ ] **CLI 引擎与 Relay 热续接**：接入 Claude Code / Codex CLI 适配层与 `stdio` Relay（重启不断任务），以及定时巡检 Cheap Gate。
+- **Batch 1 · 存储、鉴权与同步内核重构（解全部 P0 健壮性与 P1 配对安全问题）**
+  - [ ] 拆分 SQLite 核心表 + `PRAGMA user_version` 迁移，移除 `locking_mode=EXCLUSIVE`；
+  - [ ] 拆分 `instance_id`、`session_secret` 与短期一次性配对码；`/api/pair` 加限流；`sessions` 支持 Cookie/Bearer 与单设备吊销；
+  - [ ] 改造 `/api/jobs` 分页 + `/api/artifacts/:id` 懒加载 + 增量 SSE（`job.delta` / `Last-Event-ID` / 连接上限 / 温和背压）；
+  - [ ] 统一 `idempotency_keys` 覆盖 `/jobs`、`/approvals/:id`、`/cancel`，审批提交强校验 `actionHash`。
+- **Batch 2 · 执行器抽象、Pi 生产加固与记忆闭环**
+  - [ ] 抽离 `ExecutorAdapter` 与通用 `ActionRequest` / `Approval` 协议；
+  - [ ] `timeline` 补齐 90s 静默看门狗、24h 审批 TTL 与 5s 优雅停机超时；
+  - [ ] `PiAdapter` 补齐有界指数退避重试、服务端脱敏 `stderr` 诊断日志、工具写盘后 Checkpoint 防脑裂、以及水位触发的 Pre-Compaction Memory Flush（`MEMORY.md` + FTS5）。
+- **Batch 3 · 私网加固与 Desktop 瘦客户端落地**
+  - [ ] `deploy/mesh/compose.yaml` 全容器加固，用共享 GID + `0660` Socket 彻底移除 `gateway` 的 `CAP_DAC_OVERRIDE`；
+  - [ ] `mesh.sh` 增加短期一次性 `pair` 命令，Headscale 兼容国内反代/自有证书模式；`DAO_OWNER_LOGIN` 参数化；
+  - [ ] `packages/desktop/main.cjs` 改为私网瘦客户端优先（支持自定义私网地址与配置持久化，修复 `data:` URL 拦截 Bug）；
+  - [ ] 端到端跑通 `Docker / Mesh + Pi + Web + Desktop`，完成边界单测与安全回归测试。
 
-### Phase 3 — 企业级 Multi-Cell 管控与治理（v0.3+）
-- [ ] **`org-policy.json` 企业强制策略层**（子 Cell 只读叠加，只能收紧不能放宽）；
-- [ ] **OIDC / SSO 企业身份集成**与 Multi-Cell 部署编排 CLI；
-- [ ] **预算熔断与集中审计导出**（对接企业 SIEM / 可观测平台）；
-- [ ] **Tailscale / Headscale 一键私网组网模板**与完整自部署安全审计清单。
+### Phase 2 — v0.2 物理沙箱拆分、真实工具生态、DSH 与移动端（iOS / Android / 鸿蒙）
 
----
+- [ ] **物理隔离硬门禁**：拆分 `dao-control` 与 `dao-sandbox` 双容器，上线 `Sealed Vault` 带外凭证代理与 `Secret Scrubber`；
+- [ ] **类 Muse 工具能力开放**：在双容器隔离前提下，安全开放受控 Shell、白名单 HTTP、MCP Client、Playwright 受控浏览器（高敏站点自动清痕）与定时 Cheap Gate 任务；
+- [ ] **接入 `DSH`（deepseek-harness）**：实现 `DSHAdapter`，支持安装选型或跨执行器归一化切换；
+- [ ] **无侵入私网 + Secure Context**：私网全链路 HTTPS 化，Desktop 瘦客户端内嵌 `tsnet` 本地回环代理（不覆盖用户本机 Tailscale 账号）；
+- [ ] **移动端与带外推送**：基于已预留的 Bearer 鉴权 + `NotificationSink`，接入钉钉 Stream / 飞书长连接与 iOS / Android / 鸿蒙原生瘦客户端（Push Kit + 生物识别审批）。
 
-## 4. 反膨胀红线（Explicit Non-Goals）
+### Phase 3 — v0.3 企业级 Multi-Cell 管控
 
-在 v0.1–v0.2 阶段，以下事项**明确不做**：
-- 不做多会话文件夹迷宫、多人共享聊天室或多 Bot 团队协作 UI；
-- 不自研原生 iOS / Android / Electron 桌面壳或私有 Go VPN 协议栈；
-- 不引入任何必选的重型外部基础设施（无 Postgres、无 Redis、无 Elasticsearch、无独立向量库）；
-- 不允许任何绕过 Sentinel 的“全自动静默提权”后门或让 LLM 自我批准高风险操作；
-- 不在没有单测和 E2E 验证的情况下宣称安全边界生效。
+- [ ] `org-policy.json` 企业只读强制策略叠加（子 Cell 只能收紧不能放宽）；
+- [ ] 企业 OIDC / SSO 网关集成与一人一 Cell 编排脚本；
+- [ ] 集中式脱敏审计导出（SIEM）与 Token 成本配额熔断。
 
 ---
 
-## 5. 开工前待拍板的 4 个关键决策
+## 4. 反膨胀红线
 
-在启动 Phase 1 编码前，请确认以下 4 项取舍：
-
-1. **Phase 1 默认模型驱动**：
-   - *推荐*：先做轻量的 **Native API Tool-Loop（Anthropic / OpenAI 兼容 + 标准 MCP Host）**——每次工具调用都能同步精准拦截，不依赖宿主机安装第三方 CLI；Phase 2 再加 Claude Code / Codex CLI 适配层。
-   - *备选*：Phase 1 直接包装本机 Claude Code / Codex CLI 进程。
-2. **首个端到端标杆演示场景（选 1–2 个打穿）**：
-   - *推荐*：① **网页/信息源调研与监控 → 生成结构化报告 → 命中审批卡后外发通知**；② **接入 GitHub API（带外 Surrogate Token 注入）→ 只读检索自动放行，创建 Issue/写入动作触发审批卡**。
-   - *备选*：优先面向本地开发脚本 / 运维自动化场景。
-3. **移动端带外审批首接渠道**：
-   - *推荐*：**PWA + 钉钉 Stream**（国内个人与企业均零公网入站端口配置，可复用既有经验）。
-   - *备选*：**PWA + Telegram Bot** 或 **PWA + 飞书长连接**。
-4. **GitHub 仓库可见性节奏**：
-   - *推荐*：先在本地 / Private 仓库完成 Phase 1（v0.1 可运行 + 有真实截图/Demo + 安全测试全绿）后再公开为 Public，避免出现早期空仓库。
-   - *备选*：直接创建 Public 仓库同步公开演进。
+- Phase 1 不在未做双容器隔离前给 `Pi` 开放 `bash` 或任意联网工具；
+- Phase 1 不在 Desktop 中塞入本地 Server、不引入 Postgres / Redis / 独立向量库；
+- Phase 1 不做多会话文件夹与多 Bot 群聊 UI，始终保持单会话心智。

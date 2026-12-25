@@ -1,0 +1,46 @@
+# HEADSCALE_SERVER_URL 和 HEADSCALE_TLS_LETSENCRYPT_HOSTNAME 由 Compose 设置。
+listen_addr: 0.0.0.0:443
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+unix_socket: /var/run/headscale/headscale.sock
+tls_letsencrypt_cache_dir: /var/lib/headscale/cache
+tls_letsencrypt_challenge_type: TLS-ALPN-01
+acme_url: https://acme-v02.api.letsencrypt.org/directory
+noise:
+  private_key_path: /var/lib/headscale/noise.key
+prefixes:
+  v4: 100.88.0.0/16
+  v6: fd7a:115c:a1e0:da0::/64
+  allocation: random
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+policy:
+  mode: file
+  path: /etc/headscale/policy.hujson
+dns:
+  magic_dns: true
+  base_domain: mesh.internal
+  override_local_dns: false
+  nameservers:
+    global: []
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: dao
+    region_name: Dao
+    verify_clients: true
+    stun_listen_addr: 0.0.0.0:3478
+    private_key_path: /var/lib/headscale/derp.key
+    automatically_add_embedded_derp_region: true
+  urls: []
+  paths: []
+  auto_update_enabled: false
+disable_check_updates: true
+logtail:
+  enabled: false
+taildrop:
+  enabled: false

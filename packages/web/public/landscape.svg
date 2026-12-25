@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 132" fill="none">
+  <style>
+    svg { color: #32544b }
+    @media (prefers-color-scheme: dark) { svg { color: #bad4c9 } }
+  </style>
+  <defs>
+    <linearGradient id="ink" x2="0" y2="1">
+      <stop stop-color="currentColor"/>
+      <stop offset="1" stop-color="currentColor" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="mist">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".23" stop-color="white"/>
+      <stop offset=".77" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="fade"><path fill="url(#mist)" d="M0 0h440v132H0z"/></mask>
+    <filter id="brush" x="-5%" width="110%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".12 .22" numOctaves="3" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="6"/>
+    </filter>
+  </defs>
+  <g mask="url(#fade)">
+    <circle cx="241" cy="41" r="22" fill="#e56b47"/>
+    <g fill="url(#ink)" filter="url(#brush)">
+      <path opacity=".22" d="M0 51q25 3 37 2l28-5 37 11 29-11 21 10 29-9 17-8 22 14 27 3 25-17 14-4 41 19 30-7 21 15 62-29v55H0Z"/>
+      <path opacity=".46" d="M0 47l30-4 30 15 38 1 14-8 21-11 10 3 18 20 14-2 21 10 28 8 43 10H0Z"/>
+      <path opacity=".48" d="M206 90l48-18 14 2 16-10 18-8 19-17 15-10 11 4 19 20 22-4 52-15v60H206Z"/>
+      <path opacity=".88" d="M0 64l16-6 19 1 8 7 14-5 13 7 13 1 32 13 29-1 48 16 31 4H0Z"/>
+      <path opacity=".98" d="M263 100l21-5 20-11 11-1 9-7 24-8 14-14 11 6 19-14 12 7 36-7v54Z"/>
+    </g>
+    <path stroke="currentColor" stroke-linecap="round" opacity=".3" d="M42 98h99m21 0h22m-59 5h35m8 4h39m48-11h94m-60 6h30m-53 6h44m-136 8h30m4 7h26"/>
+    <path stroke="#e56b47" stroke-linecap="round" opacity=".55" d="M229 96h18m-10 5h18m-31 5h22m-11 6h8m-6 6h4"/>
+    <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.4" d="M163 26q4 0 7 3 2-5 7-6m6-9q3 0 5 2 2-4 5-4m-12 20q2 0 4 2 1-3 4-3"/>
+  </g>
+</svg>

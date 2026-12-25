@@ -1,0 +1,15 @@
+{
+  "name": "dao-desktop",
+  "productName": "Dao",
+  "private": true,
+  "version": "0.1.0",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "package": "electron-packager . Dao --out=dist --overwrite --ignore=^/node_modules --no-prune --app-bundle-id=dev.dao.desktop"
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.1",
+    "electron": "45.7.0"
+  }
+}

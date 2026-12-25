@@ -1,0 +1,6 @@
+{
+  "tagOwners": { "tag:dao": [] },
+  "acls": [
+    { "action": "accept", "src": ["autogroup:member"], "dst": ["tag:dao:80"] }
+  ]
+}

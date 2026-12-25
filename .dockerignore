@@ -1,0 +1,12 @@
+*
+!package.json
+!package-lock.json
+!packages/
+packages/*
+!packages/server/
+!packages/web/
+!packages/shared/
+**/node_modules
+**/dist
+**/.env*
+**/.dao

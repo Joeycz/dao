@@ -1,224 +1,208 @@
-# 02 — 架构、执行器、网络与零信任安全设计
+# 02 — Dao（道）v2 架构、执行器、私网与零信任安全设计方案
 
-> 本文档定义 `dao`（道）的系统边界、核心不变量、数据与控制流，作为 Phase 1 编码阶段的唯一架构契约。
+> **版本**：v2.0（结合 Phase 1 范围收敛与代码级架构审计修订）
+> **状态**：Phase 1 编码重构与验收的唯一架构契约
+> **核心决策锁定**：
+> 1. **全云端单一真源执行**：所有状态、记忆、工作区与执行器均运行在自部署服务端（Single-Cell）；Web、Desktop 及后续移动端全部作为无状态/轻缓存客户端通过私网同步。
+> 2. **一期执行器策略**：先抽离统一 `ExecutorAdapter` 协议，一期专注跑通并打牢 **`Pi`（DeepSeek）** 端到端闭环；**`DSH`（deepseek-harness）** 作为第二适配器留到二期接入。
+> 3. **一期桌面端定位**：`packages/desktop`（Electron）一期严格定位为**私网瘦客户端**（可配置自建私网地址，不内置本地 Dao Server）。
 
 ---
 
-## 1. 总体架构与四大不可妥协不变量
+## 1. 系统边界与五条架构不变量（Invariants）
 
-### 1.1 四条架构不变量（Invariants）
-1. **One Stream, Isolated Sub-Runs**：用户面对的永远是单一主时间线；一切多步执行、网页调研、命令调用都在上下文隔离的 `Sub-Run` 中完成，绝不让海量原始工具输出污染主会话。
-2. **Model Never Sees Raw Secrets**：大模型推理上下文、提示词、工具返回值、沙箱文件系统与环境变量中永远不出现明文 API Key、OAuth Refresh Token 或密码。
-3. **Deterministic Sentinel Before Side Effects**：一切具备外部副作用或越界风险的动作，在执行前必经确定性 Sentinel 策略引擎判定（`allow | ask | deny`）；Agent 永远不能通过自调用或伪造本机请求批准自己的审批单。
-4. **Zero Public Web Surface by Default**：控制面 API 与 PWA 默认仅监听 `127.0.0.1` 或 `0600` Unix Socket，网络曝光与认证由外置零信任接入层（Tailscale / Headscale / OIDC 网关 / 钉钉 Stream）解耦承担。
+1. **One Stream, Bounded Payload**：用户始终面对单会话主时间线；大体积文件预览、工具原始输出与产出物全部剥离至独立 `artifacts` 存储按需懒加载，时间线与 SSE 流只传输轻量元数据与增量 Delta。
+2. **Fail-Closed Side Effects**：任何具备外部或磁盘副作用的动作（文件写入/编辑、未来的命令执行/外发 HTTP/MCP 写入），执行前必经确定性 Sentinel 校验与人类确认；审批决议强绑定内容摘要 `actionHash`，服务中断后绝不自动重放未完成的副作用回合。
+3. **Zero Public Web Surface by Default**：控制面默认仅监听共享组 `0660` Unix Socket（无公网 Web 端口，本机开发模式仅绑定 `127.0.0.1`），零信任私网与身份认证由外置 Headscale + userspace `tailscaled` 网关承担。
+4. **Decoupled Identity & Least Privilege**：永久 `instance_id`、内部会话密钥 `session_secret` 与短期可轮换配对码三者物理隔离；所有容器启用 `read_only`、`cap_drop: [ALL]`、`no-new-privileges`，**禁止**为访问 Unix Socket 给网络网关授予 `CAP_DAC_OVERRIDE`。
+5. **Hard Security Gate Before Shell / Network Tools**：一期在 Pi 仅开放受控 `/workspace` 文本读写时允许同容器运行；**二期一旦开放 `bash`、浏览器、MCP 或外部 HTTP 工具，必须先完成「控制面容器 vs 执行沙箱容器」物理拆分**，确保执行沙箱永远接触不到 `DEEPSEEK_API_KEY`、`dao.db`、会话密钥与第三方原始凭证。
 
-### 1.2 系统分层架构图
+---
+
+## 2. 总体分层拓扑（Phase 1 落地态 + Phase 2 演进边界）
 
 ```mermaid
 flowchart TD
-    subgraph Client["交互与审批终端层"]
-        PWA["响应式 PWA (桌面/手机 + WebAuthn + Web Push)"]
-        IM["IM 长连接渠道 (钉钉 Stream / 飞书 / Telegram)"]
+    subgraph L1["L1 · 客户端层（全瘦客户端 · 单会话时间线）"]
+        WEB["Web SPA (React 19 · 分页 + 增量 SSE + Outbox)"]
+        DESK["Desktop 瘦客户端 (Electron · 可配置私网地址 · 沙箱渲染)"]
+        MOB["[Phase 2] 移动端 iOS / Android / 鸿蒙 (Bearer + Push)"]
     end
 
-    subgraph Ingress["零信任接入边界 (默认无公网 Web 暴露)"]
-        SOCK["Unix Socket 0600 / 127.0.0.1:5370"]
-        MESH["Tailscale / Headscale Sidecar 或企业 OIDC 网关"]
+    subgraph L2["L2 · 零信任自建私网层（无公网 Web 端口）"]
+        HS["Headscale 控制/中继 (TLS-ALPN-01 或 反代/自签证书模式)"]
+        GW["userspace tailscaled 网关 (cap_drop: ALL · 无 CAP_DAC_OVERRIDE · 仅挂 socket 卷)"]
+        SOCK["Unix Socket 0660 (共享 GID · 仅透传受控身份头)"]
     end
 
-    subgraph Control["dao 控制平面 (Node.js + TypeScript + SQLite WAL)"]
-        TL["Main Timeline Coordinator (单会话编排与串行 Lane)"]
-        MEM["Memory & Archive (Markdown + Pre-Compaction Flush + FTS5)"]
-        SCHED["Scheduler (确定性 Cheap Gate 前置门)"]
-        SENTINEL["Sentinel Policy & Approval Broker (allow / ask / deny)"]
-        VAULT["Sealed Vault & Out-of-Band Credential Proxy"]
-        AUDIT["Audit Store (SQLite WAL 脱敏审计轨迹)"]
+    subgraph L3["L3 · Dao 控制平面 (Node.js 24 + Fastify + SQLite WAL)"]
+        AUTH["鉴权与限流 (Cookie/Bearer · 短期配对码 · 单设备吊销 · DAO_OWNER_LOGIN)"]
+        LANE["单会话串行队列 (看门狗 · 审批 TTL · 幂等表 · 优雅停机)"]
+        SSE["增量事件流 (job.delta / Last-Event-ID / 连接上限)"]
+        SENT["Sentinel 审批门禁 (通用 ActionRequest · actionHash 绑定 · 审计)"]
+        DB["SQLite WAL + user_version 迁移 (jobs / approvals / artifacts / sessions / idempotency_keys / audit_events)"]
+        MEM["记忆与压缩引擎 (上下文水位监控 · 压缩前强刷 · MEMORY.md + FTS5)"]
     end
 
-    subgraph Exec["执行平面 (可插拔隔离运行时)"]
-        RELAY["Stdio Relay (偏移缓存 / 重启热续接)"]
-        SUB["Isolated JobRun Workers (独立 Sub-Run 上下文)"]
-        SBX["OCI Container / Local 受限沙箱"]
-        TOOLS["MCP Tools / Playwright 浏览器 / 受限 CLI"]
+    subgraph L4["L4 · 执行平面 (Phase 1 进程内适配 → Phase 2 物理沙箱容器拆分)"]
+        ADAPT["ExecutorAdapter 抽象层 (脱敏日志 · 受控退避重试 · Checkpoint 防脑裂)"]
+        PI["PiAdapter (Phase 1 默认 · DeepSeek · 受控工作区 O_NOFOLLOW)"]
+        DSH["[Phase 2] DSHAdapter (deepseek-harness)"]
+        WS["受控工作区 /workspace (禁隐藏/软硬链 · ctimeMs 二次核验)"]
     end
 
-    EXT["外部服务与 LLM API"]
+    subgraph L5["L5 · 外部服务与 Phase 2 边界代理"]
+        VAULT["[Phase 2] Sealed Vault & LLM/Egress Proxy (虚拟句柄替换 + 双向擦除)"]
+        LLM["DeepSeek / 兼容 LLM API"]
+        PUSH["[Phase 2] 通知通道 (APNs / FCM / 鸿蒙 Push / 钉钉 Stream)"]
+    end
 
-    PWA --> MESH
-    MESH --> SOCK
-    IM <--> TL
-    SOCK --> TL
-    SOCK --> SENTINEL
-    TL --> MEM
-    SCHED --> SUB
-    TL --> SUB
-    SUB --> RELAY
-    RELAY --> SBX
-    SBX --> TOOLS
-    TOOLS --> SENTINEL
-    SENTINEL --> AUDIT
-    SENTINEL --> VAULT
-    VAULT --> EXT
+    WEB --> HS
+    DESK --> HS
+    MOB -.-> HS
+    HS --> GW
+    GW --> SOCK
+    SOCK --> AUTH
+    AUTH --> LANE
+    LANE --> DB
+    LANE --> SSE
+    LANE --> MEM
+    LANE --> ADAPT
+    ADAPT --> PI
+    ADAPT -.-> DSH
+    PI --> SENT
+    SENT --> LANE
+    SENT --> DB
+    PI --> WS
+    PI --> LLM
+    LANE -.-> PUSH
+    SENT -.-> VAULT
+    VAULT -.-> LLM
 ```
 
 ---
 
-## 2. 单会话交互与分层记忆架构（攻克“单会话无限膨胀”悖论）
+## 3. 健壮性设计（彻底消除 P0 写放大、死锁与上下文崩溃）
 
-### 2.1 单主时间线的 5 类高信噪比节点
-主会话之所以不会变成杂乱无章的控制台日志，是因为时间线表严格限制为结构化事件类型：
+### 3.1 SQLite Schema v1 与版本迁移（告别单大 JSON Blob）
 
-| 事件类型 | 作用 | 是否常驻主模型滑窗 |
+移除 `PRAGMA locking_mode=EXCLUSIVE`（改用标准 `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`，保证支持 `sqlite3 .backup` / Litestream 在线热备），引入 `PRAGMA user_version` 顺序迁移器，拆分为 **6 张核心表**：
+
+| 表名 | 核心字段 | 设计目的 |
 | --- | --- | --- |
-| `UserMessage` | 用户输入的指令、追问或附件引用 | 是（最近窗口） |
-| `AgentReply` | 主智能体的即时回答、澄清或任务派发回执 | 是（最近窗口） |
-| `JobCard` | 后台异步任务的实时折叠进度卡（状态、步骤计数、耗时、Abort 按钮） | 仅保留状态与标题 |
-| `ApprovalCard` | Sentinel 挂起产生的交互式审批卡（风险等级、精确参数 diff、授权范围、批准/拒绝） | 仅保留决策结果 |
-| `DoneCard` | 后台任务完成后的结构化交付摘要（结论 ≤1KB、产物链接、验证证据、后续建议） | 是（摘要文本） |
-| `CompactionDivider` | 上下文滚动压缩锚点，点击可回溯历史原文 | 替换更早历史 |
+| `meta` | `key TEXT PRIMARY KEY, value TEXT` | 持久化不可变的 `instance_id`、`session_secret`（与配对码完全解耦） |
+| `pairing_codes` | `code_hash PRIMARY KEY, expires_at, used_at, revoked_at` | 支持短期一次性/可轮换配对码，替代永久静态密钥文件 |
+| `sessions` | `id PRIMARY KEY, auth_type ('cookie'\|'bearer'), device_name, created_at, last_seen_at, expires_at, revoked_at` | 支持单设备吊销与后续原生移动端 Bearer 鉴权 |
+| `jobs` | `seq INTEGER PRIMARY KEY AUTOINCREMENT, id UNIQUE, prompt, status, output, error, executor, created_at, updated_at` | 不再内联 2 MiB 预览；按 `seq` 支持高效游标分页 |
+| `approvals` | `id PRIMARY KEY, job_id, kind, title, summary, target, action_hash, artifact_id, decision, created_at, decided_at, expires_at` | 通用审批记录，仅存短摘要与 `action_hash`，大内容通过 `artifact_id` 关联 |
+| `artifacts` | `id PRIMARY KEY, job_id, mime_type, byte_size, sha256, content BLOB/TEXT, created_at` | 存放完整文件写入预览、Diff 与产出物，前端展开时按 `GET /api/artifacts/:id` 懒加载 |
+| `idempotency_keys` | `scope_key PRIMARY KEY, request_hash, status_code, response_json, expires_at` | 统一覆盖 `POST /jobs`、`POST /approvals/:id`、`POST /jobs/:id/cancel`，15 分钟内重复重试原样回放 |
+| `audit_events` | `id INTEGER PRIMARY KEY AUTOINCREMENT, actor, event_type, job_id, approval_id, detail_json, created_at` | 仅追加的脱敏审计轨迹（配对、吊销、审批决议、越界拦截、超时中止） |
 
-### 2.2 主对话快车道 vs 后台 `JobRun` Sub-Run 隔离
-- **Main Serial Lane（快车道）**：单用户严格串行执行，负责轻问答、查阅记忆、拆分意图、回答任务状态以及**决定是否派发后台任务**，保证响应迅速且无状态竞态。
-- **Background `JobRun`（隔离慢车道）**：凡涉及多步网页调研、文件读写、命令执行、MCP 批量调用或定时任务，一律派发为独立的 `JobRun`：
-  - 每个 `JobRun` 拥有独立的提示词上下文、独立的工作目录 `workspaces/<job_id>/` 与独立的工具调用日志表 `job_events`；
-  - 动辄上百 KB 的网页 HTML、命令输出、报错堆栈**只写入 `job_events` 与内容寻址产物表**，绝不进入主时间线上下文；
-  - 任务结束时，强制收敛为一份结构化 `DoneCard`（≤1KB 结论 + 产物 ID）回写主时间线。
+### 3.2 增量同步与防断线风暴协议
 
-### 2.3 三层透明记忆体系（零向量数据库依赖）
-借鉴 Letta 的分层记忆与 Dreamshift / `zhi` 的实战经验，默认仅用**明文 Markdown + SQLite FTS5**即可完成可靠长期记忆：
+彻底修复原方案「每 120ms 写整条 Job + 双倍全量快照 + `writableNeedDrain` 直接杀流」的三重放大缺陷：
 
-1. **Tier 1 — Core Memory Blocks（核心常驻块，≤4KB）**
-   - 存放用户画像、语言偏好、工作目录、安全红线与活跃项目索引（`~/.dao/memory/MEMORY.md`），每次主对话回合按预算注入。
-2. **Tier 2 — Pre-Compaction Flush & Rolling Summary（压缩前强刷与滚动摘要）**
-   - 当主会话或长 `JobRun` 的上下文使用率达到水位线（如 75%），在执行滑窗截断**之前**强制运行一轮提取任务，将尚未落盘的用户偏好、明确决策、踩坑结论写入 Tier 3，随后生成折叠摘要节点。
-3. **Tier 3 — Plain Markdown Memory + SQLite FTS5 档案**
-   - 长期记忆落盘为人类可读、Git 可管理的 `~/.dao/memory/<slug>.md`（Frontmatter 含 `type: user | feedback | project | reference`、`updated`、`source`），写入前强制经过 **Secret 扫描器**（拦截 API Key、私钥、明文密码）；删除操作进入 `.trash/` 保留 180 天可撤销。
-   - 历史时间线、任务摘要与记忆全文同步索引进 **SQLite FTS5**（复用 `zhi` 验证的 CJK 中文分词策略），通过 `memory_search` 与 `history_search` 工具按需召回。
+1. **分页初始化 + 无重复拉取**：
+   - 前端首次加载或状态失步时调 `GET /api/jobs?limit=30`（仅返回最近 30 条轻量任务与审批摘要，不含大体积 `artifact.content`），向上滚动按 `?before=<seq>&limit=30` 翻页；
+   - 随后建立 `GET /api/events?after=<lastEventId>`（或携带 `Last-Event-ID` 头），**服务端建连不再重发全量历史 Snapshot**，只发送 `event: ready` 与 `after` 之后的增量事件（若游标过旧超出内存环缓冲，下发 `event: resync` 提示客户端按分页重新同步）。
+2. **细粒度增量 SSE 事件**：
+   - `event: job.created` — 新任务入队；
+   - `event: job.delta` — 仅发送本 120ms 窗口内新增的 `delta` 文本片段（几十到几百字节），而不是重发整个 `output` 与全部审批预览；数据库只在状态切换、审批挂起、定时低频检查点（如每 2 秒）和回合结束时持久化 `output`，写入量下降两个数量级；
+   - `event: job.status` — 状态流转（`queued -> running -> waiting -> completed/failed/cancelled`）；
+   - `event: approval.created` / `event: approval.decided` — 审批卡创建与决议同步（仅含摘要与 `artifactId`）；
+   - `event: ping` — 每 20 秒心跳。
+3. **连接治理与背压保护**：
+   - 每个 `session` 限制最大并发 SSE 连接数（默认 5 条，超出时淘汰最旧连接），防止多标签页泄漏；
+   - 遇到 `stream.writableNeedDrain` 时允许短暂等待 `drain`（上限 5 秒）并折叠连续 `job.delta`，仅在持续不可写超时后再断开，避免移动网络轻微抖动触发重连风暴。
+
+### 3.3 单车道队列看门狗、重试与防脑裂机制
+
+| 故障场景 | 一期确定性保护策略 |
+| --- | --- |
+| **上游推理 TCP 半开 / 卡死** | **Silence Watchdog**：任务处于 `running` 态时监控最后一次收到流式事件的时间 `lastActivityAt`；超过 **90 秒**无进展自动触发 `AbortController` 并标记失败（进入 `waiting` 等待人类审批时暂停计时）。 |
+| **审批单无人理会长期占位** | **Approval TTL**：每条审批默认有效期 **24 小时**（可配置），超时自动转为 `expired`（等效拒绝），释放单车道队列避免永久死锁。 |
+| **容器/进程收到 `SIGTERM`** | 优雅停机给当前 `abort()` 最多 **5 秒**收尾窗口；超时强制标记任务中断、刷盘退出，防止 Docker 10 秒 `SIGKILL` 破坏文件。 |
+| **DeepSeek 偶发 429 / 502 / 503** | 在 `PiAdapter` 开启有界指数退避重试（最多 3 次，2s / 5s / 10s），**仅限纯模型推理网络错误**，绝不对已执行的写文件/外部工具重放。 |
+| **工具已写盘、随后总结失败（脑裂）** | 每次批准的副作用工具执行成功后，立即把该工具结果检查点写入 `sessions/checkpoint.jsonl` 并追加一条工作区变更摘要进 `jobs` / 记忆提示；即使后续总结报错，下一轮仍知晓工作区已被修改，不会失忆覆盖。 |
+| **排障黑盒** | 对 UI 仍返回脱敏中文提示（绝不透出上游 Body/API Key/宿主机路径），同时向服务端 `stderr` 输出结构化脱敏诊断日志（`jobId`、错误类别 `auth|rate_limit|context_overflow|timeout|network|tool`、HTTP 状态码、耗时）。 |
+| **单会话上下文无限膨胀** | 在 `PiAdapter` 监控会话 token 估算/文件体积水位（默认达上下文窗口 75% 触发）：先运行一次受控**压缩前记忆强刷（Pre-Compaction Flush）**将关键事实写入 `memory/MEMORY.md`（≤4KB，经密钥正则扫描），再归档旧历史并生成滚动摘要开启新段，保证几周长聊不撞窗。 |
 
 ---
 
-## 3. 后台执行器（Executor）与高可靠生命周期设计
+## 4. 可扩展性设计（平滑支撑 DSH、类 Muse 工具、多端与企业版）
 
-### 3.1 可插拔执行驱动（`ExecutorDriver`）
-| 驱动类型 | 适用场景 | 隔离措施 |
-| --- | --- | --- |
-| **`ContainerExecutor`**（服务器与企业默认） | 7×24 云端/内网自部署、处理不可信外部网页/邮件 | Rootless Docker/OCI；`--cap-drop=ALL`、`--security-opt=no-new-privileges`；只读根文件系统 + 仅挂载 `workspaces/<job_id>/`；CPU/内存/超时硬上限；**禁用直连公网，唯一出口指向宿主机 Sentinel Egress Proxy** |
-| **`LocalProcessExecutor`**（个人本机开发模式） | macOS / Linux 零 Docker 快速体验 | 受限工作目录子进程；严格清洗环境变量（`cleanEnv` 剔除内部 Socket 与所有密钥）；搭配内核级本地调用进程校验防止伪造人类请求 |
+### 4.1 通用执行器与审批协议（`packages/shared/protocol.ts`）
 
-### 3.2 多模型引擎无锁定抽象（`ModelEngine`）
-通过统一接口屏蔽底层差异，支持按任务类型路由与额度耗尽自动降级：
-- **Native API Tool-Loop**（Anthropic / OpenAI 兼容 / 本地 Ollama）：控制粒度最细，每次 Tool Call 均在主进程内同步经过 Sentinel 拦截，适合 Phase 1 核心闭环。
-- **CLI Engine Adapter**（Claude Code / Codex 后台进程模式，Phase 2 扩展）：跨引擎切换遵循 `zhi` 的归一化红线——剥离不可伪造的私有 `thinking` 签名，外来工具调用降级为文本叙述，防止历史回放报错。
+解除对 `Pi` 和 `write/edit` 的硬编码耦合：
 
-### 3.3 `JobRun` 状态机与重启自愈
+```ts
+// 通用动作请求（Phase 1 仅启用 file.write / file.edit，Phase 2 扩展其余类型）
+export type ActionKind = 'file.write' | 'file.edit' | 'shell.exec' | 'http.request' | 'mcp.call' | 'browser.action'
 
-```text
-queued ──► preparing ──► running ◄──► waiting_approval (挂载审批单，无超时崩溃)
-                           │  ▲
-                           ▼  │ (continue / answer)
-                       judging_stop
-                           │
-             ┌─────────────┼─────────────┐
-             ▼             ▼             ▼
-         completed       failed       cancelled
+export interface ActionRequest {
+  kind: ActionKind
+  title: string              // 如 "写入文件 notes/today.md"
+  target: string             // 文件路径 / 域名 / 命令主体
+  summary: string            // ≤512B 人类可读摘要（或 diff 概览）
+  artifactContent?: string   // 完整内容，存入 artifacts 表，不内联到时间线
+  actionHash: string         // canonical JSON + content 的 SHA-256，审批提交时强校验
+}
+
+export interface ExecutorAdapter {
+  readonly id: 'pi' | 'dsh'
+  readonly displayName: string
+  run(input: ExecutorRunInput, hooks: ExecutorHooks): Promise<ExecutorRunResult>
+}
 ```
 
-- **Relay 热续接（Phase 2 强化）**：对长时运行的 CLI 子进程，通过独立 `relay` 进程持有 stdin/stdout 与字节偏移缓存（上限 64MB）及 `0600` Unix Socket；控制面服务升级重启时仅断开 attach，子进程与正在执行的工具调用不中断，重启后按 offset 无缝重连。
-- **静默看门狗（Silence Watchdog）**：独立追踪 `aliveAt`（输出文本/工具进展事件），区分准备期与引擎执行期；无进展超过阈值（默认文本态 30m / 工具打开态 180m）安全中止并进入结构化故障策略（`quota` 切备用引擎并在 `resetsAt` 唤醒切回；`transient` 退避重试；`session` 原地重建；`auth/request` 直接告警不死循环）。
-- **回合后置仲裁器（Stop-Judge）**：当任务因非高风险原因停顿时，调用轻量模型判定 `continue | answer | escalate`；任何结构解析异常一律 Fail-Safe 为 `escalate`，且严禁代签审批单。
-- **定时任务 Cheap Gate**：周期巡检先运行确定性脚本（如 HTTP ETag、RSS 哈希、Git HEAD diff），无变化直接标记 `skipped`，**零大模型 Token 消耗**。
+- **Phase 1**：实现 `PiAdapter`（默认内置），前端审批卡按 `kind` 渲染通用布局，展开完整内容时懒加载 `GET /api/artifacts/:id`。
+- **Phase 2**：新增 `DSHAdapter` 挂载同一接口（跨执行器切换时剥离私有 `thinking` 签名，保持时间线与记忆无缝续接），无需改动队列、数据库或前端核心组件。
 
----
+### 4.2 多端（Desktop / iOS / Android / 鸿蒙）与通知演进契约
 
-## 4. 网络连接与断线韧性方案
-
-核心理念：**不做自研 VPN 客户端与原生多端壳**，用最薄的契约对接最成熟的零信任网络基础设施。
-
-### 4.1 控制面监听契约
-- 默认仅绑定 `127.0.0.1:5370` 或 `/run/dao/http.sock`（权限 `0600`）；
-- 强制校验 `Host`、`Origin` 与自定义请求头 `X-Dao-Client`，阻断浏览器跨站请求（CSRF / DNS Rebinding）；
-- 在 Unix Socket 反代模式下，严格丢弃客户端自行传入的 `X-Forwarded-User`、`Tailscale-*` 等身份头，仅信任受控代理写入的身份。
-
-### 4.2 三种标准部署接入 Profile
-| Profile | 适用对象 | 接入与认证机制 | 公网 Web 端口 |
-| --- | --- | --- | --- |
-| **Profile A — Localhost** | 个人本机使用 | `127.0.0.1:5370` + 内核调用者进程校验（区分本人浏览器 vs Agent Shell） | 无 |
-| **Profile B — Private Mesh Sidecar** | 个人 VPS / 家庭服务器（推荐） | `docker-compose.mesh.yml` 搭配标准 Tailscale 或自建 Headscale Sidecar，`tailscale serve` 转发至 Unix Socket；手机用标准 Tailscale App + PWA | 无 |
-| **Profile C — Enterprise Zero-Trust** | 企业内网与合规团队 | 通过 Unix Socket / mTLS 挂载企业现有 Cloudflare Access / Pomerium / Nginx + OIDC 网关；搭配 **钉钉 Stream / 飞书长连接 / 企业微信 / Slack** 零入站端口通道 | 无 |
-
-> **零公网双向审批通道**：依托钉钉 Stream（或飞书/Telegram 长连接），`dao` 只发起出站长连接，即可在手机 IM 上下达任务、接收任务进度与点击审批卡片，**无需开放任何防火墙入站端口或申请公网域名证书**。
-
-### 4.3 弱网韧性三件套
-1. **服务端幂等（`Idempotency-Key`）**：所有变更型写接口强制支持幂等键，按 `user + method + path + key` 在 SQLite 中缓存 15 分钟响应并比对请求体 SHA-256（同 Key 不同参数返回 `422`），彻底防止弱网重试导致任务重复执行。
-2. **客户端离线发件箱（`Outbox`）**：PWA 将未确认送达的消息持久化在 `localStorage/IndexedDB`，断网重连后携带原 `Idempotency-Key` 自动重放，界面清晰区分“待发送 / 已送达”。
-3. **直通心跳 SSE + Web Push**：事件流禁缓冲直通，每 20 秒推送心跳注释，支持 `Last-Event-ID` 断点补齐历史事件；标签页关闭时通过 RFC 8291 端到端加密的 Web Push（或 IM 通道）送达需要人工处理的审批提醒。
-
----
-
-## 5. 零信任安全架构（Sentinel Gate + Sealed Vault）
-
-### 5.1 审批与凭证代理注入时序图
-
-```mermaid
-sequenceDiagram
-    participant Agent as "Sub-Run Agent (沙箱)"
-    participant Proxy as "Sentinel Gate & Policy"
-    participant Human as "人类操作者 (PWA / 钉钉)"
-    participant Vault as "Sealed Vault (宿主机)"
-    participant Ext as "外部 API / 目标站点"
-
-    Agent->>Proxy: "调用工具/出网 (携带虚拟句柄 credential://github/default)"
-    Proxy->>Proxy: "确定性策略求值 (风险分级 / 域名白名单 / 参数校验)"
-    alt "命中 allow (只读低风险)"
-        Proxy->>Vault: "读取受限凭证或短时 Token"
-        Vault->>Ext: "在出境边界替换注入真实 Authorization"
-        Ext-->>Proxy: "返回响应 (脱敏剥离潜在密钥回显)"
-        Proxy-->>Agent: "返回安全结果"
-    else "命中 ask (外发写入 / 高危命令 / 非白名单出站)"
-        Proxy->>Proxy: "冻结 JobRun 并生成带 rev 哈希的 ApprovalCard"
-        Proxy-->>Human: "带外推送审批卡片 (展示精确动作与影响面)"
-        Human->>Proxy: "人类在场确认 (WebAuthn Passkey 生物验证 + rev 校验)"
-        Proxy->>Vault: "签发单次/限时执行租约"
-        Vault->>Ext: "仅在边界注入真实凭证并执行"
-        Ext-->>Proxy: "返回结果"
-        Proxy->>Proxy: "写入不可篡改 audit_events 审计轨迹"
-        Proxy-->>Agent: "解冻 JobRun 并返回执行结果"
-    else "命中 deny (硬红线 / 越权)"
-        Proxy-->>Agent: "硬拒绝并记录安全告警审计"
-    end
-```
-
-### 5.2 五层纵深防御明细
-1. **带外凭证代理（Surrogate Handle 机制）**
-   - 配置给 Agent 的永远是逻辑引用名（如 `credential://github/work`、`credential://dingtalk/bot`），真实密钥加密保存在宿主机 `Sealed Vault`（macOS Keychain / Linux AES-256-GCM 加密文件或 root 只读 `/etc/dao/secrets`）。
-   - 宿主机代理在请求离开边界瞬间完成替换注入，并对响应体与工具日志执行 **Secret Scrubber** 双向擦除，即使遭遇 Prompt Injection 诱骗模型打印环境变量或回显 Header，也拿不到明文凭证。
-2. **确定性策略引擎（`allow | ask | deny`）**
-   - 不依赖“让另一个 LLM 判断是否安全”作为唯一防线，而是以确定性规则表为第一道硬闸：
-     - 文件操作越出 `workspace/`、命中敏感路径（`~/.ssh`, `~/.aws`, `.env`）→ `deny` / `ask`；
-     - 出站 HTTP 域名不在任务白名单、方法为非幂等写操作（`POST/PUT/DELETE`）→ `ask`；
-     - Shell 命令命中破坏性或提权模式 → `deny` / `ask`；
-     - 金额、外发邮件/消息、代码推送到主分支 → 强制 `ask`（且个人配置不得弱于企业 `org-policy.json`）。
-3. **同机进程防伪（Local Caller Kernel Check）**
-   - 本机单用户模式下，控制面对每个 `127.0.0.1` TCP 连接反查内核对端进程（Linux `/proc` + `cgroup` / `SO_PEERCRED`；macOS `lsof` + 进程树与环境变量）。
-   - 凡是由 `dao` 派生的进程、受控浏览器或**查询失败/超时（Fail-Closed）**的请求，一律降级为 `agent` 角色，对所有审批决议、策略修改、密钥管理接口直接返回 `403`。
-4. **生物识别在场确认、`rev` 防偷梁换柱与 Live Accesses 急停**
-   - 高风险审批支持 **WebAuthn Passkey（`userVerification: "required"`）** 绑定设备生物识别；
-   - 每条审批单包含参数规范化后的哈希版本 `rev`，若 Agent 修改了执行参数或目标 URL，旧审批立即作废并需重新确认；
-   - 提供独立的 **Live Accesses 面板**：集中展示当前所有生效中的临时授权租约（已放行域名、已解封连接器、剩余有效期），支持**一键立即吊销（End Now）**。
-5. **高敏站点痕迹擦除与 OAuth 回调隔离**
-   - 受控浏览器（Playwright）内置高敏域名列表（云控制台、支付后台、密码库、管理面），任务结束或空闲 30 分钟自动清空 Cookie / LocalStorage / SessionStorage；
-   - 第三方 OAuth 登录回调绑定单次 15 分钟 `HttpOnly/SameSite=Lax` Cookie，防跨浏览器账号劫持。
-
----
-
-## 6. 个人版 → 企业版平滑演进模型（Single-Cell to Multi-Cell Fleet）
-
-`dao` 坚决不在核心运行时中揉入复杂的“多人共用一个群聊/多 Bot 权责网”，而是采用更清晰、故障隔离更彻底的 **Cell 架构**：
-
-| 维度 | 个人自部署版（Single-Cell） | 企业自部署版（Multi-Cell Fleet） |
+| 维度 | Phase 1 实现（Web + Desktop 瘦客户端） | Phase 2 扩展（iOS / Android / 鸿蒙） |
 | --- | --- | --- |
-| **运行拓扑** | 1 个 `dao` 进程 + 1 个 SQLite WAL + 1 组可选沙箱容器 | 每位员工或自动化岗位 1 个独立 Single-Agent Cell（独立容器/Linux UID、独立 SQLite、独立记忆与凭证域） |
-| **策略控制** | 用户自定义 `policy.json` | 叠加企业管理员下发的**只读强制层 `org-policy.json`**（子 Cell 只能收紧不能放宽，例如全局禁止某类出网或强制人工审批） |
-| **身份认证** | 本机内核校验 / Tailscale 私有身份 | 企业 OIDC / SSO（通过外置网关或反向代理注入身份） |
-| **审批入口** | 响应式 PWA + 个人 Telegram / 钉钉 | PWA + 钉钉 Stream / 飞书 / 企业微信（按组织架构路由至对应负责人） |
-| **可观测与合规** | 本地 `audit_events` 回放面板 | 各 Cell 审计日志、Token 成本与审批记录只读汇聚导出至企业 SIEM / 日志平台 |
+| **客户端形态** | Web SPA + Electron 私网瘦客户端（首次启动配置自建私网 URL，本地开发地址仅作为菜单切换项；修复 `onBeforeRequest` 放行 `data:` URL） | 原生壳 / 鸿蒙 ArkTS 瘦客户端，直接消费同一套 REST + SSE + `artifacts` 协议 |
+| **认证机制** | 鉴权中间件同时支持 `Cookie (dao_session)` 与 `Authorization: Bearer <token>`（统一查 `sessions` 表并支持按设备吊销） | 移动端安全存储（Keychain / Keystore / HUKS）持有设备级 Bearer Token + 生物识别本地解锁 |
+| **后台唤醒通知** | 控制面预留 `NotificationSink` 事件钩子接口（任务完成 / 新审批卡挂起时触发） | 挂载 APNs / FCM / 鸿蒙 Push Kit / 钉钉 Stream / 飞书机器人，手机切后台也能秒级收到审批提醒 |
+| **企业 Multi-Cell** | 支持环境变量 `DAO_OWNER_LOGIN`（默认 `owner@dao.invalid`）及可选只读策略文件 `DAO_ORG_POLICY_PATH` | 一人一容器一 SQLite（独立故障域），企业只读策略只能收紧不能放宽 |
+
+---
+
+## 5. 零信任安全设计（Phase 1 基线 + Phase 2 物理沙箱门禁）
+
+### 5.1 容器与私网边界加固（修复所有 P1 漂移）
+
+1. **消除 `CAP_DAC_OVERRIDE`**：
+   - 在 `Dockerfile` 中创建固定共享组（如 `gid 1001`, `dao-sock`），将 `node` 用户加入该组；
+   - `dao` 监听 Unix Socket 后设置 `chmod 0660` 与属组 `dao-sock`；
+   - `deploy/mesh/compose.yaml` 中 `gateway` 容器通过 `group_add: ["1001"]` 获得访问该 Socket 的最小权限，**彻底删除 `cap_add: [DAC_OVERRIDE]`**。
+2. **补齐全栈容器加固**：
+   - [deploy/mesh/compose.yaml](../deploy/mesh/compose.yaml) 中的 `dao` 服务与根目录 `compose.yaml` 对齐：`read_only: true`、`tmpfs: [/tmp]`、`cap_drop: [ALL]`、`security_opt: [no-new-privileges:true]`；
+   - `headscale` 服务同样补齐 `cap_drop: [ALL]` 与 `security_opt: [no-new-privileges:true]`。
+3. **国内云主机友好的 Headscale TLS 双模式**：
+   - 模式 A（默认）：直连公网 443 + `TLS-ALPN-01` 自动签发；
+   - 模式 B（国内无 443 / 已有反代）：支持通过环境变量切换为内部监听 + 前置 Nginx/Caddy 或自有证书（`HEADSCALE_TLS_CERT_PATH` / `KEY_PATH`），避免因国内备案或端口限制卡死部署。
+4. **私网 HTTPS 与无侵入入网演进**：
+   - 一期私网在 `mesh.sh` 中优先支持 HTTPS（或内网 CA 证书）并在 Desktop 中保留安全来源校验；对于不愿覆盖系统 Tailscale 账号的桌面用户，二期在 Desktop 瘦客户端内嵌 `tsnet` 用户态代理映射至 `http://127.0.0.1:<随机端口>`，同时解决「不接管系统 Tailscale」与「恢复浏览器 Secure Context（WebAuthn / Web Push / Clipboard）」两个痛点。
+
+### 5.2 配对、会话与审批防篡改
+
+- **三权分立的密钥体系**：
+  - `instance_id`：首次初始化生成的随机 UUID，写入 `meta` 表，永久不变；
+  - `session_secret`：仅驻留服务端 `meta` 表，用于对 session token 做 HMAC-SHA256；
+  - `pairing_code`：通过 CLI / `mesh.sh pair` 生成的**短期一次性配对码（默认 10 分钟有效，用完即焚）**，不再永久暴露固定静态密钥；轮换或吊销配对码不影响已登录设备。
+- **爆破防护**：`POST /api/pair` 内置令牌桶限流（单来源 5 次/分钟，连续失败指数退避并写 `audit_events`）。
+- **审批防偷梁换柱**：前端提交 `POST /api/approvals/:id` 时必须回传 `{ decision, actionHash }`；服务端校验 `actionHash` 一致后才放行，且文件写盘前依旧保留二次 `lstat` + `nlink === 1` + `O_NOFOLLOW` + `ctimeMs` 校验。
+- **本机模式明确边界**：在文档和启动提示中明确声明「本机 `127.0.0.1` 裸跑仅用于开发调试；生产部署必须走容器 + 私网 Socket 隔离」。
+
+### 5.3 Phase 2 硬安全门禁（开放 Shell / Browser / MCP 前必做）
+
+> **铁律**：在完成以下物理拆分前，Phase 1 严禁给 `Pi` 注册 `bash`、任意 HTTP `fetch`、浏览器或外部 MCP 工具。
+
+1. **双容器隔离**：
+   - **`dao-control`（控制面容器）**：持有 `dao.db`、`session_secret`、Sealed Vault（`DEEPSEEK_API_KEY` 与第三方连接器凭证）、Sentinel 策略引擎与对外 API；
+   - **`dao-sandbox`（执行沙箱容器）**：仅挂载 `/workspace`，`--network=none` 或仅连内部受控 Proxy Socket，环境变量与文件系统中**零密钥、零 DB 挂载**。
+2. **带外凭证代理（Surrogate Handle + Secret Scrubber）**：
+   - 沙箱内的模型与工具只见逻辑句柄（如 `credential://github/work`）；所有 LLM 与外部 HTTP 请求经 `dao-control` 代理在出境边界替换注入真实凭证，并对响应体执行双向密钥擦除。
