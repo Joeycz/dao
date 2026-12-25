@@ -163,7 +163,8 @@ export interface ExecutorAdapter {
 
 | 维度 | Phase 1 实现（Web + Desktop 瘦客户端） | Phase 2 扩展（iOS / Android / 鸿蒙） |
 | --- | --- | --- |
-| **客户端形态** | Web SPA + Electron 私网瘦客户端（首次启动配置自建私网 URL，本地开发地址仅作为菜单切换项；修复 `onBeforeRequest` 放行 `data:` URL） | 原生壳 / 鸿蒙 ArkTS 瘦客户端，直接消费同一套 REST + SSE + `artifacts` 协议 |
+| **客户端形态** | Web SPA + Electron 纯私网瘦客户端（首次打开直接进入「云服务部署/连接引导页」，覆盖阿里云/腾讯云/火山引擎/华为云/Docker 指引、AI 代装 Prompt、`dao://connect?...` 一键接入、`/api/health` 探测与页内离线恢复；严格隔离本地引导窗口与远端应用窗口，远端页面零 preload 且不可篡改服务器地址） | 原生壳 / 鸿蒙 ArkTS 瘦客户端 + 可选托管云 Dao Cloud 傻瓜式一键开通，直接消费同一套 `dao://connect`、REST、增量 SSE 与 `artifacts` 协议 |
+| **首次初始化向导** | 统一 3 步状态接力：`1. 部署/连接云服务（Desktop 本地）` → `2. 设备配对（支持 #pair hash 预填，不落 HTTP 日志）` → `3. 模型热配置（POST /api/provider，AES-256-GCM 加密存库、只写不回显、免重启生效，支持 DAO_LOCK_PROVIDER=1 企业锁定）` | 移动端扫码 `dao://connect` 一步完成入网 + 配对 |
 | **认证机制** | 鉴权中间件同时支持 `Cookie (dao_session)` 与 `Authorization: Bearer <token>`（统一查 `sessions` 表并支持按设备吊销） | 移动端安全存储（Keychain / Keystore / HUKS）持有设备级 Bearer Token + 生物识别本地解锁 |
 | **后台唤醒通知** | 控制面预留 `NotificationSink` 事件钩子接口（任务完成 / 新审批卡挂起时触发） | 挂载 APNs / FCM / 鸿蒙 Push Kit / 钉钉 Stream / 飞书机器人，手机切后台也能秒级收到审批提醒 |
 | **企业 Multi-Cell** | 支持环境变量 `DAO_OWNER_LOGIN`（默认 `owner@dao.invalid`）及可选只读策略文件 `DAO_ORG_POLICY_PATH` | 一人一容器一 SQLite（独立故障域），企业只读策略只能收紧不能放宽 |

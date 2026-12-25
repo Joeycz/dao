@@ -19,7 +19,7 @@ async function setup(t: TestContext, respond: (res: ServerResponse, index: numbe
   const workspace = join(dataDir, 'workspace')
   mkdirSync(workspace)
   const db = openDatabase(dataDir)
-  const memory = createMemoryStore(db, dataDir, ['test-key'])
+  const memory = createMemoryStore(db, dataDir, () => ['test-key'])
   const requests: { url?: string; auth?: string; body: string }[] = []
   const logs: Record<string, unknown>[] = []
   const server = createServer(async (req, res) => {

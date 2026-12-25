@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;" />
+  <title>Dao — 连接或部署云端服务</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper: #f9f8f4;
+      --surface: #fffefa;
+      --ink: #222d28;
+      --primary: #233e34;
+      --on-primary: #fffefa;
+      --muted: #666f69;
+      --line: #dedfd7;
+      --tint: #e9efe9;
+      --accent: #457160;
+      --warning: #a24628;
+      --shadow: 0 8px 26px #2034240a, 0 2px 4px #20342405;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft Yahei", sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #181c1b;
+        --surface: #232826;
+        --ink: #ecece4;
+        --primary: #b4d3c4;
+        --on-primary: #1a2a23;
+        --muted: #a5b0aa;
+        --line: #3e4742;
+        --tint: #2a3b34;
+        --accent: #99c5ae;
+        --warning: #f4a381;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      padding: 18px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font: 700 22px Georgia, serif;
+    }
+    .mark {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: var(--primary);
+      color: var(--on-primary);
+      display: grid;
+      place-items: center;
+      font-size: 15px;
+      font-family: "Songti SC", Georgia, serif;
+    }
+    .stepbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      flex-wrap: wrap;
+    }
+    .step {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+    }
+    .step.current {
+      background: var(--primary);
+      color: var(--on-primary);
+      border-color: var(--primary);
+      font-weight: 600;
+    }
+    main {
+      flex: 1;
+      width: min(760px, 92%);
+      margin: 8px auto 34px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    h1 {
+      margin: 0;
+      font: 600 28px/1.35 Georgia, "Songti SC", serif;
+      letter-spacing: .03em;
+    }
+    .lead {
+      margin: 0;
+      font-size: 14.5px;
+      color: var(--muted);
+      line-height: 1.65;
+    }
+    .offline-banner {
+      display: none;
+      background: var(--surface);
+      border: 1px solid var(--warning);
+      border-left: 4px solid var(--warning);
+      border-radius: 12px;
+      padding: 14px 16px;
+      gap: 8px;
+      flex-direction: column;
+    }
+    .offline-banner.show { display: flex; }
+    .offline-banner strong { color: var(--warning); font-size: 14.5px; }
+    .offline-banner p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.6; }
+    .choice-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .choice {
+      text-align: left;
+      background: var(--surface);
+      border: 1.5px solid var(--line);
+      border-radius: 14px;
+      padding: 15px 16px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      box-shadow: var(--shadow);
+      color: inherit;
+      transition: border-color .15s, background .15s;
+    }
+    .choice:hover { border-color: var(--accent); }
+    .choice.active { border-color: var(--primary); background: var(--tint); }
+    .choice strong { font-size: 15px; display: flex; align-items: center; gap: 6px; }
+    .choice span { font-size: 12.8px; color: var(--muted); line-height: 1.5; }
+    .tag {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--tint);
+      color: var(--accent);
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 18px 20px;
+      box-shadow: var(--shadow);
+      display: none;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .panel.show { display: flex; }
+    .providers {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .prov-btn {
+      text-align: left;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--paper);
+      color: inherit;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .prov-btn.active { border-color: var(--primary); background: var(--tint); }
+    .prov-btn.soon { opacity: .68; }
+    .prov-btn b { font-size: 13px; }
+    .prov-btn small { font-size: 11px; color: var(--muted); }
+    .guide-box {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 13px 14px;
+      font-size: 13px;
+      line-height: 1.65;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .guide-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .tab {
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--muted);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .tab.active { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+    pre {
+      margin: 0;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--tint);
+      font: 12.5px/1.6 ui-monospace, Menlo, Consolas, monospace;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .input-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    input[type="text"], input[type="url"] {
+      flex: 1;
+      min-width: 0;
+      height: 44px;
+      padding: 0 14px;
+      border-radius: 11px;
+      border: 1px solid var(--line);
+      background: var(--paper);
+      color: var(--ink);
+      font-size: 14.5px;
+      outline: 0;
+    }
+    input:focus { border-color: var(--accent); }
+    button.btn {
+      height: 40px;
+      padding: 0 14px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 13.5px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    button.btn:hover { background: var(--tint); }
+    button.btn.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--on-primary);
+      font-weight: 600;
+    }
+    button.btn.primary:hover { opacity: .9; }
+    button.btn:disabled { opacity: .5; cursor: default; }
+    .status {
+      font-size: 13px;
+      min-height: 20px;
+      color: var(--warning);
+    }
+    .status.ok { color: var(--accent); }
+    .foot-note {
+      font-size: 12.2px;
+      color: var(--muted);
+      line-height: 1.6;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .link-btn {
+      border: 0;
+      background: none;
+      color: var(--accent);
+      font-size: 12.5px;
+      cursor: pointer;
+      padding: 0;
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="mark">道</span>Dao Desktop</div>
+    <div class="stepbar">
+      <span class="step current">1. 部署/连接云服务</span>
+      <span>›</span>
+      <span class="step">2. 设备配对</span>
+      <span>›</span>
+      <span class="step">3. 配置模型</span>
+    </div>
+  </header>
+
+  <main>
+    <div id="offlineBanner" class="offline-banner">
+      <strong id="offlineTitle">暂时无法连接你的 Dao 云服务</strong>
+      <p id="offlineDetail"></p>
+      <div class="guide-row">
+        <button id="retryBtn" class="btn primary" type="button">立即重试连接</button>
+        <span style="font-size:12px;color:var(--muted)">云端后台任务不受本机断线影响，重连后自动续传。</span>
+      </div>
+    </div>
+
+    <div>
+      <h1>先连上你的私有 Dao 云服务</h1>
+      <p class="lead">Dao 的所有任务执行、长期记忆与工作区都运行在你自己的云端；桌面端、Web 与后续移动端都是零信任私网接入的轻量客户端。</p>
+    </div>
+
+    <div class="choice-grid" role="radiogroup">
+      <button id="pickDeploy" class="choice active" type="button">
+        <strong>部署一台新的私有云服务 <span class="tag">推荐起点</span></strong>
+        <span>支持阿里云、腾讯云、火山引擎、华为云与任意 Linux 主机，也支持一键复制给 AI 代理代装。</span>
+      </button>
+      <button id="pickConnect" class="choice" type="button">
+        <strong>我已有 Dao 云服务，立即接入</strong>
+        <span>粘贴 <code>dao://connect?...</code> 一键连接串或直接输入私网 / 本机服务器地址。</span>
+      </button>
+    </div>
+
+    <!-- Panel A: Deploy Guide -->
+    <section id="deployPanel" class="panel show">
+      <div class="guide-row">
+        <strong style="font-size:14.5px">1. 选择你的云服务商</strong>
+        <span style="font-size:12px;color:var(--muted)">未来托管云与 API 自动建机将直接在此扩展</span>
+      </div>
+      <div id="providerList" class="providers"></div>
+
+      <div id="providerGuide" class="guide-box">
+        <div class="guide-row">
+          <b id="provTitle"></b>
+          <button id="copyConsoleBtn" class="btn" type="button" style="height:30px;font-size:12px">复制控制台地址</button>
+        </div>
+        <div id="provSpec"></div>
+        <div id="provPorts" style="color:var(--muted)"></div>
+        <div id="provNotes" style="color:var(--muted)"></div>
+      </div>
+
+      <div id="cmdSection">
+        <div class="guide-row" style="margin-bottom:8px">
+          <strong style="font-size:14px">2. 在服务器终端执行部署命令</strong>
+          <div class="tabs" id="modeTabs">
+            <button class="tab active" data-mode="mesh-proxy" type="button">国内反代私网 (无 443)</button>
+            <button class="tab" data-mode="mesh-acme" type="button">公网 443 私网直连</button>
+            <button class="tab" data-mode="docker" type="button">Docker 单机体验</button>
+          </div>
+        </div>
+        <div class="input-row" id="domainRow" style="margin-bottom:8px">
+          <input id="domainInput" type="text" value="mesh.example.com" placeholder="你的自建私网域名，如 mesh.example.com" />
+        </div>
+        <pre id="cmdPre"></pre>
+        <div class="guide-row" style="margin-top:10px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button id="copyCmdBtn" class="btn" type="button">复制安装命令</button>
+            <button id="copyPromptBtn" class="btn" type="button">复制「让 AI 帮我部署」提示词</button>
+          </div>
+          <button id="goConnectBtn" class="btn primary" type="button">部署好了，去输入连接串 →</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel B: Connect Existing Server -->
+    <section id="connectPanel" class="panel">
+      <strong style="font-size:14.5px">输入服务器地址或一次性连接串</strong>
+      <p style="margin:0;font-size:13px;color:var(--muted);line-height:1.6">
+        推荐直接粘贴服务端签发的 <code>dao://connect?url=...&amp;code=...</code>（将自动校验连通性并预填配对码），也可手动输入 <code>http://dao.mesh.internal</code> 或自定义域名。
+      </p>
+      <form id="connectForm" style="display:flex;flex-direction:column;gap:10px">
+        <div class="input-row">
+          <input id="serverInput" type="text" required placeholder="dao://connect?url=...&code=... 或 http://dao.mesh.internal" />
+          <button id="connectBtn" class="btn primary" type="submit" style="height:44px">探测并连接</button>
+        </div>
+        <div id="connectStatus" class="status" role="status"></div>
+      </form>
+      <div class="foot-note">
+        <span>还没有部署云端？<button id="backDeployBtn" class="link-btn" type="button">查看国内云部署指引</button></span>
+        <button id="devLocalBtn" class="link-btn" type="button">开发模式：填入本机服务地址 (127.0.0.1:5370)</button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let state = { providers: [], savedOrigin: null, devOrigin: 'http://127.0.0.1:5370', offline: null };
+    let selectedProvider = 'aliyun';
+    let deployMode = 'mesh-proxy';
+
+    const pickDeploy = document.getElementById('pickDeploy');
+    const pickConnect = document.getElementById('pickConnect');
+    const deployPanel = document.getElementById('deployPanel');
+    const connectPanel = document.getElementById('connectPanel');
+    const serverInput = document.getElementById('serverInput');
+    const connectStatus = document.getElementById('connectStatus');
+    const connectBtn = document.getElementById('connectBtn');
+
+    function setTab(which) {
+      const isDeploy = which === 'deploy';
+      pickDeploy.classList.toggle('active', isDeploy);
+      pickConnect.classList.toggle('active', !isDeploy);
+      deployPanel.classList.toggle('show', isDeploy);
+      connectPanel.classList.toggle('show', !isDeploy);
+      if (!isDeploy) serverInput.focus();
+    }
+
+    async function refreshCommand() {
+      const domainRow = document.getElementById('domainRow');
+      domainRow.style.display = deployMode === 'docker' ? 'none' : 'flex';
+      const domain = document.getElementById('domainInput').value || 'mesh.example.com';
+      document.getElementById('cmdPre').textContent = await window.daoSetup.buildCommand(deployMode, domain);
+    }
+
+    function renderProviders() {
+      const box = document.getElementById('providerList');
+      box.innerHTML = '';
+      for (const p of state.providers) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'prov-btn' + (p.id === selectedProvider ? ' active' : '') + (p.comingSoon ? ' soon' : '');
+        btn.innerHTML = '<b>' + p.name + '</b><small>' + p.badge + '</small>';
+        btn.onclick = () => { selectedProvider = p.id; renderProviders(); };
+        box.appendChild(btn);
+      }
+      const cur = state.providers.find(p => p.id === selectedProvider) || state.providers[0];
+      if (!cur) return;
+      document.getElementById('provTitle').textContent = cur.name + ' · ' + cur.badge;
+      document.getElementById('provSpec').textContent = '配置建议：' + cur.spec;
+      document.getElementById('provPorts').textContent = '网络与端口：' + cur.ports;
+      document.getElementById('provNotes').textContent = cur.notes;
+      const consoleBtn = document.getElementById('copyConsoleBtn');
+      consoleBtn.style.display = cur.consoleUrl ? 'inline-flex' : 'none';
+      consoleBtn.onclick = async () => {
+        await window.daoSetup.copyText(cur.consoleUrl);
+        consoleBtn.textContent = '已复制控制台链接';
+        setTimeout(() => { consoleBtn.textContent = '复制控制台地址'; }, 1600);
+      };
+      document.getElementById('cmdSection').style.display = cur.comingSoon ? 'none' : 'block';
+    }
+
+    pickDeploy.onclick = () => setTab('deploy');
+    pickConnect.onclick = () => setTab('connect');
+    document.getElementById('goConnectBtn').onclick = () => setTab('connect');
+    document.getElementById('backDeployBtn').onclick = () => setTab('deploy');
+
+    document.querySelectorAll('#modeTabs .tab').forEach(btn => {
+      btn.onclick = () => {
+        deployMode = btn.dataset.mode;
+        document.querySelectorAll('#modeTabs .tab').forEach(b => b.classList.toggle('active', b === btn));
+        void refreshCommand();
+      };
+    });
+    document.getElementById('domainInput').oninput = () => void refreshCommand();
+
+    document.getElementById('copyCmdBtn').onclick = async () => {
+      const btn = document.getElementById('copyCmdBtn');
+      await window.daoSetup.copyText(document.getElementById('cmdPre').textContent);
+      btn.textContent = '已复制命令';
+      setTimeout(() => { btn.textContent = '复制安装命令'; }, 1600);
+    };
+
+    document.getElementById('copyPromptBtn').onclick = async () => {
+      const cur = state.providers.find(p => p.id === selectedProvider) || state.providers[0];
+      const prompt = await window.daoSetup.buildPrompt(cur ? cur.name : 'Linux', deployMode);
+      await window.daoSetup.copyText(prompt);
+      const btn = document.getElementById('copyPromptBtn');
+      btn.textContent = '已复制 AI 部署提示词';
+      setTimeout(() => { btn.textContent = '复制「让 AI 帮我部署」提示词'; }, 1800);
+    };
+
+    document.getElementById('devLocalBtn').onclick = () => {
+      serverInput.value = state.devOrigin;
+      serverInput.focus();
+    };
+
+    document.getElementById('retryBtn').onclick = async () => {
+      const btn = document.getElementById('retryBtn');
+      btn.disabled = true;
+      btn.textContent = '正在重连…';
+      const res = await window.daoSetup.retrySaved();
+      if (!res.ok) {
+        document.getElementById('offlineDetail').textContent = res.error || '仍无法连接服务器';
+        btn.disabled = false;
+        btn.textContent = '立即重试连接';
+      }
+    };
+
+    document.getElementById('connectForm').onsubmit = async ev => {
+      ev.preventDefault();
+      connectStatus.className = 'status';
+      connectStatus.textContent = '正在探测服务器健康状态…';
+      connectBtn.disabled = true;
+      const res = await window.daoSetup.probeAndConnect(serverInput.value);
+      connectBtn.disabled = false;
+      if (!res.ok) {
+        connectStatus.textContent = res.error || '无法连接服务器';
+      } else {
+        connectStatus.className = 'status ok';
+        connectStatus.textContent = '连通成功，正在打开 Dao…';
+      }
+    };
+
+    window.daoSetup.getState().then(async s => {
+      state = s;
+      if (state.savedOrigin) serverInput.value = state.savedOrigin;
+      if (state.offline) {
+        document.getElementById('offlineBanner').classList.add('show');
+        document.getElementById('offlineTitle').textContent = '暂时无法连接 ' + state.offline.origin;
+        document.getElementById('offlineDetail').textContent = state.offline.reason;
+        setTab('connect');
+      } else if (state.savedOrigin) {
+        setTab('connect');
+      }
+      renderProviders();
+      await refreshCommand();
+    });
+  </script>
+</body>
+</html>

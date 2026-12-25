@@ -39,7 +39,7 @@
 - ✅ **存储与增量同步**：SQLite WAL（支持在线热备）+ `PRAGMA user_version` 迁移 + 8 张规范化表；`/api/jobs` 游标分页 + `/api/artifacts/:id` 预览懒加载 + 增量 SSE（`job.delta` / `Last-Event-ID` / 单会话连接上限 / 温和背压）
 - ✅ **配对与多端鉴权**：永久 `instance_id`、内部 `session_secret` 与短期一次性配对码三权解耦；`/api/pair` 令牌桶限流；Cookie + `Authorization: Bearer` 双鉴权与单设备吊销；`DAO_OWNER_LOGIN` 参数化
 - ✅ **执行器与可靠性**：`ExecutorAdapter` 抽象 + `PiAdapter`（DeepSeek）生产加固：90s 静默看门狗、24h 审批 TTL、5s 优雅停机、有界退避重试、脱敏 stderr 诊断、写盘 Checkpoint 防脑裂、75% 水位 Pre-Compaction Memory Flush（`MEMORY.md` + FTS5）
-- ✅ **零信任私网与瘦客户端**：共享 GID 1001 + `0660` Socket 彻底移除 `CAP_DAC_OVERRIDE`；`deploy/mesh` 全容器加固 + 国内反代模式（`DAO_MESH_TLS=proxy`）；Electron Desktop 纯私网瘦客户端（可配置私网 URL，修复 `data:` 拦截）
+- ✅ **零信任私网与云端引导瘦客户端**：共享 GID 1001 + `0660` Socket 彻底移除 `CAP_DAC_OVERRIDE`；`deploy/mesh` 全容器加固 + 国内反代模式（`DAO_MESH_TLS=proxy`）；Electron Desktop 首屏即进入云服务引导页（阿里云 / 腾讯云 / 火山引擎 / 华为云 / Docker 指引 + AI 代装 Prompt + `dao://connect` 一键接入 + Dao 托管云预留位 + 页内离线恢复）；Web / Desktop 统一 3 步初始化向导，支持页面内加密热配置模型 API Key（免改 `.env` 重启）
 - ✅ **自动化验证**：14 项覆盖安全边界、健壮性与前端端到端的回归测试全部通过
 
 ---

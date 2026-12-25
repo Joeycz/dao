@@ -6,6 +6,7 @@ import type {
   Job,
   JobsPage,
   JobStatus,
+  ProviderStatus,
   SessionInfo,
 } from '../shared/protocol.ts'
 
@@ -24,7 +25,10 @@ export interface ClientState {
   instanceId: string
   executor: string
   model: string
+  baseUrl: string
   configured: boolean
+  providerLocked: boolean
+  keyHint: string | null
   hasMore: boolean
   nextBefore: number | null
   jobs: Job[]
@@ -101,7 +105,10 @@ export function useServer() {
         instanceId: page.instanceId,
         executor: page.executor,
         model: page.model,
+        baseUrl: page.baseUrl,
         configured: page.configured,
+        providerLocked: page.providerLocked,
+        keyHint: page.keyHint,
         hasMore: page.hasMore,
         nextBefore: page.nextBefore,
         jobs: page.jobs,
@@ -294,7 +301,19 @@ export function useServer() {
     }
   }, [])
 
-  return { state, phase, error, setError, post, loadMore, loadingMore, getArtifact, listSessions }
+  const applyProvider = useCallback((p: ProviderStatus) => {
+    setState(current => current ? {
+      ...current,
+      executor: p.executor,
+      model: p.model,
+      baseUrl: p.baseUrl,
+      configured: p.configured,
+      providerLocked: p.locked,
+      keyHint: p.keyHint,
+    } : current)
+  }, [])
+
+  return { state, phase, error, setError, post, loadMore, loadingMore, getArtifact, listSessions, applyProvider }
 }
 
 export type Post = ReturnType<typeof useServer>['post']

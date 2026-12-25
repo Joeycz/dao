@@ -42,11 +42,33 @@ export type JobsPage = {
   instanceId: string
   executor: string
   model: string
+  baseUrl: string
   configured: boolean
+  providerLocked: boolean
+  keyHint: string | null
   lastEventId: number
   hasMore: boolean
   nextBefore: number | null
   jobs: Job[]
+}
+
+export type ProviderStatus = {
+  executor: string
+  baseUrl: string
+  model: string
+  configured: boolean
+  locked: boolean
+  keyHint: string | null
+}
+
+export type HealthStatus = {
+  ok: true
+  service: 'dao'
+  version: string
+  instanceId: string
+  executor: string
+  configured: boolean
+  providerLocked: boolean
 }
 
 export type ArtifactPayload = {

@@ -17,8 +17,10 @@ if (command === 'pair' || command === 'sessions' || command === 'revoke-session'
       const label = process.argv[3] || 'cli-pair'
       const ttlMinutes = Math.max(1, Math.min(1440, Number(process.argv[4] || 10) || 10))
       const issued = auth.issuePairingCode(label, ttlMinutes * 60 * 1000)
+      const connectUrl = `dao://connect?url=${encodeURIComponent(config.origin.origin)}&code=${encodeURIComponent(issued.code)}`
       console.log(issued.code)
       console.error(`一次性配对码（${ttlMinutes} 分钟有效，用完即焚）`)
+      console.error(`桌面端一键连接串：${connectUrl}`)
     } else if (command === 'sessions') {
       const list = auth.listSessions()
       if (!list.length) console.log('当前无活跃设备会话。')
@@ -62,9 +64,11 @@ if (socket) {
 }
 
 console.log(`道 · ${origin.origin} · 实例 ${app.dao.auth.instanceId.slice(0, 8)}`)
-if (!config.apiKey) console.log('尚未配置 DEEPSEEK_API_KEY，配置后重启即可发送。')
+if (!app.dao.provider.get().configured) console.log('尚未配置模型密钥，配对后可直接在页面向导中配置。')
 if (app.dao.auth.bootstrapCode && process.stdout.isTTY) {
+  const connectUrl = `dao://connect?url=${encodeURIComponent(origin.origin)}&code=${encodeURIComponent(app.dao.auth.bootstrapCode)}`
   console.log('首次一次性配对码', app.dao.auth.bootstrapCode)
+  console.log('桌面端一键连接串', connectUrl)
 } else {
   console.log('生成新设备一次性配对码：node packages/server/main.ts pair')
 }

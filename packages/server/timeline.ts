@@ -90,9 +90,10 @@ export function createTimeline(options: {
   executor: ExecutorAdapter
   memory: MemoryStore
   notify: NotificationSink
+  isConfigured: () => boolean
   onEvent: (event: NumberedStreamEvent) => void
 }) {
-  const { db, config, executor, memory, notify, onEvent } = options
+  const { db, config, executor, memory, notify, isConfigured, onEvent } = options
 
   const insertJob = db.prepare(`
     INSERT INTO jobs (id, prompt, status, output, error, executor, created_at, updated_at)
@@ -271,7 +272,7 @@ export function createTimeline(options: {
   }
 
   async function processQueue() {
-    while (!closing && config.apiKey) {
+    while (!closing && isConfigured()) {
       const row = selectNextQueued.get() as unknown as JobRow | undefined
       if (!row) return
       const job = hydrateJob(row)
@@ -437,7 +438,7 @@ export function createTimeline(options: {
       if (existing.prompt !== prompt) throw new RequestError(422, '同一发送标识不能用于不同消息')
       return hydrateJob(existing)
     }
-    if (!config.apiKey) throw new RequestError(503, '请先在服务端设置 DEEPSEEK_API_KEY')
+    if (!isConfigured()) throw new RequestError(503, '请先配置模型 API Key')
     const now = Date.now()
     insertJob.run(id, prompt, 'queued', executor.id, now, now)
     const created = hydrateJob(selectJobById.get(id) as unknown as JobRow)

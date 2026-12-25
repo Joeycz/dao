@@ -42,7 +42,7 @@ function truncateUtf8(text: string, maxBytes: number): string {
   return kept.join('\n')
 }
 
-export function createMemoryStore(db: DatabaseSync, dataDir: string, extraSecrets: string[] = []) {
+export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSecrets: () => string[] = () => []) {
   const memoryDir = join(dataDir, 'memory')
   const trashDir = join(memoryDir, '.trash')
   const corePath = join(memoryDir, 'MEMORY.md')
@@ -51,7 +51,7 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, extraSecret
   mkdirSync(trashDir, { recursive: true, mode: 0o700 })
 
   function indexEntry(slug: string, rawContent: string) {
-    const content = scrubSecrets(rawContent, extraSecrets).trim()
+    const content = scrubSecrets(rawContent, getExtraSecrets()).trim()
     if (!content) return
     const now = Date.now()
     db.prepare(`
@@ -68,7 +68,7 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, extraSecret
   }
 
   function appendCoreMemory(entry: string, slug = 'core') {
-    const safe = scrubSecrets(entry, extraSecrets).trim()
+    const safe = scrubSecrets(entry, getExtraSecrets()).trim()
     if (!safe) return
     const existing = loadCoreMemory()
     const combined = existing ? `${existing}\n${safe}` : safe
@@ -78,7 +78,7 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, extraSecret
   }
 
   function recordWorkspaceCheckpoint(note: string) {
-    const safe = scrubSecrets(note, extraSecrets).trim()
+    const safe = scrubSecrets(note, getExtraSecrets()).trim()
     if (!safe) return
     const existing = existsSync(checkpointPath) ? readFileSync(checkpointPath, 'utf8') : ''
     const next = truncateUtf8((existing ? existing.trimEnd() + '\n' : '') + safe, 2048)

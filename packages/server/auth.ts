@@ -215,6 +215,7 @@ export function createAuthService(db: DatabaseSync, dataDir: string, options: {
 
   return {
     instanceId,
+    sessionSecret,
     bootstrapCode,
     issuePairingCode,
     pair,

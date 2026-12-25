@@ -59,6 +59,7 @@ export function configuration(env: NodeJS.ProcessEnv) {
     origin,
     port,
     ownerLogin,
+    providerLocked: env.DAO_LOCK_PROVIDER === '1' || env.DAO_LOCK_PROVIDER === 'true',
     apiKey: env.DEEPSEEK_API_KEY?.trim() || '',
     model: env.DAO_MODEL || 'deepseek-flash',
     baseUrl: env.DAO_BASE_URL || 'https://api.deepseek.com',

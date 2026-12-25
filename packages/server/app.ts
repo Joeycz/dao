@@ -4,7 +4,7 @@ import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
 import serveStatic from '@fastify/static'
 import { z } from 'zod'
-import type { JobsPage } from '../shared/protocol.ts'
+import type { HealthStatus, JobsPage } from '../shared/protocol.ts'
 import { AuthError, createAuthService, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS } from './auth.ts'
 import type { Config } from './config.ts'
 import { listAuditEvents, openDatabase } from './db.ts'
@@ -12,6 +12,7 @@ import { createPiAdapter } from './executors/pi.ts'
 import type { ExecutorAdapter } from './executors/types.ts'
 import { createMemoryStore } from './memory.ts'
 import { createAuditNotificationSink, type NotificationSink } from './notify.ts'
+import { createProviderStore } from './provider.ts'
 import { createTimeline, RequestError, type NumberedStreamEvent } from './timeline.ts'
 
 const ok = { ok: true }
@@ -41,17 +42,19 @@ export interface CreateAppOptions {
 
 export function createApp(config: Config, options: CreateAppOptions = {}) {
   const app = Fastify({ bodyLimit: 128 * 1024, exposeHeadRoutes: false })
-  const { origin, socket, model, apiKey, dataDir, ownerLogin } = config
+  const { origin, socket, dataDir, ownerLogin } = config
 
   const db = openDatabase(dataDir)
   const auth = createAuthService(db, dataDir, options.rateLimit)
-  const memory = createMemoryStore(db, dataDir, apiKey ? [apiKey] : [])
+  const provider = createProviderStore(db, config, auth.sessionSecret)
+  const memory = createMemoryStore(db, dataDir, () => {
+    const key = provider.get().apiKey
+    return key ? [key] : []
+  })
   const notify = options.notify ?? createAuditNotificationSink(db)
   const executor = options.executor ?? createPiAdapter({
     dataDir,
-    apiKey,
-    baseUrl: config.baseUrl,
-    model: config.model,
+    getProvider: () => provider.get(),
     compactThresholdBytes: config.compactThresholdBytes,
     retryDelaysMs: config.retryDelaysMs,
     orgPolicy: config.orgPolicy,
@@ -156,6 +159,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     executor,
     memory,
     notify,
+    isConfigured: () => provider.get().configured,
     onEvent(event) {
       for (const client of Array.from(clients)) {
         pushToClient(client, event)
@@ -197,6 +201,21 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     if (error instanceof z.ZodError) return reply.code(400).send({ error: '请求参数无效' })
     const code = (error as { statusCode?: number }).statusCode ?? 500
     return reply.code(code).send({ error: code < 500 ? '请求格式无效' : '服务端操作失败' })
+  })
+
+  // Unauthenticated connectivity probe for Desktop / Mobile onboarding (never exposes business data or secrets).
+  app.get('/api/health', async () => {
+    const p = provider.get()
+    const payload: HealthStatus = {
+      ok: true,
+      service: 'dao',
+      version: '0.1.0',
+      instanceId: auth.instanceId,
+      executor: executor.displayName,
+      configured: p.configured,
+      providerLocked: p.locked,
+    }
+    return payload
   })
 
   app.post('/api/pair', async (req, reply) => {
@@ -265,7 +284,60 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         ttlMinutes: z.number().int().min(1).max(60).optional(),
       }).parse(req.body ?? {})
       const issued = auth.issuePairingCode(body.label ?? 'web-invite', (body.ttlMinutes ?? 10) * 60 * 1000)
-      return issued
+      const connectUrl = `dao://connect?url=${encodeURIComponent(origin.origin)}&code=${encodeURIComponent(issued.code)}`
+      return { ...issued, connectUrl }
+    })
+
+    api.get('/provider', async () => provider.status(executor.displayName))
+
+    api.post('/provider', async req => {
+      const session = reqSessions.get(req)!
+      const body = z.object({
+        baseUrl: z.string().trim().url(),
+        model: z.string().trim().min(1).max(128),
+        apiKey: z.string().trim().max(512).optional(),
+        testConnection: z.boolean().optional(),
+      }).parse(req.body)
+
+      if (provider.get().locked) {
+        throw new RequestError(403, '服务端已锁定模型配置，请联系管理员通过环境变量调整')
+      }
+
+      const effectiveKey = body.apiKey && body.apiKey.trim() !== '' ? body.apiKey.trim() : provider.get().apiKey
+      if (!effectiveKey) {
+        throw new RequestError(400, '请填写有效的 API Key')
+      }
+
+      if (body.testConnection) {
+        const probeBase = body.baseUrl.replace(/\/+$/, '')
+        const probeUrl = probeBase.endsWith('/v1') ? `${probeBase}/models` : `${probeBase}/v1/models`
+        try {
+          const probe = await fetch(probeUrl, {
+            headers: { Authorization: `Bearer ${effectiveKey}` },
+            signal: AbortSignal.timeout(8_000),
+          })
+          if (probe.status === 401 || probe.status === 403) {
+            throw new RequestError(400, '模型密钥校验失败（401/403），请检查 API Key')
+          }
+          if (probe.status >= 500) {
+            throw new RequestError(400, `模型上游服务返回 ${probe.status}，请稍后再试`)
+          }
+        } catch (err) {
+          if (err instanceof RequestError) throw err
+          throw new RequestError(400, '无法连接模型接口，请检查 Base URL 与服务端网络')
+        }
+      }
+
+      try {
+        provider.update({ baseUrl: body.baseUrl, model: body.model, apiKey: body.apiKey }, session.deviceName)
+      } catch (err) {
+        if (err instanceof Error && err.message === 'LOCKED') {
+          throw new RequestError(403, '服务端已锁定模型配置，请联系管理员通过环境变量调整')
+        }
+        throw new RequestError(400, err instanceof Error ? err.message : '模型配置无效')
+      }
+      timeline.start()
+      return { ok: true, provider: provider.status(executor.displayName) }
     })
 
     api.get('/jobs', async req => {
@@ -274,11 +346,15 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         limit: z.coerce.number().int().min(1).max(100).optional(),
       }).parse(req.query)
       const paged = timeline.page({ before: query.before, limit: query.limit })
+      const p = provider.get()
       const response: JobsPage = {
         instanceId: auth.instanceId,
         executor: executor.displayName,
-        model,
-        configured: !!apiKey,
+        model: p.model,
+        baseUrl: p.baseUrl,
+        configured: p.configured,
+        providerLocked: p.locked,
+        keyHint: p.keyHint,
         lastEventId: timeline.lastEventId(),
         hasMore: paged.hasMore,
         nextBefore: paged.nextBefore,
@@ -400,5 +476,5 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   })
   app.addHook('onClose', async () => db.close())
 
-  return Object.assign(app, { dao: { auth, db, memory, timeline } })
+  return Object.assign(app, { dao: { auth, db, memory, provider, timeline } })
 }

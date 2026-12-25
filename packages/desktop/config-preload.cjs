@@ -1,7 +1,11 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
-contextBridge.exposeInMainWorld('daoConfig', {
-  getUrl: () => ipcRenderer.invoke('dao:get-server-url'),
-  saveUrl: url => ipcRenderer.invoke('dao:save-server-url', url),
-  close: () => ipcRenderer.invoke('dao:close-config'),
+// Exposed strictly inside the local onboarding window (never attached to remote Dao server windows).
+contextBridge.exposeInMainWorld('daoSetup', {
+  getState: () => ipcRenderer.invoke('dao:setup-state'),
+  probeAndConnect: rawInput => ipcRenderer.invoke('dao:probe-and-connect', rawInput),
+  retrySaved: () => ipcRenderer.invoke('dao:retry-saved'),
+  copyText: text => ipcRenderer.invoke('dao:copy-text', text),
+  buildCommand: (mode, domain) => ipcRenderer.invoke('dao:build-command', mode, domain),
+  buildPrompt: (providerName, mode) => ipcRenderer.invoke('dao:build-prompt', providerName, mode),
 })

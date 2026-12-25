@@ -18,9 +18,10 @@ import {
 
 export interface PiAdapterConfig {
   dataDir: string
-  apiKey: string
-  baseUrl: string
-  model: string
+  apiKey?: string
+  baseUrl?: string
+  model?: string
+  getProvider?: () => { apiKey: string; baseUrl: string; model: string }
   compactThresholdBytes?: number
   retryDelaysMs?: number[]
   orgPolicy?: OrgPolicy
@@ -167,7 +168,7 @@ function resources(appendPrompt: string[]): ResourceLoader {
   }
 }
 
-async function configure(runtime: ModelRuntime, { model, apiKey, baseUrl }: PiAdapterConfig) {
+async function configure(runtime: ModelRuntime, { model, apiKey, baseUrl }: { model: string; apiKey: string; baseUrl: string }) {
   const known = runtime.getModel('deepseek', model)
   const provider = known ? 'deepseek' : 'dao'
   runtime.registerProvider(provider, known ? { baseUrl } : {
@@ -192,10 +193,15 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     process.stderr.write(`[dao:pi] ${JSON.stringify(entry)}\n`)
   })
 
+  const resolveProvider = () => config.getProvider
+    ? config.getProvider()
+    : { apiKey: config.apiKey ?? '', baseUrl: config.baseUrl ?? 'https://api.deepseek.com', model: config.model ?? 'deepseek-flash' }
+
   async function runAttempt(input: ExecutorRunInput, hooks: ExecutorHooks, onSideEffect: () => void): Promise<void> {
     const { signal } = hooks
     signal.throwIfAborted()
-    if (!config.apiKey) throw new Error('请在服务端配置模型密钥')
+    const providerCfg = resolveProvider()
+    if (!providerCfg.apiKey) throw new Error('请在服务端配置模型密钥')
 
     const dir = resolve(config.dataDir, 'sessions')
     const main = join(dir, 'main.jsonl')
@@ -216,7 +222,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       const appendPrompt = config.memory?.buildPromptAppendix() ?? []
 
       const { session } = await createAgentSession({
-        cwd, agentDir: dir, modelRuntime, model: await configure(modelRuntime, config),
+        cwd, agentDir: dir, modelRuntime, model: await configure(modelRuntime, providerCfg),
         sessionManager: SessionManager.open(pending, dir, cwd),
         settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false } }),
         resourceLoader: resources(appendPrompt), customTools, tools,
@@ -271,13 +277,14 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         } catch (err) {
           hooks.signal.throwIfAborted()
           const classified = classifyError(err)
+          const currentKey = resolveProvider().apiKey
           logError({
             jobId: input.jobId,
             attempt: attempt + 1,
             category: classified.category,
             hadSideEffect,
             elapsedMs: Date.now() - startedAt,
-            detail: scrubSecrets(err instanceof Error ? err.message : String(err), [config.apiKey, config.dataDir]).slice(0, 240),
+            detail: scrubSecrets(err instanceof Error ? err.message : String(err), [currentKey, config.dataDir]).slice(0, 240),
           })
 
           // Never blindly retry a turn that already committed side effects to /workspace.

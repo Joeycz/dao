@@ -75,8 +75,27 @@ h1 {
   text-align: center;
 }
 .welcome > p { margin-top: 10px; color: var(--muted); font-size: 15px; text-align: center }
-.pair { width: min(378px, 90%); margin: 34px auto 0; font-size: 14px }
+.pair { width: min(440px, 92%); margin: 26px auto 0; font-size: 14px }
 .pair label { font-weight: 500 }
+.inline-hint { font-weight: 400; color: var(--muted) }
+.stepbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; margin-bottom: 18px; font-size: 12.5px; color: var(--muted) }
+.step { display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface) }
+.step.done { color: var(--accent); border-color: var(--tint); background: var(--tint) }
+.step.current { color: var(--on-primary); background: var(--primary); border-color: var(--primary); font-weight: 600 }
+.step-sep { opacity: .45 }
+.preset-grid { width: min(560px, 92%); display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 22px auto 0 }
+.preset-card { display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: 4px; padding: 12px 14px; min-height: 70px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px }
+.preset-card strong { font-size: 14px; font-weight: 600; color: var(--ink) }
+.preset-card span { font-size: 12px; color: var(--muted); line-height: 1.4 }
+.preset-card.selected { border-color: var(--primary); background: var(--tint) }
+.setup-form { width: min(560px, 92%); margin-top: 18px }
+.checkbox-row { display: flex; align-items: center; gap: 8px; margin: 4px 0 14px; font-size: 13px; color: var(--muted); cursor: pointer }
+.checkbox-row input { width: 16px; height: 16px; accent-color: var(--primary) }
+.form-actions { display: flex; gap: 10px }
+.form-actions .secondary { min-width: 96px; height: 48px; border: 1px solid var(--line); border-radius: 12px }
+.secondary { border: 1px solid var(--line); background: var(--surface) }
+.full-btn { width: 100%; min-height: 40px; margin-bottom: 14px }
+.code-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px }
 .token, .composer {
   background: var(--surface);
   border: 1px solid var(--line);
