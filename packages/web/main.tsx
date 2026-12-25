@@ -174,33 +174,63 @@ const PROVIDER_PRESETS = [
   },
 ] as const
 
+function readSavedTestConnection(instanceId: string): boolean {
+  try {
+    const raw = localStorage.getItem('dao:test-connection:' + instanceId)
+    return raw === '1'
+  } catch {
+    return false
+  }
+}
+
 function ModelSetup({ state, post, applyProvider, onClose }: {
   state: ClientState
   post: Post
   applyProvider: (p: ProviderStatus) => void
   onClose?: () => void
 }) {
-  const initialPreset = PROVIDER_PRESETS.find(p => p.baseUrl === state.baseUrl)?.id ?? 'deepseek'
+  const normalizedUrl = (state.baseUrl || '').replace(/\/+$/, '')
+  const namedPresets = PROVIDER_PRESETS.filter(p => p.id !== 'custom')
+  const matchedPreset = namedPresets.find(p => p.baseUrl.replace(/\/+$/, '') === normalizedUrl)?.id
+  const initialPreset = matchedPreset ?? (state.configured || (normalizedUrl && normalizedUrl !== 'https://api.deepseek.com') ? 'custom' : 'deepseek')
   const [preset, setPreset] = useState<string>(initialPreset)
   const [baseUrl, setBaseUrl] = useState(state.baseUrl || 'https://api.deepseek.com')
   const [model, setModel] = useState(state.model || 'deepseek-chat')
   const [apiKey, setApiKey] = useState('')
   const [showKey, setShowKey] = useState(false)
-  const [testConnection, setTestConnection] = useState(false)
+  const [testConnection, setTestConnection] = useState(() => readSavedTestConnection(state.instanceId))
   const [busy, setBusy] = useState(false)
+
+  function toggleTestConnection(checked: boolean) {
+    setTestConnection(checked)
+    try {
+      localStorage.setItem('dao:test-connection:' + state.instanceId, checked ? '1' : '0')
+    } catch { /* ignore storage errors */ }
+  }
 
   function pickPreset(id: string) {
     setPreset(id)
     const target = PROVIDER_PRESETS.find(p => p.id === id)
-    if (target) {
-      setBaseUrl(target.baseUrl)
-      setModel(target.model)
+    if (!target) return
+    if (id === 'custom') {
+      // Preserve user's existing custom endpoint if already non-preset.
+      const isCurrentlyNamed = namedPresets.some(p => p.baseUrl.replace(/\/+$/, '') === baseUrl.replace(/\/+$/, ''))
+      if (!baseUrl.trim() || isCurrentlyNamed) {
+        setBaseUrl(target.baseUrl)
+        setModel(target.model)
+      }
+      return
     }
+    setBaseUrl(target.baseUrl)
+    setModel(target.model)
   }
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault()
     if (!baseUrl.trim() || !model.trim() || (!state.configured && !apiKey.trim()) || busy) return
+    try {
+      localStorage.setItem('dao:test-connection:' + state.instanceId, testConnection ? '1' : '0')
+    } catch { /* ignore */ }
     setBusy(true)
     const res = await post<{ ok: true; provider: ProviderStatus }>('/provider', {
       baseUrl: baseUrl.trim(),
@@ -264,7 +294,7 @@ function ModelSetup({ state, post, applyProvider, onClose }: {
       </div>
 
       <label className="checkbox-row">
-        <input type="checkbox" checked={testConnection} onChange={e => setTestConnection(e.target.checked)} />
+        <input type="checkbox" checked={testConnection} onChange={e => toggleTestConnection(e.target.checked)} />
         保存前测试模型接口连通性（发送轻量 /models 校验）
       </label>
 
