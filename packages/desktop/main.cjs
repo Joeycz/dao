@@ -13,6 +13,7 @@ const {
 
 const devPort = Number(process.env.DAO_PORT || 5370)
 const devOrigin = new URL(`http://127.0.0.1:${devPort}`).origin
+const debugMode = process.env.DAO_DEBUG === '1' || process.env.DAO_DEBUG === 'true'
 const onboardingFileUrl = pathToFileURL(join(__dirname, 'onboarding.html')).href
 const configPath = () => join(app.getPath('userData'), 'server-url.json')
 
@@ -65,8 +66,9 @@ function startDesktop() {
   let appWindow = null
 
   // Register strict request isolation once on the default session for both onboarding and remote app windows.
-  session.defaultSession.setPermissionCheckHandler(() => false)
-  session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false))
+  // Only allow sanitized clipboard write so user-initiated "Copy" buttons work; deny all other permissions.
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'clipboard-sanitized-write')
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'clipboard-sanitized-write'))
   session.defaultSession.on('will-download', event => event.preventDefault())
   session.defaultSession.webRequest.onBeforeRequest((details, done) => {
     if (setupWindow && !setupWindow.isDestroyed() && details.webContentsId === setupWindow.webContents.id) {
@@ -94,6 +96,7 @@ function startDesktop() {
         ],
       },
       { role: 'editMenu' },
+      ...(debugMode ? [{ label: '调试', submenu: [{ role: 'toggleDevTools', label: '开发者工具' }, { role: 'forceReload', label: '强制刷新' }] }] : []),
       { role: 'windowMenu' },
     ]))
   }

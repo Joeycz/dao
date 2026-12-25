@@ -57,6 +57,10 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
       keys.push(options.headers!['Idempotency-Key']!)
       if (keys.length === 1) throw new Error('offline')
     }
+    // Simulate real network latency on lazy artifact fetches so React effect cleanup races are caught!
+    if (url.startsWith('/api/artifacts/')) {
+      await new Promise(resolve => setTimer(resolve, 25))
+    }
     return Response.json(result.json(), { status: result.statusCode })
   }
 

@@ -42,7 +42,7 @@ function Permission({ item, waiting, post, getArtifact }: {
         : '已失效'
 
   useEffect(() => {
-    if (!expanded || !item.artifactId || content !== null || loadingArtifact) return
+    if (!expanded || !item.artifactId || content !== null) return
     let cancelled = false
     setLoadingArtifact(true)
     void getArtifact(item.artifactId).then(artifact => {
@@ -51,7 +51,7 @@ function Permission({ item, waiting, post, getArtifact }: {
       setLoadingArtifact(false)
     })
     return () => { cancelled = true }
-  }, [expanded, item.artifactId, content, loadingArtifact, getArtifact])
+  }, [expanded, item.artifactId, content, getArtifact])
 
   const decide = async (decision: 'allow' | 'deny') => {
     setBusy(true)

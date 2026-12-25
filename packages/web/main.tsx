@@ -44,9 +44,36 @@ function extractPairToken(raw: string): string {
   return trimmed
 }
 
+async function copyTextSafe(text: string, container?: HTMLElement | null): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch { /* Fallback to execCommand below (e.g. non-HTTPS private mesh HTTP origin). */ }
+  }
+  try {
+    const el = document.createElement('textarea')
+    el.value = text
+    el.setAttribute('readonly', '')
+    el.style.position = 'fixed'
+    el.style.opacity = '0'
+    el.style.pointerEvents = 'none'
+    const host = container || document.body
+    host.appendChild(el)
+    el.focus()
+    el.select()
+    const ok = document.execCommand('copy')
+    host.removeChild(el)
+    return ok
+  } catch {
+    return false
+  }
+}
+
 function StepBar({ step }: { step: 2 | 3 }) {
+  const isLocal = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(location.hostname)
   return <nav className="stepbar" aria-label="初始化步骤">
-    <span className="step done"><Check size={13} />1. 云服务已连接</span>
+    <span className="step done"><Check size={13} />{isLocal ? '1. 本机服务已连接' : '1. 云服务已连接'}</span>
     <span className="step-sep" aria-hidden="true">›</span>
     <span className={`step ${step === 2 ? 'current' : 'done'}`}>
       {step > 2 && <Check size={13} />}2. 设备配对
@@ -57,10 +84,29 @@ function StepBar({ step }: { step: 2 | 3 }) {
 }
 
 function Pair({ post }: { post: Post }) {
-  const [token, setToken] = useState(() => consumeHashPairCode())
+  const [initialCode] = useState(() => consumeHashPairCode())
+  const [token, setToken] = useState(initialCode)
   const [deviceName, setDeviceName] = useState(defaultDeviceName)
   const [show, setShow] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState(!!initialCode)
+  const autoSubmitted = useRef(false)
+
+  useEffect(() => {
+    if (!initialCode || autoSubmitted.current) return
+    autoSubmitted.current = true
+    void post('/pair', { token: initialCode, deviceName: defaultDeviceName() }).then(res => {
+      if (res.status !== 'ok') setBusy(false)
+    })
+  }, [initialCode, post])
+
+  if (busy && initialCode) {
+    return <main className="welcome" role="status">
+      <StepBar step={2} />
+      <img className="art" src="/landscape.svg" alt="" />
+      <h1>正在配对设备…</h1>
+      <p>正在使用连接串自动绑定 <code>{location.host}</code>，完成后将直接进入。</p>
+    </main>
+  }
 
   return <main className="welcome">
     <StepBar step={2} />
@@ -346,12 +392,12 @@ function App() {
   const [sessions, setSessions] = useState<SessionInfo[]>([])
   const [newCode, setNewCode] = useState<{ code: string; connectUrl: string; expiresAt: number } | null>(null)
   const [editingModel, setEditingModel] = useState(false)
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useState<'idle' | 'ok' | 'fail'>('idle')
   const offline = phase === 'offline'
 
   async function openConnectionDialog() {
     setNewCode(null)
-    setCopied(false)
+    setCopied('idle')
     dialog.current?.showModal()
     setSessions(await listSessions())
   }
@@ -360,7 +406,7 @@ function App() {
     const res = await post<{ code: string; connectUrl: string; expiresAt: number }>('/pairing-codes', { label: 'add-device', ttlMinutes: 10 })
     if (res.status === 'ok') {
       setNewCode(res.data)
-      setCopied(false)
+      setCopied('idle')
     }
   }
 
@@ -370,6 +416,12 @@ function App() {
   }
 
   const needsModelSetup = !!state && !state.configured && !state.providerLocked
+
+  useEffect(() => {
+    if (state && location.hash.includes('pair=')) {
+      consumeHashPairCode()
+    }
+  }, [state])
 
   return <>
     <header>
@@ -409,10 +461,10 @@ function App() {
           <code>{newCode.connectUrl}</code>
           <div className="code-actions">
             <small>纯配对码：<code>{newCode.code}</code></small>
-            <button type="button" className="mini" onClick={() => {
-              void navigator.clipboard?.writeText(newCode.connectUrl)
-              setCopied(true)
-            }}><Copy size={13} />{copied ? '已复制' : '复制连接串'}</button>
+            <button type="button" className="mini" onClick={async () => {
+              const ok = await copyTextSafe(newCode.connectUrl, dialog.current)
+              setCopied(ok ? 'ok' : 'fail')
+            }}><Copy size={13} />{copied === 'ok' ? '已复制' : copied === 'fail' ? '复制失败，请手动选中' : '复制连接串'}</button>
           </div>
         </div>}
         <ul className="device-list">
