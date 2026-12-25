@@ -214,6 +214,7 @@ test('v0.5 Cloud Browser CDP driver renders ARIA tree, enforces sensitive-site a
     DAO_MODEL: 'mock-browser',
     DAO_EXECUTION_MODE: 'confirm-writes',
     DAO_BROWSER_WS_ENDPOINT: cdp.endpoint,
+    DAO_BROWSER_AUTO_SCRUB: '1',
   })
   const app = createApp(config)
   t.after(async () => {

@@ -12,7 +12,6 @@ export function BlindInputModal({ request, post }: {
   const [values, setValues] = useState<Record<string, string>>({})
   const [revealed, setRevealed] = useState<Record<string, boolean>>({})
   const [autoSubmit, setAutoSubmit] = useState(request.autoSubmit ?? true)
-  const [retainLogin, setRetainLogin] = useState(true)
   const [saveVault, setSaveVault] = useState(false)
   const [vaultPrefix, setVaultPrefix] = useState(() => {
     try {
@@ -30,7 +29,6 @@ export function BlindInputModal({ request, post }: {
     await post(`/browser/blind-fill/${request.id}`, {
       values,
       submit: autoSubmit,
-      retainLoginMinutes: retainLogin ? 30 : 0,
       ...(saveVault && vaultPrefix.trim() ? { saveToVaultPrefix: vaultPrefix.trim() } : {}),
     })
     setBusy(false)
@@ -102,10 +100,6 @@ export function BlindInputModal({ request, post }: {
           <input type="checkbox" checked={autoSubmit} onChange={e => setAutoSubmit(e.target.checked)} />
           填入后自动点击登录/提交按钮
         </label>
-        <label className="checkbox-row" style={{ margin: '2px 0' }}>
-          <input type="checkbox" checked={retainLogin} onChange={e => setRetainLogin(e.target.checked)} />
-          保留本次登录态 30 分钟（不勾选则本轮结束后自动清痕）
-        </label>
         {request.allowSaveToVault && <>
           <label className="checkbox-row" style={{ margin: '2px 0' }}>
             <input type="checkbox" checked={saveVault} onChange={e => setSaveVault(e.target.checked)} />
@@ -144,8 +138,6 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
   const [urlBar, setUrlBar] = useState(takeover?.url || '')
   const [title, setTitle] = useState(takeover?.title || '远程云端浏览器')
   const [textInput, setTextInput] = useState('')
-  const [note, setNote] = useState('')
-  const [retainLogin, setRetainLogin] = useState(true)
   const [streamStatus, setStreamStatus] = useState<'connecting' | 'live' | 'error'>('connecting')
   const [navBusy, setNavBusy] = useState(false)
   const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null)
@@ -258,11 +250,7 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
   async function handleFinishTakeover(completed: boolean) {
     if (!takeover || busy) return
     setBusy(true)
-    await post(`/browser/takeover/${takeover.id}/complete`, {
-      completed,
-      retainLoginMinutes: completed && retainLogin ? 30 : 0,
-      note: note.trim() || undefined,
-    })
+    await post(`/browser/takeover/${takeover.id}/complete`, { completed })
     setBusy(false)
     onFinished?.()
   }
@@ -387,17 +375,7 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
       <button type="button" className="mini" onClick={() => void sendInput({ kind: 'key', action: 'press', key: 'Enter' })}>回车</button>
     </form>
 
-    {takeover && <div className="takeover-footer">
-      <label className="checkbox-row" style={{ margin: 0 }}>
-        <input type="checkbox" checked={retainLogin} onChange={e => setRetainLogin(e.target.checked)} />
-        保留登录态 30 分钟
-      </label>
-      <input
-        style={{ flex: 1, minWidth: 140, border: '1px solid var(--line)', borderRadius: 8, padding: '6px 10px', fontSize: 13 }}
-        placeholder="可选：交接备注"
-        value={note}
-        onChange={e => setNote(e.target.value)}
-      />
+    {takeover && <div className="takeover-footer" style={{ justifyContent: 'flex-end' }}>
       <button type="button" className="secondary" disabled={busy} onClick={() => void handleFinishTakeover(false)}>取消</button>
       <button type="button" className="primary" disabled={busy} onClick={() => void handleFinishTakeover(true)}>
         <Check size={15} />交还给 Dao 继续

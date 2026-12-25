@@ -119,6 +119,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     endpoint: config.browserWsEndpoint,
     db,
     sensitiveSites: config.sensitiveSites,
+    autoScrubSensitive: config.browserAutoScrub,
   })
   const allSecrets = () => [
     ...provider.allSecrets(),

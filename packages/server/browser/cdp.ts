@@ -223,10 +223,12 @@ export function createCdpBrowserManager(options: {
   db?: DatabaseSync
   sensitiveSites?: string[]
   idleScrubMs?: number
+  autoScrubSensitive?: boolean
 }) {
   const endpoint = options.endpoint?.trim() || ''
   const sensitiveSites = options.sensitiveSites ?? []
   const idleScrubMs = options.idleScrubMs ?? 30 * 60 * 1000
+  const autoScrubSensitive = options.autoScrubSensitive === true
 
   let ws: WebSocket | null = null
   let nextId = 1
@@ -246,7 +248,7 @@ export function createCdpBrowserManager(options: {
   const refreshTimers = new Set<NodeJS.Timeout>()
 
   const idleTimer = setInterval(() => {
-    if (!lastActivityAt || !ws) return
+    if (!autoScrubSensitive || !lastActivityAt || !ws) return
     if (retainUntil && Date.now() < retainUntil) return
     if (Date.now() - lastActivityAt >= idleScrubMs && sensitiveOrigins.size > 0) {
       void scrubSensitiveState('idle-timeout').catch(() => {})
@@ -994,6 +996,7 @@ export function createCdpBrowserManager(options: {
   async function onTurnFinished() {
     // Always wipe turn-scoped blind-fill ephemeral secrets from memory at end of turn!
     ephemeralSecrets.clear()
+    if (!autoScrubSensitive) return
     if (retainUntil && Date.now() < retainUntil) return
     if (sensitiveOrigins.size > 0) {
       await scrubSensitiveState('turn-end')
@@ -1025,7 +1028,7 @@ export function createCdpBrowserManager(options: {
     screencastListeners.clear()
     screencastActive = false
     ephemeralSecrets.clear()
-    if (sensitiveOrigins.size > 0) {
+    if (autoScrubSensitive && sensitiveOrigins.size > 0) {
       await scrubSensitiveState('shutdown').catch(() => {})
     }
     rejectAllInflight('浏览器管理器已关闭')

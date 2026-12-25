@@ -32,7 +32,7 @@ function describeAuditEvent(ev: AuditEvent): { title: string; detail: string } |
     case 'browser.takeover_resolved':
       return {
         title: `远程浏览器人工接管 · ${d.status === 'completed' ? '已交还' : '已取消'}`,
-        detail: d.retainLoginMinutes ? `保留登录态 ${d.retainLoginMinutes} 分钟` : '按默认安全策略清理',
+        detail: `操作者：${ev.actor}`,
       }
     case 'browser.sensitive_scrubbed':
       return {
