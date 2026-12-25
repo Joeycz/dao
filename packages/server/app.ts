@@ -10,6 +10,8 @@ import type { Config } from './config.ts'
 import { listAuditEvents, openDatabase, recordAudit } from './db.ts'
 import { createPiAdapter } from './executors/pi.ts'
 import type { ExecutorAdapter } from './executors/types.ts'
+import { createCdpBrowserManager } from './browser/cdp.ts'
+import { createBrowserTools } from './browser/tools.ts'
 import { createLlmProxy } from './llm-proxy.ts'
 import { createLocalCallerInspector, type LocalCallerInspector } from './localcaller.ts'
 import { createMcpHost } from './mcp.ts'
@@ -67,6 +69,7 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/mcp\/[^/]+\/(delete|reconnect)$/,
   /^\/api\/schedules$/,
   /^\/api\/schedules\/[^/]+\/(delete|run)$/,
+  /^\/api\/browser\/scrub$/,
 ]
 
 async function probeProviderConnection(baseUrl: string, apiKey: string) {
@@ -112,6 +115,17 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     allowPrivateUrls: options.allowPrivateWebFetch,
     searchEndpoint: config.searchEndpoint,
   })
+  const browser = createCdpBrowserManager({
+    endpoint: config.browserWsEndpoint,
+    db,
+    sensitiveSites: config.sensitiveSites,
+  })
+  const browserToolsFactory = createBrowserTools({
+    browser,
+    secrets,
+    sensitiveSites: config.sensitiveSites,
+    allowPrivateUrls: options.allowPrivateWebFetch,
+  })
 
   const executor = options.executor ?? createPiAdapter({
     dataDir,
@@ -123,6 +137,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     extraTools: ctx => [
       ...(config.orgPolicy.denyActionKinds.includes('http.request') ? [] : webToolsFactory(ctx)),
       ...(config.orgPolicy.denyActionKinds.includes('mcp.call') ? [] : mcpHost.buildAgentTools(ctx)),
+      ...(config.orgPolicy.denyActionKinds.includes('browser.action') ? [] : browserToolsFactory(ctx)),
     ],
     compactThresholdBytes: config.compactThresholdBytes,
     retryDelaysMs: config.retryDelaysMs,
@@ -231,6 +246,9 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         pushToClient(client, event)
       }
     },
+    async onJobDone() {
+      await browser.onTurnFinished()
+    },
   })
 
   broadcastGrants = count => {
@@ -307,7 +325,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     const payload: HealthStatus = {
       ok: true,
       service: 'dao',
-      version: '0.4.0',
+      version: '0.5.0',
       instanceId: auth.instanceId,
       executor: executor.displayName,
       configured: p.configured,
@@ -624,6 +642,15 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       return ok
     })
 
+    // --- Cloud Browser Use Status & Manual Wipe ---
+    api.get('/browser/status', async () => browser.status())
+
+    api.post('/browser/scrub', async req => {
+      const session = reqSessions.get(req)!
+      const result = await browser.scrubSensitiveState(`manual:${session.deviceName}`)
+      return { ok: true, ...result }
+    })
+
     // --- Long-Term Memories ---
     api.get('/memories', async req => {
       const query = z.object({
@@ -815,10 +842,11 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     await timeline.stop()
   })
   app.addHook('onClose', async () => {
+    await browser.close()
     await mcpHost.close()
     await llmProxy.close()
     db.close()
   })
 
-  return Object.assign(app, { dao: { auth, db, llmProxy, mcpHost, memory, provider, scheduler, secrets, timeline } })
+  return Object.assign(app, { dao: { auth, browser, db, llmProxy, mcpHost, memory, provider, scheduler, secrets, timeline } })
 }

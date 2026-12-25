@@ -45,6 +45,7 @@ function Permission({ item, waiting, post, getArtifact }: {
   const [expanded, setExpanded] = useState(false)
   const [rawView, setRawView] = useState(!isMarkdown)
   const [content, setContent] = useState<string | null>(null)
+  const [mimeType, setMimeType] = useState<string>('')
   const [loadingArtifact, setLoadingArtifact] = useState(false)
   const decisionKeyRef = useRef<{ decision: 'allow' | 'deny'; key: string } | null>(null)
 
@@ -64,6 +65,7 @@ function Permission({ item, waiting, post, getArtifact }: {
     void getArtifact(item.artifactId).then(artifact => {
       if (cancelled) return
       setContent(artifact ? artifact.content : '无法加载完整预览内容')
+      setMimeType(artifact ? artifact.mimeType : '')
       setLoadingArtifact(false)
     })
     return () => { cancelled = true }
@@ -101,9 +103,11 @@ function Permission({ item, waiting, post, getArtifact }: {
       {expanded && (
         loadingArtifact
           ? <pre dir="ltr">加载预览中…</pre>
-          : isMarkdown && !rawView
-            ? <div className="artifact-md"><Reply text={content ?? ''} /></div>
-            : <pre dir="ltr">{content}</pre>
+          : mimeType.startsWith('image/') && content?.startsWith('data:image/')
+            ? <img src={content} alt="预览截图" style={{ maxWidth: '100%', borderRadius: 10, marginTop: 6, border: '1px solid var(--line)' }} />
+            : isMarkdown && !rawView
+              ? <div className="artifact-md"><Reply text={content ?? ''} /></div>
+              : <pre dir="ltr">{content}</pre>
       )}
     </div>}
     {pending && <div className="choices">

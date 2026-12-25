@@ -89,6 +89,7 @@ export function configuration(env: NodeJS.ProcessEnv) {
     retryDelaysMs: [2000, 5000, 10000],
     searchEndpoint: env.DAO_SEARCH_URL?.trim() || undefined,
     browserWsEndpoint: env.DAO_BROWSER_WS_ENDPOINT?.trim() || undefined,
+    sensitiveSites: (env.DAO_SENSITIVE_SITES || '').split(',').map(s => s.trim()).filter(Boolean),
     orgPolicy,
   }
 }

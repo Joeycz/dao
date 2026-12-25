@@ -101,8 +101,9 @@ export function createTimeline(options: {
   notify: NotificationSink
   isConfigured: () => boolean
   onEvent: (event: NumberedStreamEvent) => void
+  onJobDone?: (job: Job) => void | Promise<void>
 }) {
-  const { db, config, executor, memory, notify, isConfigured, onEvent } = options
+  const { db, config, executor, memory, notify, isConfigured, onEvent, onJobDone } = options
 
   const insertJob = db.prepare(`
     INSERT INTO jobs (id, prompt, status, output, error, executor, created_at, updated_at)
@@ -416,6 +417,9 @@ export function createTimeline(options: {
         if (deltaTimer) clearTimeout(deltaTimer)
         clearInterval(state.watchdog)
         active = undefined
+        if (onJobDone) {
+          await Promise.resolve(onJobDone(job)).catch(() => {})
+        }
       }
     }
   }
