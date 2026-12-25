@@ -31,7 +31,7 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
             content: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
             mimeType: 'image/png',
           })
-          hooks.onText('**已保存** ![不可加载](https://example.org/x.png) [危险链接](javascript:alert)')
+          hooks.onText('**已保存** ![不可加载](https://example.org/x.png) [危险链接](javascript:alert)\n\n| 时间 | 内容 | 阅读 |\n|---|---|---|---:|\n| 21:28 | 测试 | 70 |')
         }
       },
     },
@@ -193,6 +193,7 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
   }))
 
   await t.waitFor(() => assert.equal(get('.reply strong')?.textContent, '已保存'))
+  await t.waitFor(() => assert.equal(get('.reply .table-wrap table tbody td')?.textContent, '21:28'))
   await t.waitFor(() => assert.ok(get('.browser-card-thumb img')?.getAttribute('src')?.startsWith('data:image/png')))
   assert.equal(window.document.querySelectorAll('article').length, 1)
   assert.equal(get('.reply img, .reply a'), null)

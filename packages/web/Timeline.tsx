@@ -13,14 +13,63 @@ const statusLabels = {
   completed: '已完成', failed: '执行失败', cancelled: '已停止',
 }
 
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '')
+  return trimmed.split(/(?<!\\)\|/)
+}
+
+const TABLE_DELIM_CELL = /^\s*:?-{2,}:?\s*$/
+
+/**
+ * Tolerates a common LLM off-by-one bug where a Markdown table's separator row
+ * (`|---|---|...|`) has a different column count than its header row, which causes
+ * strict GFM parsers to reject the entire table as raw pipe text.
+ */
+function normalizeMarkdownTables(md: string): string {
+  const lines = md.split('\n')
+  let inFence = false
+  let fenceMarker = ''
+  for (let i = 0; i < lines.length - 1; i++) {
+    const line = lines[i]!
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/)
+    if (fenceMatch) {
+      if (!inFence) {
+        inFence = true
+        fenceMarker = fenceMatch[1]![0]!
+      } else if (fenceMatch[1]![0] === fenceMarker) {
+        inFence = false
+        fenceMarker = ''
+      }
+      continue
+    }
+    if (inFence) continue
+    const next = lines[i + 1]!
+    if (!line.includes('|') || !next.includes('|')) continue
+    const delimCells = splitTableRow(next)
+    if (delimCells.length < 2 || !delimCells.every(c => TABLE_DELIM_CELL.test(c))) continue
+    const headerCells = splitTableRow(line)
+    if (headerCells.length < 2) continue
+    if (delimCells.length !== headerCells.length) {
+      const normalized = headerCells.map((_, idx) => {
+        const existing = delimCells[idx]?.trim()
+        return existing && TABLE_DELIM_CELL.test(existing) ? existing : '---'
+      })
+      lines[i + 1] = `| ${normalized.join(' | ')} |`
+    }
+  }
+  return lines.join('\n')
+}
+
 const Reply = memo(function Reply({ text }: { text: string }) {
+  const normalized = normalizeMarkdownTables(text)
   return <div className="reply">
     <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
       img: ({ alt }) => alt,
       a: ({ href, children }) => href && /^https?:\/\//i.test(href)
         ? <a href={href} target="_blank" rel="noreferrer noopener">{children}</a>
         : <>{children}</>,
-    }}>{text}</Markdown>
+      table: ({ children }) => <div className="table-wrap"><table>{children}</table></div>,
+    }}>{normalized}</Markdown>
   </div>
 })
 

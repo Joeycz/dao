@@ -607,9 +607,10 @@ time { display: block; font-size: 12px; color: var(--muted); text-align: center;
 .reply blockquote { border-left: 3px solid var(--line); padding-left: 14px; color: var(--muted) }
 .reply :is(h1, h2, h3, h4, h5, h6) { text-align: left; font: inherit; font-weight: 600; font-size: 1.15em }
 .reply code { background: var(--tint); padding: .1em .3em; border-radius: 4px }
-.reply table { width: 100%; border-collapse: collapse; margin: .8em 0; font-size: 13.5px }
+.reply .table-wrap { overflow-x: auto; margin: .8em 0 }
+.reply table { width: 100%; border-collapse: collapse; margin: 0; font-size: 13.5px }
 .reply th, .reply td { border: 1px solid var(--line); padding: 6px 10px; text-align: left }
-.reply th { background: var(--tint); font-weight: 600 }
+.reply th { background: var(--tint); font-weight: 600; white-space: nowrap }
 .reply hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0 }
 .reply input[type="checkbox"] { width: auto; height: auto; margin-right: 6px; vertical-align: middle; accent-color: var(--primary) }
 pre { overflow: auto; padding: 14px; background: var(--tint); border-radius: 10px }
