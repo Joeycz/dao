@@ -497,7 +497,7 @@ export function createCdpBrowserManager(options: {
       : { sensitive: false, origin: '' }
     if (afterCheck.sensitive && afterCheck.origin) sensitiveOrigins.add(afterCheck.origin)
     refMap.clear()
-    if (screencastListeners.size > 0) void pushSnapshotFrame()
+    if (screencastListeners.size > 0) schedulePostInputFrames([80, 450])
     return { url: finalUrl, title: meta.title, sensitive: check.sensitive || afterCheck.sensitive }
   }
 
@@ -522,6 +522,7 @@ export function createCdpBrowserManager(options: {
           functionDeclaration: 'function() { this.scrollIntoView?.({ block: "center" }); this.click(); }',
           returnByValue: true,
         })
+        if (screencastListeners.size > 0) schedulePostInputFrames([80, 450, 1100])
         return { clicked: `${target} (${entry.role} "${entry.name}")` }
       }
     }
@@ -532,6 +533,7 @@ export function createCdpBrowserManager(options: {
     if ((res.result as { value?: string } | undefined)?.value === 'NOT_FOUND') {
       throw new Error(`找不到目标元素：${target}`)
     }
+    if (screencastListeners.size > 0) schedulePostInputFrames([80, 450, 1100])
     return { clicked: target }
   }
 
@@ -594,6 +596,7 @@ export function createCdpBrowserManager(options: {
       code: spec.code,
       windowsVirtualKeyCode: spec.keyCode,
     })
+    if (screencastListeners.size > 0) schedulePostInputFrames([80, 350])
   }
 
   async function scroll(direction: 'up' | 'down' | 'top' | 'bottom', pixels = 600): Promise<void> {
@@ -603,6 +606,7 @@ export function createCdpBrowserManager(options: {
         ? 'window.scrollTo(0, document.body.scrollHeight || 99999)'
         : `window.scrollBy(0, ${direction === 'up' ? -Math.abs(pixels) : Math.abs(pixels)})`
     await send('Runtime.evaluate', { expression: expr, returnByValue: true })
+    if (screencastListeners.size > 0) schedulePostInputFrames([80, 300])
   }
 
   async function waitFor(opts: { ms?: number; text?: string; urlContains?: string; timeoutMs?: number }): Promise<{ matched: boolean; url: string; title: string }> {

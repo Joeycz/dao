@@ -33,6 +33,7 @@ export function createBrowserTools(options: {
   getExecutionMode: () => ExecutionMode
   sensitiveSites?: string[]
   allowPrivateUrls?: boolean
+  onBrowserTouched?: (jobId: string) => void
 }): (ctx: PiExtraToolContext) => ToolDefinition[] {
   return ctx => {
     if (!options.browser.configured()) return []
@@ -387,7 +388,7 @@ export function createBrowserTools(options: {
       },
     })
 
-    return [
+    const rawTools = [
       browserOpen,
       browserSnapshot,
       browserClick,
@@ -401,5 +402,12 @@ export function createBrowserTools(options: {
       browserRequestSecretInput,
       browserRequestTakeover,
     ]
+    return rawTools.map(tool => ({
+      ...tool,
+      execute: (id, params, signal, onUpdate, extCtx) => {
+        options.onBrowserTouched?.(ctx.jobId)
+        return tool.execute(id, params, signal, onUpdate, extCtx)
+      },
+    }))
   }
 }

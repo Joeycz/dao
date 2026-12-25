@@ -127,70 +127,101 @@ export function BlindInputModal({ request, post }: {
 
 export interface LiveBrowserFrame {
   src: string
+  width: number
+  height: number
   url: string
   title: string
+  timestamp: number
 }
 
-export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, expanded, onFinished, onLiveFrame }: {
+export interface LiveBrowserStreamState {
+  frame: LiveBrowserFrame | null
+  status: 'idle' | 'connecting' | 'live' | 'error'
+  currentUrl: string
+  currentTitle: string
+}
+
+export function useLiveBrowserStream(enabled: boolean): LiveBrowserStreamState {
+  const [frame, setFrame] = useState<LiveBrowserFrame | null>(null)
+  const [status, setStatus] = useState<'idle' | 'connecting' | 'live' | 'error'>('idle')
+  const [currentUrl, setCurrentUrl] = useState('')
+  const [currentTitle, setCurrentTitle] = useState('')
+
+  useEffect(() => {
+    if (!enabled) {
+      setStatus('idle')
+      return
+    }
+    setStatus('connecting')
+    const es = new EventSource('/api/browser/stream')
+    es.addEventListener('ready', ev => {
+      setStatus('live')
+      try {
+        const info = JSON.parse((ev as MessageEvent).data) as { currentUrl?: string; currentTitle?: string }
+        if (info.currentUrl) setCurrentUrl(info.currentUrl)
+        if (info.currentTitle) setCurrentTitle(info.currentTitle)
+      } catch { /* ignore */ }
+    })
+    es.addEventListener('frame', ev => {
+      setStatus('live')
+      try {
+        const raw = JSON.parse((ev as MessageEvent).data) as {
+          data: string; width: number; height: number; url: string; title: string; timestamp?: number
+        }
+        const prefix = raw.data.startsWith('iVBOR') ? 'data:image/png;base64,' : 'data:image/jpeg;base64,'
+        const next: LiveBrowserFrame = {
+          src: prefix + raw.data,
+          width: raw.width || 1280,
+          height: raw.height || 800,
+          url: raw.url || '',
+          title: raw.title || '',
+          timestamp: raw.timestamp || Date.now(),
+        }
+        setFrame(next)
+        if (next.url) setCurrentUrl(next.url)
+        if (next.title) setCurrentTitle(next.title)
+      } catch { /* ignore */ }
+    })
+    es.addEventListener('error', () => setStatus('error'))
+    return () => es.close()
+  }, [enabled])
+
+  return { frame, status, currentUrl, currentTitle }
+}
+
+export function LiveBrowserViewport({ takeover, post, stream, compact, onExpandToggle, expanded, onFinished }: {
   takeover: BrowserTakeoverRequest | null
   post: Post
+  stream: LiveBrowserStreamState
   compact?: boolean
   expanded?: boolean
   onExpandToggle?: () => void
   onFinished?: () => void
-  onLiveFrame?: (frame: LiveBrowserFrame) => void
 }) {
-  const [frameSrc, setFrameSrc] = useState<string>('')
-  const [frameSize, setFrameSize] = useState({ width: 1280, height: 800 })
-  const [urlBar, setUrlBar] = useState(takeover?.url || '')
-  const [title, setTitle] = useState(takeover?.title || '远程云端浏览器')
+  const [urlBar, setUrlBar] = useState(stream.currentUrl || takeover?.url || '')
+  const [title, setTitle] = useState(stream.currentTitle || takeover?.title || '远程云端浏览器')
   const [textInput, setTextInput] = useState('')
-  const [streamStatus, setStreamStatus] = useState<'connecting' | 'live' | 'error'>('connecting')
   const [navBusy, setNavBusy] = useState(false)
   const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null)
   const [busy, setBusy] = useState(false)
   const imgRef = useRef<HTMLImageElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const editingUrlRef = useRef(false)
-  const onLiveFrameRef = useRef(onLiveFrame)
-  onLiveFrameRef.current = onLiveFrame
-  const lastSyncRef = useRef(0)
   const wheelAccRef = useRef<{ x: number; y: number; dx: number; dy: number; timer: number | null }>({
     x: 0, y: 0, dx: 0, dy: 0, timer: null,
   })
 
+  const frameSrc = stream.frame?.src ?? ''
+  const frameSize = { width: stream.frame?.width || 1280, height: stream.frame?.height || 800 }
+  const streamStatus = stream.status === 'idle' ? 'connecting' : stream.status
+
   useEffect(() => {
-    const es = new EventSource('/api/browser/stream')
-    es.addEventListener('ready', ev => {
-      setStreamStatus('live')
-      try {
-        const info = JSON.parse((ev as MessageEvent).data) as { currentUrl?: string; currentTitle?: string }
-        if (info.currentUrl && !editingUrlRef.current) setUrlBar(info.currentUrl)
-        if (info.currentTitle) setTitle(info.currentTitle)
-      } catch { /* ignore */ }
-    })
-    es.addEventListener('frame', ev => {
-      setStreamStatus('live')
-      try {
-        const frame = JSON.parse((ev as MessageEvent).data) as {
-          data: string; width: number; height: number; url: string; title: string
-        }
-        const prefix = frame.data.startsWith('iVBOR') ? 'data:image/png;base64,' : 'data:image/jpeg;base64,'
-        const src = prefix + frame.data
-        setFrameSrc(src)
-        setFrameSize({ width: frame.width || 1280, height: frame.height || 800 })
-        if (frame.url && !editingUrlRef.current) setUrlBar(frame.url)
-        if (frame.title) setTitle(frame.title)
-        const now = Date.now()
-        if (onLiveFrameRef.current && now - lastSyncRef.current >= 250) {
-          lastSyncRef.current = now
-          onLiveFrameRef.current({ src, url: frame.url || '', title: frame.title || '' })
-        }
-      } catch { /* ignore */ }
-    })
-    es.addEventListener('error', () => setStreamStatus('error'))
-    return () => es.close()
-  }, [])
+    if (stream.currentUrl && !editingUrlRef.current) setUrlBar(stream.currentUrl)
+  }, [stream.currentUrl])
+
+  useEffect(() => {
+    if (stream.currentTitle) setTitle(stream.currentTitle)
+  }, [stream.currentTitle])
 
   function toViewportCoords(clientX: number, clientY: number): { x: number; y: number } {
     const img = imgRef.current
@@ -400,12 +431,12 @@ export function LiveBrowserViewport({ takeover, post, compact, onExpandToggle, e
   </div>
 }
 
-export function RemoteBrowserModal({ takeover, post, onClose, onDock, onLiveFrame }: {
+export function RemoteBrowserModal({ takeover, post, stream, onClose, onDock }: {
   takeover: BrowserTakeoverRequest | null
   post: Post
+  stream: LiveBrowserStreamState
   onClose: () => void
   onDock?: () => void
-  onLiveFrame?: (frame: LiveBrowserFrame) => void
 }) {
   return <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="远程浏览器实时接管">
     <div className="modal-card browser-modal">
@@ -425,10 +456,10 @@ export function RemoteBrowserModal({ takeover, post, onClose, onDock, onLiveFram
       <LiveBrowserViewport
         takeover={takeover}
         post={post}
+        stream={stream}
         expanded
         onExpandToggle={onDock ?? onClose}
         onFinished={onClose}
-        onLiveFrame={onLiveFrame}
       />
     </div>
   </div>

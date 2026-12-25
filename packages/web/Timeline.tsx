@@ -35,10 +35,11 @@ function CompactionDivider({ record }: { record: CompactionRecord }) {
   </details>
 }
 
-function BrowserPreviewCard({ artifact, active, liveFrame, getArtifact, onOpenBrowserPreview }: {
-  artifact: JobMediaArtifact
+function BrowserPreviewCard({ artifact, active, liveFrame, isLiveStreaming, getArtifact, onOpenBrowserPreview }: {
+  artifact: JobMediaArtifact | null
   active: boolean
   liveFrame?: LiveBrowserFrame | null
+  isLiveStreaming?: boolean
   getArtifact: GetArtifact
   onOpenBrowserPreview?: () => void
 }) {
@@ -47,7 +48,9 @@ function BrowserPreviewCard({ artifact, active, liveFrame, getArtifact, onOpenBr
   const [expanded, setExpanded] = useState(false)
 
   useEffect(() => {
+    if (!artifact) return
     let cancelled = false
+    setFailed(false)
     void getArtifact(artifact.id).then(res => {
       if (cancelled) return
       if (res && res.content.startsWith('data:image/')) {
@@ -57,12 +60,18 @@ function BrowserPreviewCard({ artifact, active, liveFrame, getArtifact, onOpenBr
       }
     })
     return () => { cancelled = true }
-  }, [artifact.id, getArtifact])
+  }, [artifact?.id, getArtifact])
 
-  const displaySrc = liveFrame?.src || src
-  const subtitle = liveFrame
-    ? `实时同步${liveFrame.title ? ` · ${liveFrame.title}` : ''}`
-    : `${active ? '执行中' : '已完成'}${artifact.label ? ` · ${artifact.label}` : ' · 页面截图预览'}`
+  const useLive = !!liveFrame && (!artifact || isLiveStreaming || liveFrame.timestamp >= artifact.createdAt)
+  const displaySrc = useLive ? liveFrame!.src : src
+  const titleSuffix = useLive && liveFrame?.title
+    ? ` · ${liveFrame.title}`
+    : (artifact?.label ? ` · ${artifact.label}` : ' · 页面截图预览')
+  const subtitle = active && isLiveStreaming
+    ? `正在浏览${liveFrame?.title ? ` · ${liveFrame.title}` : ''}`
+    : isLiveStreaming && liveFrame
+      ? `实时同步${liveFrame.title ? ` · ${liveFrame.title}` : ''}`
+      : `${active ? '执行中' : '已完成'}${titleSuffix}`
 
   return <div className="browser-card">
     <div className="browser-card-head">
@@ -79,7 +88,7 @@ function BrowserPreviewCard({ artifact, active, liveFrame, getArtifact, onOpenBr
     >
       {displaySrc
         ? <img src={displaySrc} alt="远程浏览器页面预览" loading="lazy" />
-        : <div className="browser-card-skeleton">{failed ? '预览图不可用' : '加载页面预览…'}</div>}
+        : <div className="browser-card-skeleton">{failed ? '预览图不可用' : (active ? '正在加载实时画面…' : '加载页面预览…')}</div>}
     </div>
     <button
       type="button"
@@ -190,7 +199,7 @@ function runningStatusText(activities: ToolActivity[]): string {
   return statusLabels.running
 }
 
-const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame }: {
+const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard }: {
   job: Job
   activities: ToolActivity[]
   steers: SteerNote[]
@@ -198,6 +207,8 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
   getArtifact: GetArtifact
   onOpenBrowserPreview?: () => void
   liveBrowserFrame?: LiveBrowserFrame | null
+  isLiveStreaming?: boolean
+  forceShowBrowserCard?: boolean
 }) {
   const [busy, setBusy] = useState(false)
   const cancelKeyRef = useRef<string | null>(null)
@@ -211,6 +222,7 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
   const approvalArtifactIds = new Set(job.approvals.map(a => a.artifactId).filter(Boolean))
   const previewArtifacts = (job.mediaArtifacts ?? []).filter(a => !approvalArtifactIds.has(a.id))
   const latestPreview = previewArtifacts.at(-1) ?? null
+  const showBrowserCard = latestPreview !== null || !!forceShowBrowserCard
   const statusText = job.status === 'running' ? runningStatusText(activities) : statusLabels[job.status]
 
   return <article>
@@ -228,12 +240,13 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
       {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
     </div>
     {job.output && <Reply text={job.output} />}
-    {latestPreview && <div className="browser-card-grid">
+    {showBrowserCard && <div className="browser-card-grid">
       <BrowserPreviewCard
-        key={latestPreview.id}
+        key={latestPreview?.id ?? `live-${job.id}`}
         artifact={latestPreview}
         active={active}
         liveFrame={liveBrowserFrame}
+        isLiveStreaming={isLiveStreaming}
         getArtifact={getArtifact}
         onOpenBrowserPreview={onOpenBrowserPreview}
       />
@@ -254,7 +267,7 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
   </article>
 })
 
-export function Timeline({ jobs, activities, steers, compactions, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame }: {
+export function Timeline({ jobs, activities, steers, compactions, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId }: {
   jobs: Job[]
   activities: Record<string, ToolActivity[]>
   steers: Record<string, SteerNote[]>
@@ -266,6 +279,8 @@ export function Timeline({ jobs, activities, steers, compactions, hasMore, loadi
   getArtifact: GetArtifact
   onOpenBrowserPreview?: () => void
   liveBrowserFrame?: LiveBrowserFrame | null
+  browserStreaming?: boolean
+  activeBrowserJobId?: string | null
 }) {
   const scroll = useRef<HTMLDivElement>(null)
   const [paused, setPaused] = useState(false)
@@ -281,13 +296,17 @@ export function Timeline({ jobs, activities, steers, compactions, hasMore, loadi
     compactionsBySeq.set(c.afterJobSeq, bucket)
   }
 
-  let latestBrowserJobId: string | null = null
-  for (let i = jobs.length - 1; i >= 0; i--) {
-    const j = jobs[i]!
-    const approvalIds = new Set(j.approvals.map(a => a.artifactId).filter(Boolean))
-    if ((j.mediaArtifacts ?? []).some(a => !approvalIds.has(a.id))) {
-      latestBrowserJobId = j.id
-      break
+  let latestBrowserJobId: string | null = activeBrowserJobId ?? null
+  if (!latestBrowserJobId) {
+    for (let i = jobs.length - 1; i >= 0; i--) {
+      const j = jobs[i]!
+      const approvalIds = new Set(j.approvals.map(a => a.artifactId).filter(Boolean))
+      const hasMedia = (j.mediaArtifacts ?? []).some(a => !approvalIds.has(a.id))
+      const hasBrowserAct = (activities[j.id] ?? []).some(a => a.tool.startsWith('browser_'))
+      if (hasMedia || hasBrowserAct) {
+        latestBrowserJobId = j.id
+        break
+      }
     }
   }
 
@@ -311,6 +330,8 @@ export function Timeline({ jobs, activities, steers, compactions, hasMore, loadi
               getArtifact={getArtifact}
               onOpenBrowserPreview={onOpenBrowserPreview}
               liveBrowserFrame={job.id === latestBrowserJobId ? liveBrowserFrame : null}
+              isLiveStreaming={job.id === latestBrowserJobId && !!browserStreaming}
+              forceShowBrowserCard={job.id === activeBrowserJobId}
             />
             {(compactionsBySeq.get(job.seq) ?? []).map(c => <CompactionDivider key={c.id} record={c} />)}
           </Fragment>

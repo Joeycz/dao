@@ -141,6 +141,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     sensitiveSites: config.sensitiveSites,
     emit: ev => emitStreamEvent?.(ev),
   })
+  const browserTouchedJobs = new Set<string>()
   const browserToolsFactory = createBrowserTools({
     browser,
     interactions: browserInteractions,
@@ -148,6 +149,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     getExecutionMode: () => provider.get().executionMode,
     sensitiveSites: config.sensitiveSites,
     allowPrivateUrls: options.allowPrivateWebFetch,
+    onBrowserTouched: jobId => browserTouchedJobs.add(jobId),
   })
   const deviceChannel = createDeviceChannel(db)
   const computerToolsFactory = createComputerTools({ deviceChannel, secrets })
@@ -272,7 +274,13 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         pushToClient(client, event)
       }
     },
-    async onJobDone() {
+    async onJobDone(job) {
+      if (browserTouchedJobs.delete(job.id) && browser.configured()) {
+        try {
+          const shot = await browser.screenshot()
+          timeline.saveMediaArtifact(job.id, `data:image/png;base64,${shot.base64Png}`, 'image/png')
+        } catch { /* best-effort final card snapshot */ }
+      }
       await browser.onTurnFinished()
     },
   })

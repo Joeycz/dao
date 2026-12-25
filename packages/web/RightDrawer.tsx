@@ -3,7 +3,7 @@ import {
   Activity, Globe, Lock, Maximize2, Settings2, ShieldCheck, X,
 } from 'lucide-react'
 import type { AuditEvent, LiveGrant } from '../shared/protocol.ts'
-import { LiveBrowserViewport, type LiveBrowserFrame } from './BrowserModals.tsx'
+import { LiveBrowserViewport, type LiveBrowserStreamState } from './BrowserModals.tsx'
 import type { ClientState, Post } from './client.ts'
 
 export type DrawerTab = 'browser' | 'approvals' | 'status'
@@ -88,7 +88,7 @@ export function RightDrawer({
   onClose,
   onExpandBrowser,
   onOpenSettings,
-  onLiveFrame,
+  browserStream,
   post,
   listAudit,
   listVaultAndMcp,
@@ -100,7 +100,7 @@ export function RightDrawer({
   onClose: () => void
   onExpandBrowser: () => void
   onOpenSettings: () => void
-  onLiveFrame?: (frame: LiveBrowserFrame) => void
+  browserStream: LiveBrowserStreamState
   post: Post
   listAudit: (limit?: number) => Promise<AuditEvent[]>
   listVaultAndMcp: () => Promise<{ grants: LiveGrant[] }>
@@ -197,9 +197,9 @@ export function RightDrawer({
           <LiveBrowserViewport
             takeover={state.pendingTakeover}
             post={post}
+            stream={browserStream}
             compact
             onExpandToggle={onExpandBrowser}
-            onLiveFrame={onLiveFrame}
           />
         ) : (
           <div className="drawer-empty">

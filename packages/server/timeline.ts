@@ -643,6 +643,7 @@ export function createTimeline(options: {
     start,
     page,
     getArtifact,
+    saveMediaArtifact: (jobId: string, content: string, mimeType = 'image/png') => saveArtifact(jobId, content, mimeType),
     enqueue,
     steer,
     cancel,

@@ -5,7 +5,7 @@ import {
   FilePenLine, Globe, KeyRound, Laptop, ListChecks, MessageSquare, PanelRight, Plug, Settings, ShieldCheck, WifiOff, X,
 } from 'lucide-react'
 import type { ProviderStatus } from '../shared/protocol.ts'
-import { BlindInputModal, RemoteBrowserModal, type LiveBrowserFrame } from './BrowserModals.tsx'
+import { BlindInputModal, RemoteBrowserModal, useLiveBrowserStream, type LiveBrowserFrame } from './BrowserModals.tsx'
 import { requestId, useServer, type ClientState, type GetArtifact, type Post } from './client.ts'
 import { RightDrawer, type DrawerTab } from './RightDrawer.tsx'
 import { SettingsPage } from './SettingsPage.tsx'
@@ -310,7 +310,7 @@ function readPending(name: string): Pending | null {
   }
 }
 
-function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenBrowserPreview, liveBrowserFrame }: {
+function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId }: {
   state: ClientState
   online: boolean
   post: Post
@@ -319,6 +319,8 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenB
   getArtifact: GetArtifact
   onOpenBrowserPreview?: () => void
   liveBrowserFrame?: LiveBrowserFrame | null
+  browserStreaming?: boolean
+  activeBrowserJobId?: string | null
 }) {
   const storageKey = 'dao:pending:' + state.instanceId
   const [pending, setPending] = useState(() => readPending(storageKey))
@@ -402,6 +404,8 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenB
       getArtifact={getArtifact}
       onOpenBrowserPreview={onOpenBrowserPreview}
       liveBrowserFrame={liveBrowserFrame}
+      browserStreaming={browserStreaming}
+      activeBrowserJobId={activeBrowserJobId}
     />}
     <div className="column compose-area">
       {!state.configured && <p className="notice">服务端已锁定模型配置且未提供 API Key，请联系管理员配置 <code>DEEPSEEK_API_KEY</code>。</p>}
@@ -476,11 +480,27 @@ function App() {
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('approvals')
   const [browserModalOpen, setBrowserModalOpen] = useState(false)
   const [editingModel, setEditingModel] = useState(false)
-  const [liveBrowserFrame, setLiveBrowserFrame] = useState<LiveBrowserFrame | null>(null)
   const handledTakeoverIdRef = useRef<string | null>(null)
 
   const offline = phase === 'offline'
   const needsModelSetup = !!state && !state.configured && !state.providerLocked
+
+  // Detect whether the currently running/waiting turn is actively using the cloud browser,
+  // so the inline chat Browser Card streams live even while the right sidebar is closed!
+  const activeJob = state?.jobs.findLast(j => ['running', 'waiting'].includes(j.status)) ?? null
+  const activeJobUsesBrowser = !!activeJob && (
+    (state?.activities[activeJob.id] ?? []).some(a => a.tool.startsWith('browser_'))
+    || (activeJob.mediaArtifacts?.length ?? 0) > 0
+    || state?.pendingTakeover?.jobId === activeJob.id
+    || state?.pendingBlindInput?.jobId === activeJob.id
+  )
+  const activeBrowserJobId = activeJobUsesBrowser ? activeJob!.id : null
+  const browserStreamActive = !!state?.browserConfigured && (
+    browserModalOpen
+    || (drawerOpen && drawerTab === 'browser')
+    || activeBrowserJobId !== null
+  )
+  const browserStream = useLiveBrowserStream(browserStreamActive)
 
   useEffect(() => {
     if (state && location.hash.includes('pair=')) {
@@ -682,7 +702,9 @@ function App() {
               loadingMore={loadingMore}
               getArtifact={getArtifact}
               onOpenBrowserPreview={state.browserConfigured ? () => openDrawer('browser') : undefined}
-              liveBrowserFrame={liveBrowserFrame}
+              liveBrowserFrame={browserStream.frame}
+              browserStreaming={browserStreamActive}
+              activeBrowserJobId={activeBrowserJobId}
             />
           ) : activeView === 'memory' ? (
             <MemoryView post={post} listMemories={listMemories} />
@@ -716,7 +738,7 @@ function App() {
             setBrowserModalOpen(true)
           }}
           onOpenSettings={() => navigate('settings')}
-          onLiveFrame={setLiveBrowserFrame}
+          browserStream={browserStream}
           post={post}
           listAudit={listAudit}
           listVaultAndMcp={listVaultAndMcp}
@@ -732,7 +754,7 @@ function App() {
       <RemoteBrowserModal
         takeover={state.pendingTakeover}
         post={post}
-        onLiveFrame={setLiveBrowserFrame}
+        stream={browserStream}
         onDock={() => {
           setBrowserModalOpen(false)
           setDrawerTab('browser')
