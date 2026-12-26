@@ -205,7 +205,7 @@ export function RightDrawer({
           <div className="drawer-empty">
             <Globe size={28} />
             <strong>尚未接入云端浏览器</strong>
-            <p>使用 <code>./install.sh docker</code> 启动三容器编排，或设置 <code>DAO_BROWSER_WS_ENDPOINT</code> 即可在此实时查看并接管远程浏览器。</p>
+            <p>使用 <code>./install.sh docker</code> 启动容器编排，或设置 <code>DAO_BROWSER_WS_ENDPOINT</code> 即可在此实时查看并接管远程浏览器。</p>
           </div>
         )
       )}

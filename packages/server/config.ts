@@ -129,6 +129,8 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
     retryDelaysMs: [2000, 5000, 10000],
     searchEndpoint: env.DAO_SEARCH_URL?.trim() || undefined,
     browserWsEndpoint: env.DAO_BROWSER_WS_ENDPOINT?.trim() || undefined,
+    browserWorkspaceRoot: env.DAO_BROWSER_WORKSPACE_ROOT?.trim() || undefined,
+    browserDownloadDir: env.DAO_BROWSER_DOWNLOAD_DIR?.trim() || undefined,
     browserAutoScrubMode: (() => {
       const raw = (env.DAO_BROWSER_AUTO_SCRUB ?? 'critical').trim().toLowerCase()
       if (raw === '0' || raw === 'false' || raw === 'off') return 'off' as const

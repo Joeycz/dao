@@ -1,7 +1,8 @@
 import { lookup } from 'node:dns/promises'
+import { mkdirSync } from 'node:fs'
 import type { ServerResponse } from 'node:http'
 import { isIP } from 'node:net'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
 import serveStatic from '@fastify/static'
@@ -210,8 +211,11 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     allowStdio: config.allowControlPlaneStdioMcp,
     allowPrivateHttp: options.allowPrivateWebFetch,
   })
+  const workspaceDownloadsDir = join(dataDir, 'workspace', 'downloads')
+  mkdirSync(workspaceDownloadsDir, { recursive: true })
   const browser = createCdpBrowserManager({
     endpoint: config.browserWsEndpoint,
+    downloadPath: config.browserDownloadDir ?? (config.browserWsEndpoint ? workspaceDownloadsDir : undefined),
     db,
     sensitiveSites: config.sensitiveSites,
     autoScrubMode: config.browserAutoScrubMode,
@@ -251,6 +255,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     interactions: browserInteractions,
     secrets,
     getExecutionMode: () => provider.get().executionMode,
+    browserWorkspaceRoot: config.browserWorkspaceRoot,
+    blockedPathPrefixes: config.orgPolicy.blockedPathPrefixes,
     sensitiveSites: config.sensitiveSites,
     allowPrivateUrls: options.allowPrivateWebFetch,
     onBrowserTouched: jobId => browserTouchedJobs.add(jobId),

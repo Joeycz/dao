@@ -364,11 +364,14 @@ export function SettingsPage({
           <section className="card">
             <div className="card-head">
               <div>
-                <h3><Globe size={15} style={{ verticalAlign: -2, marginRight: 6 }} />云端远程浏览器（Xvfb + CDP）</h3>
+                <h3><Globe size={15} style={{ verticalAlign: -2, marginRight: 6 }} />云端工作站浏览器（Xvfb + CDP）</h3>
                 <p className="tab-hint">
                   {browserStatus?.configured
                     ? `${browserStatus.connected ? '已连接 CDP' : '按需就绪'} · 当前页：${browserStatus.currentUrl || 'about:blank'} · 高敏站点计数：${browserStatus.sensitiveOriginsCount}`
                     : '未检测到云端浏览器端点（通过 Docker compose.yaml 或 DAO_BROWSER_WS_ENDPOINT 自动接入）。'}
+                </p>
+                <p className="tab-hint" style={{ marginTop: 6 }}>
+                  安全建议：Dao 工作站容器内沙箱与浏览器共享 <code>/workspace</code> 文件系统（便于图片/视频上传与下载直通），控制面（数据库、模型密钥、凭证金库）保持独立容器隔离。推荐部署在独立、不存放宿主机敏感数据的干净服务器上，避免在同一浏览器中同时登录核心云控制台/网银与运行不可信外部脚本。
                 </p>
               </div>
               {browserStatus?.configured && (

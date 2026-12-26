@@ -1,6 +1,8 @@
 name: dao
 
 services:
+  # Unified Agent Workstation: isolated shell/dev runtime + headed Xvfb Chromium sharing /workspace.
+  # Physically separated from the dao control plane (/data, dao.db, LLM API keys, credential vault, host-net).
   sandbox:
     build:
       context: .
@@ -9,51 +11,28 @@ services:
         NODE_IMAGE: ${DAO_NODE_IMAGE:-node:24-bookworm-slim}
         APT_MIRROR: ${DAO_APT_MIRROR:-}
     restart: unless-stopped
+    shm_size: 2gb
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    cpus: ${DAO_SANDBOX_CPUS:-2.0}
+    cpus: ${DAO_SANDBOX_CPUS:-3.0}
     pids_limit: 1024
-    mem_limit: 4g
+    mem_limit: ${DAO_SANDBOX_MEM:-4g}
     tmpfs:
       - /tmp:size=512m,noexec
-    # Strictly isolated on sandbox-net: ZERO network route to dao:5370 or browser:9222.
-    # Communicates with control plane solely over the shared sandbox-sock Unix socket volume.
+    environment:
+      - DAO_BROWSER_HEADED=${DAO_BROWSER_HEADED:-1}
+    # Isolated on worker-net (never joins host-net; control plane dao:5370 actively blocks internal peer IPs).
     networks:
-      - sandbox-net
+      - worker-net
     volumes:
       - workspace:/workspace
       - sandbox-home:/home/node
       - sandbox-sock:/run/sandbox
-    healthcheck:
-      test: [CMD, node, -e, "process.exit(require('fs').statSync('/run/sandbox/exec.sock').isSocket() ? 0 : 1)"]
-      interval: 3s
-      retries: 15
-
-  browser:
-    build:
-      context: .
-      dockerfile: Dockerfile.browser
-      args:
-        DEBIAN_IMAGE: ${DAO_DEBIAN_IMAGE:-debian:bookworm-slim}
-        APT_MIRROR: ${DAO_APT_MIRROR:-}
-    restart: unless-stopped
-    shm_size: 2gb
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    cpus: ${DAO_BROWSER_CPUS:-2.0}
-    pids_limit: 512
-    mem_limit: 2g
-    environment:
-      - DAO_BROWSER_HEADED=${DAO_BROWSER_HEADED:-1}
-    # Isolated on browser-net (only dao + browser share this network; sandbox cannot reach CDP 9222).
-    networks:
-      - browser-net
-    volumes:
       - browser-profile:/profile
     healthcheck:
-      test: [CMD-SHELL, "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9223 && exec 4<>/dev/tcp/127.0.0.1/9222'"]
-      interval: 5s
-      retries: 15
+      test: [CMD, node, -e, "const fs=require('fs'),net=require('net');if(!fs.statSync('/run/sandbox/exec.sock').isSocket())process.exit(1);const ok=p=>new Promise(r=>{const s=net.connect(p,'127.0.0.1',()=>{s.destroy();r(true)});s.on('error',()=>r(false));s.setTimeout(1500,()=>{s.destroy();r(false)})});Promise.all([ok(9223),ok(9222)]).then(([a,b])=>process.exit(a&&b?0:1))"]
+      interval: 3s
+      retries: 20
 
   dao:
     build:
@@ -63,13 +42,12 @@ services:
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
     depends_on:
       sandbox: { condition: service_healthy }
-      browser: { condition: service_healthy }
     restart: unless-stopped
     ports:
       - "127.0.0.1:${DAO_PORT:-5370}:5370"
     networks:
       - host-net
-      - browser-net
+      - worker-net
     environment:
       - DEEPSEEK_API_KEY
       - DAO_MODEL
@@ -95,7 +73,9 @@ services:
       - DAO_CONTAINER=1
       - DAO_ORG_POLICY_PATH=/etc/dao/org-policy.json
       - DAO_SANDBOX_SOCKET=/run/sandbox/exec.sock
-      - DAO_BROWSER_WS_ENDPOINT=http://browser:9222
+      - DAO_BROWSER_WS_ENDPOINT=http://sandbox:9222
+      - DAO_BROWSER_WORKSPACE_ROOT=/workspace
+      - DAO_BROWSER_DOWNLOAD_DIR=/workspace/downloads
     volumes:
       - data:/data
       - workspace:/data/workspace
@@ -112,8 +92,7 @@ services:
 
 networks:
   host-net:
-  sandbox-net:
-  browser-net:
+  worker-net:
 
 volumes:
   data:

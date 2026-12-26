@@ -65,6 +65,23 @@ preflight_host() {
   fi
 }
 
+migrate_browser_profile_uid() {
+  # Upgrading from legacy 3-container (dao-browser UID 10001) to 2-container workstation (node UID 1000):
+  # stop legacy browser container and migrate dao_browser-profile ownership without losing logins.
+  if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq 'dao-browser-1'; then
+    info '检测到旧版独立 browser 容器，正在平滑迁移登录态至统一工作站容器...'
+    docker rm -f dao-browser-1 >/dev/null 2>&1 || true
+  fi
+  if docker volume inspect dao_browser-profile >/dev/null 2>&1; then
+    local uid
+    uid=$(docker run --rm -v dao_browser-profile:/profile:ro "${DAO_NODE_IMAGE:-node:24-bookworm-slim}" stat -c '%u' /profile 2>/dev/null || echo 1000)
+    if [[ "$uid" != "1000" ]]; then
+      info '正在将浏览器配置卷权限迁移至工作站用户（保留全部已登录会话）...'
+      docker run --rm -v dao_browser-profile:/profile "${DAO_NODE_IMAGE:-node:24-bookworm-slim}" chown -R 1000:1000 /profile
+    fi
+  fi
+}
+
 check_port_free() {
   local port=${DAO_PORT:-5370}
   if command -v lsof >/dev/null 2>&1 && lsof -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
@@ -125,8 +142,10 @@ case "$cmd" in
     check_docker
     check_port_free
     prompt_env_key_if_missing
-    info '正在构建并启动 Dao（控制面 + 隔离沙箱 + 云端浏览器）...'
-    docker compose --project-directory "$REPO_ROOT" -f "$REPO_ROOT/compose.yaml" up -d --build --wait
+    migrate_browser_profile_uid
+    info '安全建议：推荐部署在独立、不存放宿主机敏感数据的干净服务器上。'
+    info '正在构建并启动 Dao（隔离控制面 + 统一智能体工作站：沙箱与云端浏览器）...'
+    docker compose --project-directory "$REPO_ROOT" -f "$REPO_ROOT/compose.yaml" up -d --build --wait --remove-orphans
     info 'Dao 已就绪：http://127.0.0.1:'"${DAO_PORT:-5370}"
     if [[ -t 1 ]]; then
       info '签发首次一次性配对码（30 分钟有效）：'
@@ -177,7 +196,8 @@ case "$cmd" in
         info '拉取最新代码...'
         git pull --ff-only || die 'git pull 失败，请先处理本地修改后重试。'
       fi
-      dc up -d --build --wait
+      migrate_browser_profile_uid
+      dc up -d --build --wait --remove-orphans
       info 'Docker 实例升级完成（已自动保持原部署模式与数据卷）。'
     else
       check_node

@@ -46,6 +46,15 @@ export type HumanBrowserInput =
   | { kind: 'text'; text: string }
   | { kind: 'nav'; action: 'goto' | 'back' | 'forward' | 'reload'; url?: string }
 
+export interface BrowserDownloadItem {
+  guid: string
+  filename: string
+  url: string
+  savedPath: string
+  state: 'inProgress' | 'completed' | 'canceled'
+  updatedAt: number
+}
+
 export interface BlindFillResult {
   ok: boolean
   origin: string
@@ -222,6 +231,7 @@ const ISOLATED_BLIND_FILL_SCRIPT = `function(payload) {
 
 export function createCdpBrowserManager(options: {
   endpoint?: string
+  downloadPath?: string
   db?: DatabaseSync
   sensitiveSites?: string[]
   idleScrubMs?: number
@@ -229,6 +239,7 @@ export function createCdpBrowserManager(options: {
   autoScrubSensitive?: boolean
 }) {
   const endpoint = options.endpoint?.trim() || ''
+  const downloadPath = options.downloadPath?.trim() || ''
   const sensitiveSites = options.sensitiveSites ?? []
   const idleScrubMs = options.idleScrubMs ?? 30 * 60 * 1000
   const autoScrubMode: 'critical' | 'all' | 'off' = options.autoScrubMode
@@ -245,6 +256,7 @@ export function createCdpBrowserManager(options: {
   const criticalOrigins = new Set<string>()
   const ephemeralSecrets = new Set<string>()
   const refMap = new Map<string, AriaRefEntry>()
+  const recentDownloads: BrowserDownloadItem[] = []
   const screencastListeners = new Set<(frame: ScreencastFrameEvent) => void>()
   const loadWaiters = new Set<() => void>()
   let screencastActive = false
@@ -398,6 +410,27 @@ export function createCdpBrowserManager(options: {
             }
             return
           }
+          if (msg.method === 'Browser.downloadWillBegin' && msg.params) {
+            const guid = String(msg.params.guid || '')
+            const filename = String(msg.params.suggestedFilename || 'download')
+            const url = String(msg.params.url || '')
+            if (guid) {
+              const savedPath = downloadPath ? `${downloadPath.replace(/\/+$/, '')}/${filename}` : filename
+              recentDownloads.push({ guid, filename, url, savedPath, state: 'inProgress', updatedAt: Date.now() })
+              if (recentDownloads.length > 30) recentDownloads.splice(0, recentDownloads.length - 30)
+            }
+            return
+          }
+          if (msg.method === 'Browser.downloadProgress' && msg.params) {
+            const guid = String(msg.params.guid || '')
+            const state = String(msg.params.state || '')
+            const entry = recentDownloads.find(d => d.guid === guid)
+            if (entry && (state === 'inProgress' || state === 'completed' || state === 'canceled')) {
+              entry.state = state
+              entry.updatedAt = Date.now()
+            }
+            return
+          }
           if (msg.method === 'Page.screencastFrame' && msg.params) {
             const sessionId = Number(msg.params.sessionId ?? 0)
             const data = String(msg.params.data || '')
@@ -426,6 +459,15 @@ export function createCdpBrowserManager(options: {
     await send('Page.enable').catch(() => {})
     await send('Accessibility.enable').catch(() => {})
     await send('DOM.enable').catch(() => {})
+    if (downloadPath) {
+      await send('Browser.setDownloadBehavior', {
+        behavior: 'allow',
+        downloadPath,
+        eventsEnabled: true,
+      }).catch(() =>
+        send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath }).catch(() => {}),
+      )
+    }
     await send('Emulation.setDeviceMetricsOverride', {
       width: 1280,
       height: 800,
@@ -597,20 +639,26 @@ export function createCdpBrowserManager(options: {
       const resolved = await send('DOM.resolveNode', { backendNodeId: entry.backendDOMNodeId })
       const objectId = (resolved.object as { objectId?: string } | undefined)?.objectId
       if (objectId) {
-        await send('Runtime.callFunctionOn', {
+        const callRes = await send('Runtime.callFunctionOn', {
           objectId,
           arguments: [{ value }, { value: markSecret }],
           functionDeclaration: `function(v, secret) {
+            if (this.tagName === "INPUT" && this.type === "file") return "IS_FILE_INPUT";
             this.focus?.();
-            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-            if (setter && this.tagName === "INPUT") setter.call(this, v);
+            const proto = this.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+            if (setter && (this.tagName === "INPUT" || this.tagName === "TEXTAREA")) setter.call(this, v);
             else this.value = v;
             if (secret) this.setAttribute("data-dao-blind-filled", "1");
             this.dispatchEvent(new Event("input", { bubbles: true }));
             this.dispatchEvent(new Event("change", { bubbles: true }));
+            return "OK";
           }`,
           returnByValue: true,
         })
+        if ((callRes.result as { value?: string } | undefined)?.value === 'IS_FILE_INPUT') {
+          throw new Error('目标元素为文件上传控件（<input type="file">），不能用 browser_fill 填路径，请改用 browser_upload 工具传入 /workspace 文件路径')
+        }
         return { filled: `${target} (${entry.role} "${entry.name}")` }
       }
     }
@@ -618,9 +666,11 @@ export function createCdpBrowserManager(options: {
       expression: `(() => {
         const el = document.querySelector(${JSON.stringify(target)});
         if (!el) return "NOT_FOUND";
+        if (el.tagName === "INPUT" && el.type === "file") return "IS_FILE_INPUT";
         el.focus?.();
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-        if (setter && el.tagName === "INPUT") setter.call(el, ${JSON.stringify(value)});
+        const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (setter && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) setter.call(el, ${JSON.stringify(value)});
         else el.value = ${JSON.stringify(value)};
         ${markSecret ? 'el.setAttribute("data-dao-blind-filled", "1");' : ''}
         el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -629,10 +679,162 @@ export function createCdpBrowserManager(options: {
       })()`,
       returnByValue: true,
     })
-    if ((res.result as { value?: string } | undefined)?.value === 'NOT_FOUND') {
+    const outcome = (res.result as { value?: string } | undefined)?.value
+    if (outcome === 'NOT_FOUND') {
       throw new Error(`找不到可输入元素：${target}`)
     }
+    if (outcome === 'IS_FILE_INPUT') {
+      throw new Error('目标元素为文件上传控件（<input type="file">），不能用 browser_fill 填路径，请改用 browser_upload 工具传入 /workspace 文件路径')
+    }
     return { filled: target }
+  }
+
+  async function uploadFiles(target: string | undefined, files: string[]): Promise<{ matched: string; filesCount: number }> {
+    if (files.length === 0) throw new Error('至少需要提供一个待上传文件路径')
+    const exts = files.map(f => (f.split('.').pop() || '').toLowerCase())
+    const isImage = exts.every(e => ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'avif', 'svg'].includes(e))
+    const isVideo = exts.every(e => ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'avi'].includes(e))
+    const mediaHint = isImage ? 'image' : isVideo ? 'video' : 'any'
+
+    const describeElement = async (objectId: string): Promise<string> => {
+      const info = await send('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: `function() {
+          const parts = ['input[type="file"]'];
+          if (this.name) parts.push('name=' + this.name);
+          if (this.id) parts.push('#' + this.id);
+          if (this.accept) parts.push('accept=' + this.accept);
+          if (this.multiple) parts.push('multiple');
+          return parts.join(' ');
+        }`,
+        returnByValue: true,
+      }).catch(() => null)
+      return String((info?.result as { value?: string } | undefined)?.value || 'input[type="file"]')
+    }
+
+    const resolveBackendIdFromObject = async (objectId: string): Promise<number | undefined> => {
+      const desc = await send('DOM.describeNode', { objectId }).catch(() => null)
+      const bid = (desc?.node as { backendNodeId?: number } | undefined)?.backendNodeId
+      return typeof bid === 'number' ? bid : undefined
+    }
+
+    let targetObjectId: string | undefined
+    let targetBackendNodeId: number | undefined
+    let matchedLabel = target || 'input[type="file"]'
+
+    if (target) {
+      const entry = refMap.get(target)
+      if (entry?.backendDOMNodeId) {
+        const resolved = await send('DOM.resolveNode', { backendNodeId: entry.backendDOMNodeId })
+        const resolvedObjId = (resolved.object as { objectId?: string } | undefined)?.objectId
+        if (resolvedObjId) {
+          const located = await send('Runtime.callFunctionOn', {
+            objectId: resolvedObjId,
+            functionDeclaration: `function() {
+              if (this.tagName === "INPUT" && this.type === "file") return this;
+              const inside = this.querySelector?.('input[type="file"]');
+              if (inside) return inside;
+              let p = this.parentElement;
+              for (let i = 0; i < 3 && p; i++, p = p.parentElement) {
+                const near = p.querySelector?.('input[type="file"]');
+                if (near) return near;
+              }
+              return null;
+            }`,
+            returnByValue: false,
+          })
+          const foundObjId = (located.result as { objectId?: string } | undefined)?.objectId
+          if (foundObjId) {
+            targetObjectId = foundObjId
+            targetBackendNodeId = await resolveBackendIdFromObject(foundObjId) ?? entry.backendDOMNodeId
+            matchedLabel = `${target} -> ${await describeElement(foundObjId)}`
+          }
+        }
+      } else {
+        const evalRes = await send('Runtime.evaluate', {
+          expression: `(() => {
+            const el = document.querySelector(${JSON.stringify(target)});
+            if (!el) return null;
+            if (el.tagName === "INPUT" && el.type === "file") return el;
+            return el.querySelector?.('input[type="file"]') || el.parentElement?.querySelector?.('input[type="file"]') || null;
+          })()`,
+          returnByValue: false,
+        })
+        const foundObjId = (evalRes.result as { objectId?: string } | undefined)?.objectId
+        if (foundObjId) {
+          targetObjectId = foundObjId
+          targetBackendNodeId = await resolveBackendIdFromObject(foundObjId)
+          matchedLabel = await describeElement(foundObjId)
+        }
+      }
+      if (!targetObjectId && !targetBackendNodeId) {
+        throw new Error(`未在 ${target} 附近找到 <input type="file"> 文件上传控件；可先点击页面的图片/视频上传按钮，或省略 target 让系统自动匹配。`)
+      }
+    } else {
+      // Auto-select the best matching <input type="file"> across document + open Shadow DOMs.
+      const evalRes = await send('Runtime.evaluate', {
+        expression: `(() => {
+          const list = [];
+          const walk = (root) => {
+            if (!root) return;
+            const els = root.querySelectorAll ? root.querySelectorAll('input[type="file"]') : [];
+            for (const el of els) if (!el.disabled) list.push(el);
+            const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            for (const node of all) {
+              if (node.shadowRoot) walk(node.shadowRoot);
+            }
+          };
+          walk(document);
+          if (!list.length) return null;
+          const hint = ${JSON.stringify(mediaHint)};
+          const wantMulti = ${files.length > 1 ? 'true' : 'false'};
+          const score = (el) => {
+            let s = 0;
+            const acc = String(el.accept || '').toLowerCase();
+            if (hint === 'image') {
+              if (acc.includes('image') || acc.includes('.png') || acc.includes('.jpg') || acc.includes('.jpeg')) s += 30;
+              else if (acc.includes('video') || acc.includes('audio')) s -= 25;
+              else if (!acc) s += 5;
+            } else if (hint === 'video') {
+              if (acc.includes('video') || acc.includes('.mp4') || acc.includes('.mov')) s += 30;
+              else if (acc.includes('image') && !acc.includes('video')) s -= 25;
+              else if (!acc) s += 5;
+            } else {
+              if (!acc) s += 20;
+              else if (!acc.includes('image') && !acc.includes('video')) s += 15;
+            }
+            if (wantMulti && el.multiple) s += 10;
+            const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+            if (rect.width > 0 || rect.height > 0) s += 4;
+            const parentRect = el.parentElement?.getBoundingClientRect?.() || { width: 0, height: 0 };
+            if (parentRect.width > 0 && parentRect.height > 0) s += 6;
+            return s;
+          };
+          list.sort((a, b) => score(b) - score(a));
+          return list[0];
+        })()`,
+        returnByValue: false,
+      })
+      const foundObjId = (evalRes.result as { objectId?: string } | undefined)?.objectId
+      if (!foundObjId) {
+        throw new Error('当前页面未找到 <input type="file"> 文件上传控件。请先点击页面上的「图片 / 视频 / 上传」按钮展开控件后再调用 browser_upload。')
+      }
+      targetObjectId = foundObjId
+      targetBackendNodeId = await resolveBackendIdFromObject(foundObjId)
+      matchedLabel = await describeElement(foundObjId)
+    }
+
+    const setParams: Record<string, unknown> = { files }
+    if (targetBackendNodeId !== undefined) setParams.backendNodeId = targetBackendNodeId
+    else if (targetObjectId) setParams.objectId = targetObjectId
+
+    await send('DOM.setFileInputFiles', setParams)
+    if (screencastListeners.size > 0) schedulePostInputFrames([200, 800, 1600])
+    return { matched: matchedLabel, filesCount: files.length }
+  }
+
+  function getRecentDownloads(): BrowserDownloadItem[] {
+    return recentDownloads.slice()
   }
 
   async function pressKey(key: string): Promise<void> {
@@ -1279,6 +1481,8 @@ export function createCdpBrowserManager(options: {
     snapshot,
     click,
     fill,
+    uploadFiles,
+    getRecentDownloads,
     pressKey,
     scroll,
     waitFor,

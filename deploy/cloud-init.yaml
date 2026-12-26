@@ -44,8 +44,8 @@ write_files:
       fi
 
       cd /opt/dao
-      echo "[dao] Starting Dao control plane + isolated sandbox + Xvfb cloud browser..."
-      docker compose up -d --build --wait
+      echo "[dao] Starting Dao control plane + unified workstation (sandbox + Xvfb cloud browser)..."
+      docker compose up -d --build --wait --remove-orphans
 
       PAIR_CODE="$(docker compose exec -T dao node packages/server/main.ts pair cloud-init 30 | head -n 1)"
       printf '%s\n' "$PAIR_CODE" > /root/.dao-bootstrap-pair

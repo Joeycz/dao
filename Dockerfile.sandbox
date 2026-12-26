@@ -6,35 +6,42 @@ ENV NODE_ENV=production \
     DAO_WORKSPACE=/workspace \
     DAO_SANDBOX_HOME=/home/node \
     DAO_SANDBOX_SOCKET=/run/sandbox/exec.sock \
+    DAO_BROWSER_HEADED=1 \
     NPM_CONFIG_PREFIX=/home/node/.local \
     PIP_USER=1 \
     PYTHONUSERBASE=/home/node/.local \
     PATH=/home/node/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# Full developer workstation CLI toolkit inside the isolated sandbox container:
-# - Persistent /home/node allows autonomous user-space npm/pip/uv/tool installs without root.
-# - Still physically isolated from /data, dao.db, session secrets, and all LLM/vault API keys.
+# Unified Dao Agent Workstation container (isolated execution sandbox + headed Xvfb Chromium):
+# - Shares /workspace and /workspace/downloads seamlessly between shell tools and browser uploads/downloads.
+# - Persistent /home/node allows autonomous user-space npm/pip/tool installs without root.
+# - Still physically isolated from the control plane (/data, dao.db, session secrets, LLM keys, and host-net).
 RUN if [ -n "$APT_MIRROR" ]; then \
       sed -i "s|deb.debian.org|$APT_MIRROR|g; s|security.debian.org|$APT_MIRROR|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
     fi \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
-      bash build-essential ca-certificates curl fd-find git jq openssh-client \
-      procps python3 python3-pip python3-venv ripgrep sqlite3 tzdata unzip wget zip \
+      bash build-essential ca-certificates chromium curl fd-find ffmpeg \
+      fonts-noto-cjk fonts-noto-color-emoji git jq openssh-client \
+      procps python3 python3-pip python3-venv ripgrep socat sqlite3 tzdata unzip wget xauth xvfb zip \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 1001 dao-sock \
  && usermod -aG dao-sock node \
- && mkdir -p /workspace /home/node/.local/bin /run/sandbox \
- && chown -R node:node /workspace /home/node \
+ && mkdir -p /workspace /workspace/downloads /home/node/.local/bin /profile /run/sandbox /tmp/.X11-unix \
+ && chown -R node:node /workspace /home/node /profile \
  && chown node:dao-sock /run/sandbox \
- && chmod 700 /workspace /home/node \
- && chmod 2750 /run/sandbox
+ && chmod 700 /workspace /home/node /profile \
+ && chmod 2750 /run/sandbox \
+ && chmod 1777 /tmp/.X11-unix
 
 COPY package.json ./
+COPY deploy/worker-entrypoint.sh /app/worker-entrypoint.sh
 COPY packages/server/sandbox-worker.ts packages/server/sandbox-worker.ts
 COPY packages/server/memory.ts packages/server/memory.ts
 COPY packages/server/db.ts packages/server/db.ts
 COPY packages/shared/protocol.ts packages/shared/protocol.ts
+RUN chmod 755 /app/worker-entrypoint.sh
 
 USER node
-CMD ["node", "packages/server/sandbox-worker.ts"]
+EXPOSE 9222
+CMD ["/app/worker-entrypoint.sh"]

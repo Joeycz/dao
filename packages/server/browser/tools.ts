@@ -1,3 +1,5 @@
+import { lstatSync, realpathSync } from 'node:fs'
+import { basename, join, posix, relative, resolve, sep } from 'node:path'
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
 import type { BlindInputField, BlindInputFieldKind, ExecutionMode } from '../../shared/protocol.ts'
@@ -10,11 +12,73 @@ import type { CdpBrowserManager } from './cdp.ts'
 import type { BrowserInteractions } from './interactions.ts'
 import { classifySensitiveUrl, isHighRiskBrowserAction } from './sensitive-sites.ts'
 
+const MAX_BROWSER_UPLOAD_BYTES = 500 * 1024 * 1024 // 500 MB (covers images, PDFs, and HD short videos)
+const SENSITIVE_UPLOAD_BASENAME_RE = /^(\.env(\..+)?|id_rsa|id_ed25519|id_ecdsa|dao\.db(-wal|-shm)?|credentials\.json|secrets\.json)$/i
+const SENSITIVE_UPLOAD_EXT_RE = /\.(pem|key|p12|pfx|kdbx)$/i
+const SENSITIVE_UPLOAD_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws', '.kube'])
+
+function resolveSafeUploadPath(
+  rawInput: string,
+  workspaceRoot: string,
+  browserWorkspaceRoot: string | undefined,
+  blockedPrefixes: string[] = [],
+): { relPosix: string; browserPath: string; sizeBytes: number; name: string } {
+  const trimmed = rawInput.trim()
+  if (!trimmed || /^(~|@)|[:\\]/.test(trimmed)) {
+    throw new Error(`上传路径不合法（仅允许 /workspace 工作区内文件）：${rawInput}`)
+  }
+  const normalizedInput = trimmed === '/workspace'
+    ? ''
+    : trimmed.startsWith('/workspace/')
+      ? trimmed.slice('/workspace/'.length)
+      : trimmed
+  if (!normalizedInput) {
+    throw new Error('请指定工作区内的具体文件路径，不能上传整个目录')
+  }
+  const realRoot = realpathSync(workspaceRoot)
+  const candidate = resolve(realRoot, normalizedInput)
+  if (candidate !== realRoot && !candidate.startsWith(realRoot + sep)) {
+    throw new Error(`拒绝上传工作区外的文件：${rawInput}`)
+  }
+  const lst = lstatSync(candidate, { throwIfNoEntry: false })
+  if (!lst) throw new Error(`待上传文件不存在：${rawInput}`)
+  if (lst.isSymbolicLink()) throw new Error(`出于安全隔离，拒绝上传符号链接文件：${rawInput}`)
+  if (!lst.isFile()) throw new Error(`待上传目标不是普通文件：${rawInput}`)
+
+  const realFile = realpathSync(candidate)
+  if (!realFile.startsWith(realRoot + sep)) {
+    throw new Error(`拒绝上传逃逸工作区的文件：${rawInput}`)
+  }
+  const relPosix = relative(realRoot, realFile).split(sep).join('/')
+  const segments = relPosix.split('/')
+  if (segments.some(seg => SENSITIVE_UPLOAD_SEGMENTS.has(seg.toLowerCase()))) {
+    throw new Error(`拒绝上传敏感目录内的文件：${relPosix}`)
+  }
+  const name = basename(realFile)
+  if (SENSITIVE_UPLOAD_BASENAME_RE.test(name) || SENSITIVE_UPLOAD_EXT_RE.test(name)) {
+    throw new Error(`拒绝上传疑似密钥或敏感配置文件：${relPosix}`)
+  }
+  if (blockedPrefixes.some(p => relPosix === p || relPosix.startsWith(p + '/'))) {
+    throw new Error(`组织安全策略禁止访问该路径：${relPosix}`)
+  }
+  if (lst.size <= 0) throw new Error(`待上传文件为空（0 字节）：${relPosix}`)
+  if (lst.size > MAX_BROWSER_UPLOAD_BYTES) {
+    throw new Error(`待上传文件超过 500 MB 上限（当前 ${(lst.size / (1024 * 1024)).toFixed(1)} MB）：${relPosix}`)
+  }
+
+  const browserPath = browserWorkspaceRoot
+    ? (browserWorkspaceRoot.startsWith('/') ? posix.join(browserWorkspaceRoot, relPosix) : join(browserWorkspaceRoot, relPosix))
+    : realFile
+  return { relPosix, browserPath, sizeBytes: lst.size, name }
+}
+
 export function createBrowserTools(options: {
   browser: CdpBrowserManager
   interactions: BrowserInteractions
   secrets: SecretsVault
   getExecutionMode: () => ExecutionMode
+  browserWorkspaceRoot?: string
+  blockedPathPrefixes?: string[]
   sensitiveSites?: string[]
   allowPrivateUrls?: boolean
   onBrowserTouched?: (jobId: string) => void
@@ -179,6 +243,52 @@ export function createBrowserTools(options: {
         ctx.onSideEffect()
         const res = await options.browser.fill(params.target, resolvedValue, usedVault)
         return { content: [{ type: 'text', text: `已填写：${res.filled}` }], details: undefined }
+      },
+    })
+
+    const browserUpload = defineTool({
+      name: 'browser_upload',
+      label: 'browser_upload',
+      description: 'Upload one or more files (up to 9: images, videos, PDFs, etc.) from /workspace into a webpage <input type="file"> using native CDP DOM.setFileInputFiles. Omit target to auto-select the best matching file input on the current page (works even for hidden file inputs).',
+      parameters: Type.Object({
+        paths: Type.Array(Type.String({ description: 'Workspace-relative path or /workspace/... path (e.g. "assets/cover.png")' }), {
+          minItems: 1,
+          maxItems: 9,
+          description: 'List of files in /workspace to attach to the file input',
+        }),
+        target: Type.Optional(Type.String({ description: 'Optional @eN ref or CSS selector for the <input type="file"> (or its upload button container). Omit to auto-match by accept attribute.' })),
+      }),
+      async execute(_id, params) {
+        ctx.hooks.onActivity()
+        const resolved = params.paths.map(p =>
+          resolveSafeUploadPath(p, ctx.workspaceRoot, options.browserWorkspaceRoot, options.blockedPathPrefixes),
+        )
+        const currentUrl = options.browser.status().currentUrl
+        const onSensitive = currentUrl && /^https?:\/\//i.test(currentUrl)
+          ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive
+          : false
+        if (onSensitive && strictConfirm()) {
+          const names = resolved.map(r => r.relPosix).join(', ')
+          const approved = await ctx.hooks.approve({
+            kind: 'browser.action',
+            title: '敏感站点文件上传确认',
+            target: `${names.slice(0, 100)} @ ${currentUrl}`,
+            summary: `将在敏感站点上传 ${resolved.length} 个工作区文件（${names}）。`,
+            actionHash: computeActionHash({ kind: 'browser.action', target: `upload:${currentUrl}`, content: names }),
+          })
+          ctx.hooks.onActivity()
+          if (!approved) throw new Error('用户拒绝在敏感站点上传文件')
+        }
+        ctx.onSideEffect()
+        const res = await options.browser.uploadFiles(params.target, resolved.map(r => r.browserPath))
+        const summaryList = resolved.map(r => `${r.name} (${(r.sizeBytes / 1024).toFixed(1)} KB)`).join('、')
+        return {
+          content: [{
+            type: 'text',
+            text: `已通过原生文件控件（${res.matched}）注入 ${res.filesCount} 个文件：${summaryList}。请稍等片刻并调用 browser_wait / browser_snapshot / browser_screenshot 确认页面已显示上传预览后再提交。`,
+          }],
+          details: undefined,
+        }
       },
     })
 
@@ -404,6 +514,7 @@ export function createBrowserTools(options: {
       browserSnapshot,
       browserClick,
       browserFill,
+      browserUpload,
       browserPress,
       browserScroll,
       browserWait,

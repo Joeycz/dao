@@ -37,19 +37,28 @@ test('P0-03 & P0-05: base compose.yaml and mesh overlay unify project name, volu
   assert.match(meshYaml, /DAO_DEPLOY_PROFILE=private-mesh/)
   assert.match(baseYaml, /DAO_DEPLOY_PROFILE=\$\{DAO_DEPLOY_PROFILE:-docker-local\}/)
 
-  // Sandbox must only connect to sandbox-net (never host-net or browser-net)
-  const sandboxBlock = baseYaml.match(/  sandbox:[\s\S]*?\n  browser:/)
+  // Unified Agent Workstation (`sandbox`) shares /workspace & /profile for seamless browser upload/download,
+  // while staying strictly isolated on worker-net (never joins host-net, zero access to /data or LLM API keys).
+  const sandboxBlock = baseYaml.match(/  sandbox:[\s\S]*?\n  dao:/)
   assert.ok(sandboxBlock)
-  assert.match(sandboxBlock[0], /sandbox-net/)
-  assert.doesNotMatch(sandboxBlock[0], /browser-net/)
-  assert.doesNotMatch(sandboxBlock[0], /host-net/)
+  const sandboxActive = sandboxBlock[0].replace(/^\s*#.*$/gm, '')
+  assert.match(sandboxActive, /worker-net/)
+  assert.doesNotMatch(sandboxActive, /host-net/)
+  assert.doesNotMatch(sandboxActive, /data:\/data/)
+  assert.match(sandboxActive, /workspace:\/workspace/)
+  assert.match(sandboxActive, /browser-profile:\/profile/)
+  assert.match(sandboxActive, /cap_drop:\s*\[ALL\]/)
+  assert.match(sandboxActive, /no-new-privileges:true/)
 
-  // Browser must only connect to browser-net (never sandbox-net or host-net)
-  const browserBlock = baseYaml.match(/  browser:[\s\S]*?\n  dao:/)
-  assert.ok(browserBlock)
-  assert.match(browserBlock[0], /browser-net/)
-  assert.doesNotMatch(browserBlock[0], /sandbox-net/)
-  assert.doesNotMatch(browserBlock[0], /host-net/)
+  // Control plane (`dao`) connects to worker-net + host-net and maps workspace/download paths to the workstation.
+  const daoBlock = baseYaml.match(/  dao:[\s\S]*?\nnetworks:/)
+  assert.ok(daoBlock)
+  assert.match(daoBlock[0], /DAO_BROWSER_WS_ENDPOINT=http:\/\/sandbox:9222/)
+  assert.match(daoBlock[0], /DAO_BROWSER_WORKSPACE_ROOT=\/workspace/)
+  assert.match(daoBlock[0], /DAO_BROWSER_DOWNLOAD_DIR=\/workspace\/downloads/)
+
+  // Worker entrypoint must pass bash -n syntax check.
+  execFileSync('bash', ['-n', resolve(ROOT, 'deploy/worker-entrypoint.sh')], { stdio: 'pipe' })
 
   // mesh.sh must anchor to REPO_ROOT and layer root compose.yaml + deploy/mesh/compose.yaml, and pass bash -n
   assert.match(meshSh, /--project-directory "\$REPO_ROOT" -f "\$REPO_ROOT\/compose\.yaml" -f "\$SCRIPT_DIR\/compose\.yaml"/)

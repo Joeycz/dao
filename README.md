@@ -40,7 +40,9 @@
 ./install.sh local
 ```
 
-### 2. Docker 完整部署（推荐：含独立容器沙箱 + Xvfb 云端浏览器）
+### 2. Docker 完整部署（推荐：隔离控制面 + 统一智能体工作站容器）
+> **部署安全建议**：请优先将 Dao 部署在一台**独立、不存放敏感宿主机数据的干净服务器**上。控制面（`dao`）与智能体工作站（`sandbox`，内置沙箱与 Xvfb 有头浏览器）运行在独立容器与隔离网络中；工作站内部共享 `/workspace` 以确保图片/视频上传与下载无阻，控制面保存的数据库、模型密钥和凭证金库与工作站物理隔离。
+
 ```bash
 ./install.sh docker
 # 新购 Ubuntu 24.04 云主机零 SSH 初始化：直接将 deploy/cloud-init.yaml 贴入云厂商 User Data
@@ -73,8 +75,9 @@ DAO_MESH_TLS=proxy ./deploy/mesh/mesh.sh up mesh.example.com
 
 ## 安全边界诚实说明
 
-- **具备操作系统/容器级真实隔离**：Docker / Private Mesh 模式下，控制面（`dao`）、执行沙箱（`sandbox`）、云端浏览器（`browser`）运行在独立容器与分离网络中；`sandbox` 仅共享 Unix Socket 与 `/workspace`，无 `/data`、无 `dao.db`、无真实模型密钥，且无网络路由通向 `dao:5370` 或 `browser:9222`。
-- **依赖应用层策略与人工确认**：`native-local`（本机无容器沙箱）模式默认启用 `confirm-writes` 逐次确认，并结合本机内核调用者识别与高危命令拦截，但不等同于 OS 级强沙箱；生产或高自主场景请使用 Docker 独立沙箱模式。
+- **控制面与工作站物理隔离（推荐干净服务器部署）**：Docker / Private Mesh 模式下，控制面（`dao`）与统一智能体工作站（`sandbox`，内置沙箱工具链 + Xvfb 有头浏览器）运行在独立容器与分离网络中；工作站无 `/data`、无 `dao.db`、无真实模型 API Key、无凭证金库、无 `host-net` 路由，且控制面主动阻断内部容器 peer 访问 `dao:5370`。
+- **工作站内共享信任边界**：为避免多容器文件割裂、让图片/视频上传（`browser_upload`）与浏览器下载（`/workspace/downloads/`）对普通用户顺畅无阻，工作站内的执行沙箱与云端浏览器共享同一容器与 `/workspace` 文件系统。因此推荐部署在独立干净服务器上，并避免在同一浏览器会话中登录核心云控制台/网银的同时运行不可信外部脚本。
+- **本机无沙箱模式**：`native-local` 模式默认启用 `confirm-writes` 逐次确认，并结合本机内核调用者识别与高危命令拦截，但不等同于 OS 级强沙箱；高自主场景请使用 Docker 容器部署。
 - **平台验证范围**：Server / Web / macOS Desktop 及 `cua-driver` CLI 已在 macOS 环境完成验证；Windows / Linux 桌面客户端的本机驱动权限尚未真机验收，详见 `docs/04-mobile-protocol-and-v09-architecture.md`。
 
 ---

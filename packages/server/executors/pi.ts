@@ -61,7 +61,7 @@ function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false
   const runtime = createExtensionRuntime()
   const timePrefix = localTimeLabel ? `当前本地时间：${localTimeLabel}。` : ''
   const browserGuide = hasBrowser
-    ? '你已接入云端远程浏览器（browser_open / snapshot / click / fill / press / scroll / wait / tabs / extract / screenshot / browser_request_secret_input / browser_request_takeover）。浏览网页请先 browser_open 再 browser_snapshot 获取 @eN 元素引用操作；遇到登录账号密码/短信验证码时严禁让用户在聊天框发密码，必须调用 browser_request_secret_input 弹出隐私盲填框（输入内容绝不进入上下文）；遇到扫码登录、滑块验证码或复杂人工校验时调用 browser_request_takeover 让用户直接接管远程浏览器。'
+    ? '你已接入云端远程浏览器（browser_open / snapshot / click / fill / upload / press / scroll / wait / tabs / extract / screenshot / browser_request_secret_input / browser_request_takeover），且浏览器与沙箱共享 /workspace 文件系统。浏览网页请先 browser_open 再 browser_snapshot 获取 @eN 元素引用操作；上传本地图片、视频或文档到网页请务必使用 browser_upload（传入 /workspace 下的路径，可省略 target 自动匹配页面隐藏的文件上传控件，支持一次最多 9 个文件），严禁用 browser_fill 填文件路径，上传后请等待并用 snapshot/screenshot 确认预览就绪再提交；浏览器中下载的文件会自动落盘到 /workspace/downloads/ 可直接读取或交付；遇到登录账号密码/短信验证码时严禁让用户在聊天框发密码，必须调用 browser_request_secret_input 弹出隐私盲填框（输入内容绝不进入上下文）；遇到扫码登录、滑块验证码或复杂人工校验时调用 browser_request_takeover 让用户直接接管远程浏览器。'
     : ''
   const scheduleGuide = hasScheduler
     ? '你已接入定时任务工具（schedule_list / schedule_upsert / schedule_toggle / schedule_delete），当用户要求定时或预约执行某项任务时，可直接按用户本地时间创建周期或一次性定时任务并告知可在「定时任务」页面查看管理；除非用户主动询问或指定其他时区，无需刻意强调时区概念。'
