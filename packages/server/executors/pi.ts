@@ -52,7 +52,7 @@ export interface PiAdapterConfig {
   sandboxSocket?: string
   llmProxy?: LlmProxy
   getProvider?: () => { id?: string; apiKey: string; baseUrl: string; model: string; executionMode?: ExecutionMode }
-  resolveProviders?: (role: ProviderRole, overrideId?: string) => ResolvedProvider[]
+  resolveProviders?: (role: ProviderRole, overrideId?: string, opts?: { allowFailover?: boolean }) => ResolvedProvider[]
   getExecutionMode?: () => ExecutionMode
   getAllSecrets?: () => string[]
   extraTools?: (ctx: PiExtraToolContext) => ToolDefinition[] | Promise<ToolDefinition[]>
@@ -604,9 +604,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     return legacy?.executionMode ?? config.executionMode ?? 'autonomous'
   }
 
-  function resolveCandidates(role: ProviderRole, overrideId?: string): ResolvedProvider[] {
+  function resolveCandidates(role: ProviderRole, overrideId?: string, opts?: { allowFailover?: boolean }): ResolvedProvider[] {
     if (config.resolveProviders) {
-      return config.resolveProviders(role, overrideId)
+      return config.resolveProviders(role, overrideId, opts)
     }
     const p = config.getProvider
       ? config.getProvider()
@@ -624,6 +624,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       baseUrl: p.baseUrl,
       model: p.model,
       roles: ['primary', 'fast', 'vision'],
+      locality: 'external',
       priority: 0,
     }]
   }
@@ -748,8 +749,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     input: ExecutorRunInput,
     hooks: ExecutorHooks,
     onSideEffect: () => void,
+    onTextEmitted: () => void,
     turnStartedAt: number,
-  ): Promise<void> {
+  ): Promise<{ inputTokens: number; outputTokens: number }> {
     const { signal } = hooks
     signal.throwIfAborted()
     const mode = resolveMode()
@@ -760,14 +762,28 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     const pending = join(dir, 'pending.jsonl')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
 
-    // Pre-compaction flush: summarize & rotate long single-session transcript using fast provider when available.
+    // Pre-compaction flush: summarize & rotate long single-session transcript using fast provider via llmProxy when available
+    // so raw provider API keys never leave the control-plane egress proxy.
     if (config.memory) {
       const fastTarget = resolveCandidates('fast')[0] ?? candidate
-      const compacted = await config.memory.compactSessionIfNeeded(main, compactThreshold, {
-        llmTarget: fastTarget ? { baseUrl: fastTarget.baseUrl, apiKey: fastTarget.apiKey, model: fastTarget.model } : null,
-      })
-      if (compacted) {
-        hooks.onCompaction?.(compacted)
+      const compactLease = fastTarget && config.llmProxy
+        ? await config.llmProxy.issueLease({ baseUrl: fastTarget.baseUrl, apiKey: fastTarget.apiKey })
+        : null
+      try {
+        const compacted = await config.memory.compactSessionIfNeeded(main, compactThreshold, {
+          llmTarget: fastTarget
+            ? {
+                baseUrl: compactLease ? compactLease.baseUrl : fastTarget.baseUrl,
+                apiKey: compactLease ? compactLease.token : fastTarget.apiKey,
+                model: fastTarget.model,
+              }
+            : null,
+        })
+        if (compacted) {
+          hooks.onCompaction?.(compacted)
+        }
+      } finally {
+        compactLease?.revoke()
       }
     }
 
@@ -851,6 +867,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         session.subscribe(event => {
           hooks.onActivity()
           if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta' && !signal.aborted) {
+            onTextEmitted()
             hooks.onText(event.assistantMessageEvent.delta)
           } else if (event.type === 'tool_execution_start' && !signal.aborted) {
             const summary = formatToolSummary(event.toolName, event.args)
@@ -897,6 +914,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         })
         renameSync(pending, main)
         config.memory?.clearPendingCheckpoints()
+        return { inputTokens, outputTokens }
       } finally {
         hooks.onSteerReady?.(null)
         signal.removeEventListener('abort', abort)
@@ -914,23 +932,59 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     displayName: 'Pi',
     async run(input, hooks) {
       const startedAt = Date.now()
-      const candidates = resolveCandidates('primary', input.providerId)
+      const candidates = resolveCandidates('primary', input.providerId, { allowFailover: input.allowFailover })
       if (!candidates.length) throw new Error('请在服务端配置模型密钥')
 
       let hadSideEffect = false
+      let totalAttempt = 0
       let lastErrorMessage = 'Pi 执行失败，请检查模型地址、模型名称和服务状态'
 
       for (let idx = 0; idx < candidates.length; idx++) {
         const candidate = candidates[idx]!
         let attempt = 0
         while (true) {
+          totalAttempt++
+          const attemptStart = Date.now()
+          let emittedTextInAttempt = false
           try {
-            await runAttempt(candidate, input, hooks, () => { hadSideEffect = true }, startedAt)
+            const tokens = await runAttempt(
+              candidate,
+              input,
+              hooks,
+              () => { hadSideEffect = true },
+              () => { emittedTextInAttempt = true },
+              startedAt,
+            )
+            hooks.onAttempt?.({
+              attempt: totalAttempt,
+              providerId: candidate.id,
+              model: candidate.model,
+              status: 'ok',
+              errorCategory: null,
+              errorDetail: null,
+              inputTokens: tokens.inputTokens,
+              outputTokens: tokens.outputTokens,
+              durationMs: Math.max(0, Date.now() - attemptStart),
+              createdAt: Date.now(),
+            })
             return
           } catch (err) {
             hooks.signal.throwIfAborted()
             const classified = classifyError(err)
             lastErrorMessage = classified.userMessage
+            const safeDetail = scrubSecrets(err instanceof Error ? err.message : String(err), collectSecrets([candidate.apiKey])).slice(0, 240)
+            hooks.onAttempt?.({
+              attempt: totalAttempt,
+              providerId: candidate.id,
+              model: candidate.model,
+              status: 'failed',
+              errorCategory: classified.category,
+              errorDetail: safeDetail,
+              inputTokens: 0,
+              outputTokens: 0,
+              durationMs: Math.max(0, Date.now() - attemptStart),
+              createdAt: Date.now(),
+            })
             logError({
               jobId: input.jobId,
               providerId: candidate.id,
@@ -939,11 +993,12 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               category: classified.category,
               hadSideEffect,
               elapsedMs: Date.now() - startedAt,
-              detail: scrubSecrets(err instanceof Error ? err.message : String(err), collectSecrets([candidate.apiKey])).slice(0, 240),
+              detail: safeDetail,
             })
 
             // Never blindly retry a turn that already committed side effects to /workspace.
             if (classified.retryable && !hadSideEffect && attempt < retryDelays.length) {
+              if (emittedTextInAttempt) hooks.onOutputReset?.()
               const delay = retryDelays[attempt++]!
               hooks.onActivity()
               await sleepAbortable(delay, hooks.signal)
@@ -953,6 +1008,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
             // Priority failover to next enabled provider when no side effect occurred yet.
             const nextCandidate = candidates[idx + 1]
             if (classified.failoverEligible && !hadSideEffect && nextCandidate) {
+              if (emittedTextInAttempt) hooks.onOutputReset?.()
               hooks.onToolEvent?.({
                 id: `failover-${idx + 1}`,
                 tool: 'provider.failover',

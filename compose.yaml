@@ -88,6 +88,7 @@ services:
       - DAO_MAX_SSE_PER_SESSION
       - DAO_COMPACT_THRESHOLD_BYTES
       - DAO_LOCAL_CALLERS
+      - DAO_ALLOW_STDIO_MCP
       - DAO_DEPLOY_PROFILE=${DAO_DEPLOY_PROFILE:-docker-local}
       - DAO_CONTAINER=1
       - DAO_ORG_POLICY_PATH=/etc/dao/org-policy.json

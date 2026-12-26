@@ -181,7 +181,10 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   let broadcastGrants: ((count: number) => void) | undefined
   let emitStreamEvent: ((ev: import('../shared/protocol.ts').StreamEventPayload) => void) | undefined
   const secrets = createSecretsVault(db, auth.sessionSecret, count => broadcastGrants?.(count))
-  const mcpHost = createMcpHost(db, secrets)
+  const mcpHost = createMcpHost(db, secrets, {
+    allowStdio: config.allowControlPlaneStdioMcp,
+    allowPrivateHttp: options.allowPrivateWebFetch,
+  })
   const browser = createCdpBrowserManager({
     endpoint: config.browserWsEndpoint,
     db,
@@ -233,7 +236,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     dataDir,
     sandboxSocket: config.sandboxSocket,
     llmProxy,
-    resolveProviders: (role, overrideId) => provider.resolveRole(role, overrideId),
+    resolveProviders: (role, overrideId, opts) => provider.resolveRole(role, overrideId, opts),
     getExecutionMode: () => provider.get().executionMode,
     getAllSecrets: allSecrets,
     extraTools: ctx => [
@@ -370,6 +373,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     memory,
     notify,
     isConfigured: () => provider.get().configured,
+    getExecutionMode: () => provider.get().executionMode,
     onEvent(event) {
       for (const client of Array.from(clients)) {
         pushToClient(client, event)
@@ -605,6 +609,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         model: z.string().trim().min(1).max(128),
         apiKey: z.string().trim().max(512).optional(),
         roles: z.array(z.enum(['primary', 'fast', 'vision'])).min(1).max(3).optional(),
+        locality: z.enum(['private', 'external']).optional(),
         priority: z.number().int().min(0).max(999).optional(),
         enabled: z.boolean().optional(),
         testConnection: z.boolean().optional(),
@@ -627,6 +632,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
           model: body.model,
           apiKey: body.apiKey,
           roles: body.roles as ProviderRole[] | undefined,
+          locality: body.locality,
           priority: body.priority,
           enabled: body.enabled,
         }, session.deviceName)
@@ -983,6 +989,31 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       return ok
     })
 
+    // --- Mobile / Web Push Token Registration (P1-02 / P3-02) ---
+    api.post('/devices/push-token', async req => {
+      const session = reqSessions.get(req)!
+      const body = z.object({
+        platform: z.enum(['ios', 'android', 'harmonyos', 'web']),
+        token: z.string().trim().min(8).max(4096),
+      }).parse(req.body)
+      db.prepare(`
+        INSERT INTO push_tokens (session_id, platform, token, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+          platform = excluded.platform,
+          token = excluded.token,
+          updated_at = excluded.updated_at
+      `).run(session.id, body.platform, body.token, Date.now())
+      recordAudit(db, session.deviceName, 'push_token.registered', { platform: body.platform })
+      return ok
+    })
+
+    api.post('/devices/push-token/delete', async req => {
+      const session = reqSessions.get(req)!
+      db.prepare('DELETE FROM push_tokens WHERE session_id = ?').run(session.id)
+      return ok
+    })
+
     // --- Long-Term Memories ---
     api.get('/memories', async req => {
       const query = z.object({
@@ -1131,9 +1162,10 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       const body = z.object({
         prompt: z.string().trim().min(1).max(16000),
         providerId: z.string().trim().min(1).max(64).optional(),
+        allowFailover: z.boolean().optional(),
       }).parse(req.body)
       const result = timeline.runIdempotent('jobs:create', key, body, () => {
-        const job = timeline.enqueue(key, body.prompt, body.providerId)
+        const job = timeline.enqueue(key, body.prompt, body.providerId, { allowFailover: body.allowFailover })
         return { ok: true, id: job.id }
       })
       return result.body

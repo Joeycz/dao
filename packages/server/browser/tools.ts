@@ -1,30 +1,14 @@
-import { isIP } from 'node:net'
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
 import type { BlindInputField, BlindInputFieldKind, ExecutionMode } from '../../shared/protocol.ts'
 import type { PiExtraToolContext } from '../executors/pi.ts'
 import { computeActionHash } from '../executors/types.ts'
 import { scrubSecrets } from '../memory.ts'
+import { assertSafeOutboundUrl } from '../net-guard.ts'
 import type { SecretsVault } from '../secrets.ts'
 import type { CdpBrowserManager } from './cdp.ts'
 import type { BrowserInteractions } from './interactions.ts'
 import { classifySensitiveUrl, isHighRiskBrowserAction } from './sensitive-sites.ts'
-
-function isPrivateHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  if (lower === 'localhost' || lower.endsWith('.local') || lower.endsWith('.internal')) return true
-  const ipType = isIP(lower)
-  if (ipType === 4) {
-    const [a, b] = lower.split('.').map(Number)
-    if (a === 127 || a === 10 || a === 0 || (a === 169 && b === 254)) return true
-    if (a === 172 && b! >= 16 && b! <= 31) return true
-    if (a === 192 && b === 168) return true
-  }
-  if (ipType === 6 && (lower === '::1' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80'))) {
-    return true
-  }
-  return false
-}
 
 export function createBrowserTools(options: {
   browser: CdpBrowserManager
@@ -53,13 +37,7 @@ export function createBrowserTools(options: {
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
-        const parsed = new URL(params.url)
-        if (!['http:', 'https:'].includes(parsed.protocol)) {
-          throw new Error('仅允许打开 http:// 或 https:// 网页')
-        }
-        if (!options.allowPrivateUrls && isPrivateHost(parsed.hostname)) {
-          throw new Error('出于安全边界限制，云端浏览器禁止访问内网或本机地址')
-        }
+        const parsed = await assertSafeOutboundUrl(params.url, { allowPrivate: options.allowPrivateUrls })
         const check = classifySensitiveUrl(parsed.href, options.sensitiveSites)
         // In autonomous mode, open pages freely without interrupting the user; only prompt in strict confirm-writes mode.
         if (check.sensitive && strictConfirm()) {
@@ -158,8 +136,11 @@ export function createBrowserTools(options: {
         ctx.hooks.onActivity()
         const currentUrl = options.browser.status().currentUrl
         const onSensitive = currentUrl ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive : false
+        const currentOrigin = currentUrl && /^https?:\/\//i.test(currentUrl) ? new URL(currentUrl).origin : ''
         const resolvedValue = await options.secrets.resolveString(params.value, {
           purpose: `浏览器输入 ${params.target} (${currentUrl || 'unknown'})`,
+          scope: currentOrigin || undefined,
+          actionKind: 'browser.action',
           approve: ctx.hooks.approve,
         })
         if (onSensitive && strictConfirm() && resolvedValue === params.value) {

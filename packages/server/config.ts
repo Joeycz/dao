@@ -93,6 +93,11 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
   // docker-local relies on container network segmentation (sandbox has no network route to dao:5370),
   // and private-mesh relies on the trusted Unix socket + mesh identity header.
   const localCallerGuard = deployProfile === 'native-local' && env.DAO_LOCAL_CALLERS !== 'off' && env.DAO_LOCAL_CALLERS !== '0'
+  // Inside Docker containers, spawning arbitrary Stdio MCP binaries inside the control plane would expose /data/dao.db;
+  // disable Stdio MCP in container profiles by default unless explicitly opted in via DAO_ALLOW_STDIO_MCP=1.
+  const allowControlPlaneStdioMcp = deployProfile === 'native-local'
+    ? env.DAO_ALLOW_STDIO_MCP !== '0' && env.DAO_ALLOW_STDIO_MCP !== 'false'
+    : env.DAO_ALLOW_STDIO_MCP === '1' || env.DAO_ALLOW_STDIO_MCP === 'true'
 
   return {
     dataDir,
@@ -104,6 +109,7 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
     ownerLogin,
     executionMode,
     localCallerGuard,
+    allowControlPlaneStdioMcp,
     providerLocked: env.DAO_LOCK_PROVIDER === '1' || env.DAO_LOCK_PROVIDER === 'true',
     apiKey: env.DEEPSEEK_API_KEY?.trim() || '',
     model: env.DAO_MODEL || 'deepseek-flash',

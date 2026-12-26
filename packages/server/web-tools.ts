@@ -1,28 +1,9 @@
-import { isIP } from 'node:net'
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
 import type { PiExtraToolContext } from './executors/pi.ts'
 import { scrubSecrets } from './memory.ts'
+import { assertSafeOutboundUrl, safeFetchWithRedirects } from './net-guard.ts'
 import type { SecretsVault } from './secrets.ts'
-
-function isPrivateHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  if (lower === 'localhost' || lower.endsWith('.local') || lower.endsWith('.internal')) return true
-  const ipType = isIP(lower)
-  if (ipType === 4) {
-    const parts = lower.split('.').map(Number)
-    const [a, b] = parts
-    if (a === 127 || a === 10 || a === 0) return true
-    if (a === 169 && b === 254) return true
-    if (a === 172 && b! >= 16 && b! <= 31) return true
-    if (a === 192 && b === 168) return true
-    if (a === 100 && b! >= 64 && b! <= 127) return true
-  }
-  if (ipType === 6) {
-    if (lower === '::1' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80')) return true
-  }
-  return false
-}
 
 function stripHtml(html: string): string {
   return html
@@ -57,30 +38,26 @@ export function createWebTools(options: {
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
-        const parsed = new URL(params.url)
-        if (!['http:', 'https:'].includes(parsed.protocol)) {
-          throw new Error('仅支持 http:// 或 https:// 协议')
-        }
-        if (!options.allowPrivateUrls && isPrivateHost(parsed.hostname)) {
-          throw new Error('出于 SSRF 防护策略，禁止直接访问内网或本机地址')
-        }
+        const parsed = await assertSafeOutboundUrl(params.url, { allowPrivate: options.allowPrivateUrls })
 
         const resolvedHeaders: Record<string, string> = {
-          'User-Agent': 'DaoAgent/0.4',
+          'User-Agent': 'DaoAgent/0.9',
         }
         for (const [k, v] of Object.entries(params.headers ?? {})) {
           resolvedHeaders[k] = await options.secrets.resolveString(v, {
             purpose: `${params.method ?? 'GET'} ${parsed.origin}${parsed.pathname}`,
+            scope: parsed.origin,
+            actionKind: 'http.request',
             approve: ctx.hooks.approve,
           })
         }
 
-        const res = await fetch(parsed.href, {
+        const res = await safeFetchWithRedirects(parsed.href, {
           method: params.method ?? 'GET',
           headers: resolvedHeaders,
           body: params.method === 'POST' ? params.body : undefined,
           signal: AbortSignal.any([ctx.hooks.signal, AbortSignal.timeout(15_000)]),
-        })
+        }, { allowPrivate: options.allowPrivateUrls })
         const contentType = res.headers.get('content-type') || ''
         const rawText = await res.text()
         const cleaned = /text\/html/i.test(contentType) ? stripHtml(rawText) : rawText

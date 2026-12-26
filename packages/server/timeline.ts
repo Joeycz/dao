@@ -4,8 +4,11 @@ import type {
   ActionKind,
   Approval,
   ApprovalDecision,
+  ArtifactKind,
   ArtifactPayload,
+  ExecutionMode,
   Job,
+  JobAttempt,
   JobStatus,
   JobUsage,
   StreamEventPayload,
@@ -44,6 +47,9 @@ interface JobRow {
   output: string
   error: string | null
   executor: string
+  requested_provider_id: string | null
+  allow_failover: number
+  execution_mode: ExecutionMode | null
   created_at: number
   updated_at: number
 }
@@ -69,6 +75,19 @@ interface UsageRow {
   input_tokens: number
   output_tokens: number
   duration_ms: number
+}
+
+interface AttemptRow {
+  attempt: number
+  provider_id: string | null
+  model: string | null
+  status: 'ok' | 'failed'
+  error_category: string | null
+  error_detail: string | null
+  input_tokens: number
+  output_tokens: number
+  duration_ms: number
+  created_at: number
 }
 
 interface PendingApproval {
@@ -101,22 +120,29 @@ export function createTimeline(options: {
   memory: MemoryStore
   notify: NotificationSink
   isConfigured: () => boolean
+  getExecutionMode?: () => ExecutionMode
   onEvent: (event: NumberedStreamEvent) => void
   onJobDone?: (job: Job) => void | Promise<void>
 }) {
-  const { db, config, executor, memory, notify, isConfigured, onEvent, onJobDone } = options
+  const { db, config, executor, memory, notify, isConfigured, getExecutionMode, onEvent, onJobDone } = options
 
   const insertJob = db.prepare(`
-    INSERT INTO jobs (id, prompt, status, output, error, executor, created_at, updated_at)
-    VALUES (?, ?, ?, '', NULL, ?, ?, ?)
+    INSERT INTO jobs (id, prompt, status, output, error, executor, requested_provider_id, allow_failover, execution_mode, created_at, updated_at)
+    VALUES (?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?)
   `)
   const selectJobById = db.prepare('SELECT * FROM jobs WHERE id = ?')
   const selectNextQueued = db.prepare("SELECT * FROM jobs WHERE status = 'queued' ORDER BY seq LIMIT 1")
   const updateJobState = db.prepare('UPDATE jobs SET status = ?, output = ?, error = ?, updated_at = ? WHERE id = ?')
   const updateJobOutput = db.prepare('UPDATE jobs SET output = ?, updated_at = ? WHERE id = ?')
   const selectApprovalsByJob = db.prepare('SELECT * FROM approvals WHERE job_id = ? ORDER BY created_at ASC')
-  const selectImageArtifactsByJob = db.prepare("SELECT id, mime_type, created_at FROM artifacts WHERE job_id = ? AND mime_type LIKE 'image/%' ORDER BY created_at ASC")
+  const selectImageArtifactsByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, created_at FROM artifacts WHERE job_id = ? AND mime_type LIKE 'image/%' AND kind != 'deliverable' ORDER BY created_at ASC")
+  const selectDeliverablesByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, created_at FROM artifacts WHERE job_id = ? AND kind = 'deliverable' ORDER BY created_at ASC")
   const selectUsageByJob = db.prepare('SELECT provider_id, model, input_tokens, output_tokens, duration_ms FROM job_usage WHERE job_id = ?')
+  const selectAttemptsByJob = db.prepare('SELECT attempt, provider_id, model, status, error_category, error_detail, input_tokens, output_tokens, duration_ms, created_at FROM job_attempts WHERE job_id = ? ORDER BY attempt ASC')
+  const insertAttempt = db.prepare(`
+    INSERT INTO job_attempts (job_id, attempt, provider_id, model, status, error_category, error_detail, input_tokens, output_tokens, duration_ms, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
   const upsertUsage = db.prepare(`
     INSERT INTO job_usage (job_id, provider_id, model, input_tokens, output_tokens, duration_ms)
     VALUES (?, ?, ?, ?, ?, ?)
@@ -128,8 +154,8 @@ export function createTimeline(options: {
       duration_ms = excluded.duration_ms
   `)
   const insertArtifact = db.prepare(`
-    INSERT INTO artifacts (id, job_id, mime_type, byte_size, sha256, content, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO artifacts (id, job_id, mime_type, byte_size, sha256, content, filename, title, kind, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const insertApproval = db.prepare(`
     INSERT INTO approvals (id, job_id, kind, title, target, summary, action_hash, artifact_id, decision, created_at, decided_at, expires_at)
@@ -141,7 +167,6 @@ export function createTimeline(options: {
   let eventSeq = 0
   const ring: NumberedStreamEvent[] = []
   const pending = new Map<string, PendingApproval>()
-  const queuedProviderIds = new Map<string, string>()
   const inFlightAsync = new Map<string, { requestHash: string; promise: Promise<{ statusCode: number; body: unknown }> }>()
   let active: {
     job: Job
@@ -160,16 +185,33 @@ export function createTimeline(options: {
     onEvent(numbered)
   }
 
-  function saveArtifact(jobId: string, content: string, mimeType = 'text/plain; charset=utf-8'): string {
+  function saveArtifact(
+    jobId: string,
+    content: string,
+    mimeType = 'text/plain; charset=utf-8',
+    meta: { filename?: string; title?: string; kind?: ArtifactKind } = {},
+  ): string {
     const artifactId = randomUUID()
     const sha = createHash('sha256').update(content, 'utf8').digest('hex')
     const bytes = Buffer.byteLength(content, 'utf8')
     const now = Date.now()
-    insertArtifact.run(artifactId, jobId, mimeType, bytes, sha, content, now)
-    if (mimeType.startsWith('image/')) {
+    const kind: ArtifactKind = meta.kind ?? (mimeType.startsWith('image/') ? 'media' : 'general')
+    insertArtifact.run(artifactId, jobId, mimeType, bytes, sha, content, meta.filename ?? null, meta.title ?? null, kind, now)
+    if (mimeType.startsWith('image/') || kind === 'deliverable') {
       emit({
         type: 'job.artifact',
-        data: { jobId, artifact: { id: artifactId, mimeType, createdAt: now } },
+        data: {
+          jobId,
+          artifact: {
+            id: artifactId,
+            mimeType,
+            createdAt: now,
+            filename: meta.filename ?? null,
+            title: meta.title ?? null,
+            byteSize: bytes,
+            kind,
+          },
+        },
       })
     }
     return artifactId
@@ -177,8 +219,18 @@ export function createTimeline(options: {
 
   function hydrateJob(row: JobRow): Job {
     const approvals = (selectApprovalsByJob.all(row.id) as unknown as ApprovalRow[]).map(rowToApproval)
-    const mediaRows = selectImageArtifactsByJob.all(row.id) as { id: string; mime_type: string; created_at: number }[]
-    const mediaArtifacts = mediaRows.map(m => ({ id: m.id, mimeType: m.mime_type, createdAt: m.created_at }))
+    const mediaRows = selectImageArtifactsByJob.all(row.id) as Array<{
+      id: string; mime_type: string; filename: string | null; title: string | null; byte_size: number; kind: ArtifactKind; created_at: number
+    }>
+    const mediaArtifacts = mediaRows.map(m => ({
+      id: m.id, mimeType: m.mime_type, filename: m.filename, title: m.title, byteSize: m.byte_size, kind: m.kind, createdAt: m.created_at,
+    }))
+    const delivRows = selectDeliverablesByJob.all(row.id) as Array<{
+      id: string; mime_type: string; filename: string | null; title: string | null; byte_size: number; kind: ArtifactKind; created_at: number
+    }>
+    const deliverables = delivRows.map(m => ({
+      id: m.id, mimeType: m.mime_type, filename: m.filename, title: m.title, byteSize: m.byte_size, kind: m.kind, createdAt: m.created_at,
+    }))
     const usageRow = selectUsageByJob.get(row.id) as unknown as UsageRow | undefined
     const usage: JobUsage | null = usageRow
       ? {
@@ -189,20 +241,37 @@ export function createTimeline(options: {
           durationMs: usageRow.duration_ms,
         }
       : null
+    const attempts: JobAttempt[] = (selectAttemptsByJob.all(row.id) as unknown as AttemptRow[]).map(a => ({
+      attempt: a.attempt,
+      providerId: a.provider_id,
+      model: a.model,
+      status: a.status,
+      errorCategory: a.error_category,
+      errorDetail: a.error_detail,
+      inputTokens: a.input_tokens,
+      outputTokens: a.output_tokens,
+      durationMs: a.duration_ms,
+      createdAt: a.created_at,
+    }))
     return {
       seq: row.seq,
       id: row.id,
       prompt: row.prompt,
       status: row.status,
       waitingReason: active?.job.id === row.id ? (active.job.waitingReason ?? null) : null,
-      output: row.output,
+      output: active?.job.id === row.id ? active.job.output : row.output,
       error: row.error,
       executor: row.executor,
+      requestedProviderId: row.requested_provider_id ?? null,
+      allowFailover: row.allow_failover !== 0,
+      executionMode: row.execution_mode ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       approvals,
       mediaArtifacts,
+      deliverables,
       usage,
+      attempts,
     }
   }
 
@@ -259,7 +328,7 @@ export function createTimeline(options: {
     let artifactId: string | null = null
 
     if (request.artifactContent !== undefined) {
-      artifactId = saveArtifact(job.id, request.artifactContent, request.artifactMimeType ?? 'text/plain; charset=utf-8')
+      artifactId = saveArtifact(job.id, request.artifactContent, request.artifactMimeType ?? 'text/plain; charset=utf-8', { kind: 'approval' })
     }
 
     const expiresAt = now + config.approvalTtlMs
@@ -328,8 +397,8 @@ export function createTimeline(options: {
       const row = selectNextQueued.get() as unknown as JobRow | undefined
       if (!row) return
       const job = hydrateJob(row)
-      const providerId = queuedProviderIds.get(job.id)
-      queuedProviderIds.delete(job.id)
+      const providerId = row.requested_provider_id ?? undefined
+      const allowFailover = row.allow_failover !== 0
       const controller = new AbortController()
       const { signal } = controller
       const checkIntervalMs = Math.min(1000, Math.max(25, Math.floor(config.silenceTimeoutMs / 4)))
@@ -377,10 +446,23 @@ export function createTimeline(options: {
       }
 
       try {
-        await executor.run({ jobId: job.id, prompt: job.prompt, providerId }, {
+        await executor.run({ jobId: job.id, prompt: job.prompt, providerId, allowFailover }, {
           signal,
           onActivity() {
             state.lastActivityAt = Date.now()
+          },
+          onOutputReset() {
+            if (signal.aborted) return
+            if (deltaTimer) {
+              clearTimeout(deltaTimer)
+              deltaTimer = undefined
+            }
+            deltaBuf = ''
+            job.output = ''
+            const now = Date.now()
+            job.updatedAt = now
+            updateJobOutput.run('', now, job.id)
+            emit({ type: 'job.output.reset', data: { jobId: job.id, updatedAt: now } })
           },
           onToolEvent(activity) {
             if (signal.aborted) return
@@ -392,11 +474,31 @@ export function createTimeline(options: {
             upsertUsage.run(job.id, usage.providerId, usage.model, usage.inputTokens, usage.outputTokens, usage.durationMs)
             emit({ type: 'job.usage', data: { jobId: job.id, usage } })
           },
+          onAttempt(attempt) {
+            insertAttempt.run(
+              job.id,
+              attempt.attempt,
+              attempt.providerId,
+              attempt.model,
+              attempt.status,
+              attempt.errorCategory,
+              attempt.errorDetail,
+              attempt.inputTokens,
+              attempt.outputTokens,
+              attempt.durationMs,
+              attempt.createdAt,
+            )
+            job.attempts = [...(job.attempts ?? []), attempt]
+          },
           onCompaction(record) {
             emit({ type: 'compaction.created', data: record })
           },
           onSaveArtifact(artifact) {
-            return saveArtifact(job.id, artifact.content, artifact.mimeType)
+            return saveArtifact(job.id, artifact.content, artifact.mimeType, {
+              filename: artifact.filename,
+              title: artifact.title,
+              kind: artifact.kind,
+            })
           },
           onSteerReady(steerFn) {
             state.steerFn = steerFn
@@ -537,7 +639,7 @@ export function createTimeline(options: {
 
   function getArtifact(id: string): ArtifactPayload | null {
     const row = db.prepare(
-      'SELECT id, job_id, mime_type, byte_size, sha256, content FROM artifacts WHERE id = ?',
+      'SELECT id, job_id, mime_type, byte_size, sha256, content, filename, title, kind, created_at FROM artifacts WHERE id = ?',
     ).get(id) as {
       id: string
       job_id: string
@@ -545,6 +647,10 @@ export function createTimeline(options: {
       byte_size: number
       sha256: string
       content: string
+      filename: string | null
+      title: string | null
+      kind: ArtifactKind
+      created_at: number
     } | undefined
     if (!row) return null
     return {
@@ -554,19 +660,24 @@ export function createTimeline(options: {
       byteSize: row.byte_size,
       sha256: row.sha256,
       content: row.content,
+      filename: row.filename,
+      title: row.title,
+      kind: row.kind,
+      createdAt: row.created_at,
     }
   }
 
-  function enqueue(id: string, prompt: string, providerId?: string) {
+  function enqueue(id: string, prompt: string, providerId?: string, opts: { allowFailover?: boolean } = {}) {
     const existing = selectJobById.get(id) as unknown as JobRow | undefined
     if (existing) {
       if (existing.prompt !== prompt) throw new RequestError(422, '同一发送标识不能用于不同消息')
       return hydrateJob(existing)
     }
     if (!isConfigured()) throw new RequestError(503, '请先配置模型 API Key')
-    if (providerId) queuedProviderIds.set(id, providerId)
     const now = Date.now()
-    insertJob.run(id, prompt, 'queued', executor.id, now, now)
+    const allowFailover = opts.allowFailover === false ? 0 : 1
+    const execMode = getExecutionMode ? getExecutionMode() : config.executionMode
+    insertJob.run(id, prompt, 'queued', executor.id, providerId ?? null, allowFailover, execMode, now, now)
     const created = hydrateJob(selectJobById.get(id) as unknown as JobRow)
     emit({ type: 'job.created', data: created })
     start()
@@ -591,7 +702,6 @@ export function createTimeline(options: {
   function cancel(id: string, actor = 'owner') {
     const row = selectJobById.get(id) as unknown as JobRow | undefined
     if (!row) throw new RequestError(404, '任务不存在')
-    queuedProviderIds.delete(id)
     if (active?.job.id === id) {
       active.controller.abort(new Error('user-cancelled'))
       transition(active.job, 'cancelled', null)

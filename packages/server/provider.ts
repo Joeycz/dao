@@ -1,8 +1,9 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { DeployProfile, ExecutionMode, IsolationLevel, ProviderEntry, ProviderRole, ProviderStatus } from '../shared/protocol.ts'
+import type { DeployProfile, ExecutionMode, IsolationLevel, ProviderEntry, ProviderLocality, ProviderRole, ProviderStatus } from '../shared/protocol.ts'
 import type { Config } from './config.ts'
 import { recordAudit } from './db.ts'
+import { isPrivateHostnameLiteral } from './net-guard.ts'
 
 export interface ResolvedProvider {
   id: string
@@ -11,6 +12,7 @@ export interface ResolvedProvider {
   baseUrl: string
   model: string
   roles: ProviderRole[]
+  locality: ProviderLocality
   priority: number
 }
 
@@ -37,10 +39,20 @@ interface ProviderRow {
   api_key_enc: string
   key_hint: string
   roles_json: string
+  locality?: ProviderLocality
   priority: number
   enabled: number
   created_at: number
   updated_at: number
+}
+
+export function inferProviderLocality(baseUrl: string): ProviderLocality {
+  try {
+    const parsed = new URL(baseUrl)
+    return isPrivateHostnameLiteral(parsed.hostname) ? 'private' : 'external'
+  } catch {
+    return 'external'
+  }
 }
 
 function maskKey(key: string): string | null {
@@ -146,6 +158,7 @@ export function createProviderStore(
         model: config.model,
         keyHint: maskKey(config.apiKey),
         roles: ['primary', 'fast', 'vision'],
+        locality: inferProviderLocality(config.baseUrl),
         priority: 0,
         enabled: true,
         createdAt: 0,
@@ -161,6 +174,7 @@ export function createProviderStore(
         model: r.model,
         keyHint: r.key_hint || null,
         roles: JSON.parse(r.roles_json) as ProviderRole[],
+        locality: r.locality === 'private' ? 'private' : inferProviderLocality(r.base_url),
         priority: r.priority,
         enabled: r.enabled === 1,
         createdAt: r.created_at,
@@ -175,6 +189,7 @@ export function createProviderStore(
         model: config.model,
         keyHint: maskKey(config.apiKey),
         roles: ['primary', 'fast'],
+        locality: inferProviderLocality(config.baseUrl),
         priority: 0,
         enabled: true,
         createdAt: 0,
@@ -184,7 +199,11 @@ export function createProviderStore(
     return []
   }
 
-  function resolveRole(role: ProviderRole, overrideId?: string): ResolvedProvider[] {
+  function resolveRole(
+    role: ProviderRole,
+    overrideId?: string,
+    options: { allowFailover?: boolean } = {},
+  ): ResolvedProvider[] {
     if (config.providerLocked) {
       if (!config.apiKey) return []
       return [{
@@ -194,6 +213,7 @@ export function createProviderStore(
         baseUrl: config.baseUrl,
         model: config.model,
         roles: ['primary', 'fast', 'vision'],
+        locality: inferProviderLocality(config.baseUrl),
         priority: 0,
       }]
     }
@@ -211,6 +231,7 @@ export function createProviderStore(
           baseUrl: row.base_url,
           model: row.model,
           roles: JSON.parse(row.roles_json) as ProviderRole[],
+          locality: row.locality === 'private' ? 'private' : inferProviderLocality(row.base_url),
           priority: row.priority,
         })
       } catch { /* skip unreadable entry */ }
@@ -224,6 +245,7 @@ export function createProviderStore(
         baseUrl: config.baseUrl,
         model: config.model,
         roles: ['primary', 'fast'],
+        locality: inferProviderLocality(config.baseUrl),
         priority: 0,
       })
     }
@@ -233,17 +255,31 @@ export function createProviderStore(
       if (item && !ordered.some(x => x.id === item.id)) ordered.push(item)
     }
 
-    if (overrideId) {
-      pushUnique(allEnabled.find(p => p.id === overrideId))
+    const explicitMatch = overrideId ? allEnabled.find(p => p.id === overrideId) : undefined
+    if (explicitMatch) {
+      pushUnique(explicitMatch)
+      if (options.allowFailover === false) {
+        return ordered
+      }
     }
-    for (const p of allEnabled) {
+
+    // Strict data-boundary rule: if the chosen/highest-priority provider is `private` (local/intranet),
+    // NEVER silently fail over to an `external` public cloud model without explicit user authorization!
+    const anchor = explicitMatch
+      ?? allEnabled.find(p => p.roles.includes(role))
+      ?? allEnabled.find(p => p.roles.includes('primary'))
+      ?? allEnabled[0]
+    const restrictToPrivate = anchor?.locality === 'private'
+    const eligible = restrictToPrivate ? allEnabled.filter(p => p.locality === 'private') : allEnabled
+
+    for (const p of eligible) {
       if (p.roles.includes(role)) pushUnique(p)
     }
     // Fallback to primary providers if requested role has no dedicated match (e.g. fast falls back to primary).
-    for (const p of allEnabled) {
+    for (const p of eligible) {
       if (p.roles.includes('primary')) pushUnique(p)
     }
-    for (const p of allEnabled) {
+    for (const p of eligible) {
       pushUnique(p)
     }
     return ordered
@@ -306,6 +342,7 @@ export function createProviderStore(
     model: string
     apiKey?: string
     roles?: ProviderRole[]
+    locality?: ProviderLocality
     priority?: number
     enabled?: boolean
   }, actor = 'owner'): ProviderEntry {
@@ -330,13 +367,14 @@ export function createProviderStore(
 
     const nextName = (input.name?.trim() || existing?.name || nextModel).slice(0, 64)
     const nextRoles = normalizeRoles(input.roles ?? (existing ? JSON.parse(existing.roles_json) as ProviderRole[] : ['primary', 'fast']))
+    const nextLocality: ProviderLocality = input.locality ?? inferProviderLocality(nextBaseUrl)
     const nextPriority = Number.isInteger(input.priority) ? input.priority! : (existing?.priority ?? 0)
     const nextEnabled = input.enabled === undefined ? (existing ? existing.enabled : 1) : (input.enabled ? 1 : 0)
     const now = Date.now()
 
     db.prepare(`
-      INSERT INTO providers (id, name, base_url, model, api_key_enc, key_hint, roles_json, priority, enabled, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO providers (id, name, base_url, model, api_key_enc, key_hint, roles_json, locality, priority, enabled, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         base_url = excluded.base_url,
@@ -344,10 +382,11 @@ export function createProviderStore(
         api_key_enc = excluded.api_key_enc,
         key_hint = excluded.key_hint,
         roles_json = excluded.roles_json,
+        locality = excluded.locality,
         priority = excluded.priority,
         enabled = excluded.enabled,
         updated_at = excluded.updated_at
-    `).run(id, nextName, nextBaseUrl, nextModel, nextApiKeyEnc, nextKeyHint, JSON.stringify(nextRoles), nextPriority, nextEnabled, existing?.created_at ?? now, now)
+    `).run(id, nextName, nextBaseUrl, nextModel, nextApiKeyEnc, nextKeyHint, JSON.stringify(nextRoles), nextLocality, nextPriority, nextEnabled, existing?.created_at ?? now, now)
 
     // Keep legacy meta keys updated for default entry compatibility.
     if (id === 'default') {
@@ -362,6 +401,7 @@ export function createProviderStore(
       baseUrl: nextBaseUrl,
       model: nextModel,
       roles: nextRoles,
+      locality: nextLocality,
       priority: nextPriority,
       enabled: nextEnabled === 1,
       keyUpdated: !!(input.apiKey && input.apiKey.trim()),
@@ -374,6 +414,7 @@ export function createProviderStore(
       model: nextModel,
       keyHint: nextKeyHint,
       roles: nextRoles,
+      locality: nextLocality,
       priority: nextPriority,
       enabled: nextEnabled === 1,
       createdAt: existing?.created_at ?? now,

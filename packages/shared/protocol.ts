@@ -14,6 +14,7 @@ export type IsolationLevel = 'container-sandbox' | 'sandbox-unavailable' | 'nati
 export type AccessLevel = 'auto' | 'ask' | 'never'
 
 export type ProviderRole = 'primary' | 'fast' | 'vision'
+export type ProviderLocality = 'private' | 'external'
 
 export type ProviderEntry = {
   id: string
@@ -22,6 +23,7 @@ export type ProviderEntry = {
   model: string
   keyHint: string | null
   roles: ProviderRole[]
+  locality: ProviderLocality
   priority: number
   enabled: boolean
   createdAt: number
@@ -40,6 +42,7 @@ export type LiveGrant = {
   id: string
   kind: 'secret' | 'mcp' | 'computer'
   target: string
+  scope?: string | null
   grantedBy: string
   createdAt: number
   expiresAt: number
@@ -119,11 +122,30 @@ export type JobUsage = {
   durationMs: number
 }
 
+export type JobAttempt = {
+  attempt: number
+  providerId: string | null
+  model: string | null
+  status: 'ok' | 'failed'
+  errorCategory: string | null
+  errorDetail: string | null
+  inputTokens: number
+  outputTokens: number
+  durationMs: number
+  createdAt: number
+}
+
+export type ArtifactKind = 'general' | 'approval' | 'media' | 'deliverable'
+
 export type JobMediaArtifact = {
   id: string
   mimeType: string
   createdAt: number
   label?: string
+  filename?: string | null
+  title?: string | null
+  byteSize?: number
+  kind?: ArtifactKind
 }
 
 export type Job = {
@@ -135,11 +157,16 @@ export type Job = {
   output: string
   error: string | null
   executor: string
+  requestedProviderId?: string | null
+  allowFailover?: boolean
+  executionMode?: ExecutionMode | null
   createdAt: number
   updatedAt: number
   approvals: Approval[]
   mediaArtifacts?: JobMediaArtifact[]
+  deliverables?: JobMediaArtifact[]
   usage?: JobUsage | null
+  attempts?: JobAttempt[]
 }
 
 export type CompactionRecord = {
@@ -259,6 +286,10 @@ export type ArtifactPayload = {
   byteSize: number
   sha256: string
   content: string
+  filename?: string | null
+  title?: string | null
+  kind?: ArtifactKind
+  createdAt?: number
 }
 
 export type SessionInfo = {
@@ -307,6 +338,7 @@ export type StreamEventPayload =
   | { type: 'resync'; data: { lastEventId: number; bootId?: string } }
   | { type: 'job.created'; data: Job }
   | { type: 'job.delta'; data: { jobId: string; delta: string; updatedAt: number } }
+  | { type: 'job.output.reset'; data: { jobId: string; updatedAt: number } }
   | { type: 'job.tool'; data: { jobId: string; activity: ToolActivity } }
   | { type: 'job.steered'; data: { jobId: string; note: string; at: number } }
   | { type: 'job.usage'; data: { jobId: string; usage: JobUsage } }

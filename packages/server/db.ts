@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 3
+export const SCHEMA_VERSION = 4
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -216,6 +216,87 @@ function migrateToV3(db: DatabaseSync) {
   `)
 }
 
+function migrateToV4(db: DatabaseSync) {
+  const jobCols = new Set(
+    (db.prepare('PRAGMA table_info(jobs)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!jobCols.has('requested_provider_id')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN requested_provider_id TEXT;')
+  }
+  if (!jobCols.has('allow_failover')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN allow_failover INTEGER NOT NULL DEFAULT 1;')
+  }
+  if (!jobCols.has('execution_mode')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN execution_mode TEXT;')
+  }
+
+  const provCols = new Set(
+    (db.prepare('PRAGMA table_info(providers)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!provCols.has('locality')) {
+    db.exec("ALTER TABLE providers ADD COLUMN locality TEXT NOT NULL DEFAULT 'external';")
+    // Backfill private locality for existing local/RFC1918/internal providers.
+    const rows = db.prepare('SELECT id, base_url FROM providers').all() as { id: string; base_url: string }[]
+    const upd = db.prepare("UPDATE providers SET locality = 'private' WHERE id = ?")
+    for (const row of rows) {
+      try {
+        const host = new URL(row.base_url).hostname.toLowerCase().replace(/^\[|\]$/g, '')
+        if (
+          host === 'localhost'
+          || host === '127.0.0.1'
+          || host === '::1'
+          || host.startsWith('10.')
+          || host.startsWith('192.168.')
+          || /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+          || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
+          || host.endsWith('.local')
+          || host.endsWith('.internal')
+        ) {
+          upd.run(row.id)
+        }
+      } catch { /* ignore invalid URL */ }
+    }
+  }
+
+  const artCols = new Set(
+    (db.prepare('PRAGMA table_info(artifacts)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!artCols.has('filename')) {
+    db.exec('ALTER TABLE artifacts ADD COLUMN filename TEXT;')
+  }
+  if (!artCols.has('title')) {
+    db.exec('ALTER TABLE artifacts ADD COLUMN title TEXT;')
+  }
+  if (!artCols.has('kind')) {
+    db.exec("ALTER TABLE artifacts ADD COLUMN kind TEXT NOT NULL DEFAULT 'general';")
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS job_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+      attempt INTEGER NOT NULL,
+      provider_id TEXT,
+      model TEXT,
+      status TEXT NOT NULL,
+      error_category TEXT,
+      error_detail TEXT,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_job_attempts_job ON job_attempts(job_id, attempt);
+
+    CREATE TABLE IF NOT EXISTS push_tokens (
+      session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+      platform TEXT NOT NULL CHECK (platform IN ('ios', 'android', 'harmonyos', 'web')),
+      token TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `)
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -237,6 +318,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 1) migrateToV1(db)
       if (currentVersion < 2) migrateToV2(db)
       if (currentVersion < 3) migrateToV3(db)
+      if (currentVersion < 4) migrateToV4(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

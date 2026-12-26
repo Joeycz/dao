@@ -10,6 +10,7 @@ import { recordAudit } from './db.ts'
 import type { PiExtraToolContext } from './executors/pi.ts'
 import { computeActionHash } from './executors/types.ts'
 import { scrubSecrets } from './memory.ts'
+import { assertSafeOutboundUrl } from './net-guard.ts'
 import type { SecretsVault } from './secrets.ts'
 
 interface McpServerRow {
@@ -40,7 +41,13 @@ function slugify(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 32) || 'mcp'
 }
 
-export function createMcpHost(db: DatabaseSync, secrets: SecretsVault) {
+export function createMcpHost(
+  db: DatabaseSync,
+  secrets: SecretsVault,
+  options: { allowStdio?: boolean; allowPrivateHttp?: boolean } = {},
+) {
+  const allowStdio = options.allowStdio !== false
+  const allowPrivateHttp = options.allowPrivateHttp === true
   const connections = new Map<string, ActiveConnection>()
   const lastErrors = new Map<string, string>()
 
@@ -101,13 +108,20 @@ export function createMcpHost(db: DatabaseSync, secrets: SecretsVault) {
 
     try {
       if (row.transport === 'stdio') {
+        if (!allowStdio) {
+          throw new Error('容器控制面默认禁用 Stdio MCP（避免暴露 /data/dao.db），请改用独立 HTTP MCP 或显式配置 DAO_ALLOW_STDIO_MCP=1')
+        }
         if (!cfg.command) throw new Error('Stdio MCP 缺少 command 配置')
         const env: Record<string, string> = {
           PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
           HOME: process.env.HOME || '/tmp',
         }
         for (const [k, v] of Object.entries(cfg.env ?? {})) {
-          env[k] = await secrets.resolveString(v, { purpose: `MCP(${row.name}) 环境变量 ${k}` })
+          env[k] = await secrets.resolveString(v, {
+            purpose: `MCP(${row.name}) 环境变量 ${k}`,
+            scope: `mcp:${row.id}`,
+            actionKind: 'mcp.call',
+          })
         }
         transport = new StdioClientTransport({
           command: cfg.command,
@@ -117,11 +131,16 @@ export function createMcpHost(db: DatabaseSync, secrets: SecretsVault) {
         })
       } else {
         if (!cfg.url) throw new Error('HTTP MCP 缺少 url 配置')
+        const safeUrl = await assertSafeOutboundUrl(cfg.url, { allowPrivate: allowPrivateHttp })
         const headers: Record<string, string> = {}
         for (const [k, v] of Object.entries(cfg.headers ?? {})) {
-          headers[k] = await secrets.resolveString(v, { purpose: `MCP(${row.name}) 请求头 ${k}` })
+          headers[k] = await secrets.resolveString(v, {
+            purpose: `MCP(${row.name}) 请求头 ${k}`,
+            scope: safeUrl.origin,
+            actionKind: 'mcp.call',
+          })
         }
-        transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
+        transport = new StreamableHTTPClientTransport(safeUrl, {
           requestInit: Object.keys(headers).length ? { headers } : undefined,
         })
       }
@@ -161,11 +180,15 @@ export function createMcpHost(db: DatabaseSync, secrets: SecretsVault) {
     const id = (input.id?.trim() || randomUUID().slice(0, 12)).slice(0, 64)
     const name = input.name.trim().slice(0, 64)
     if (!name) throw new Error('连接器名称不能为空')
-    if (input.transport === 'stdio' && !input.command?.trim()) throw new Error('Stdio 模式需要填写 command')
+    if (input.transport === 'stdio') {
+      if (!allowStdio) {
+        throw new Error('容器控制面默认禁用 Stdio MCP（避免子进程直接读取控制面数据库），请改用 HTTP MCP 或设置 DAO_ALLOW_STDIO_MCP=1')
+      }
+      if (!input.command?.trim()) throw new Error('Stdio 模式需要填写 command')
+    }
     if (input.transport === 'http') {
       if (!input.url?.trim()) throw new Error('HTTP 模式需要填写 URL')
-      const u = new URL(input.url.trim())
-      if (!['http:', 'https:'].includes(u.protocol)) throw new Error('HTTP MCP URL 必须以 http:// 或 https:// 开头')
+      await assertSafeOutboundUrl(input.url.trim(), { allowPrivate: allowPrivateHttp })
     }
 
     const level: AccessLevel = input.level ?? 'ask'

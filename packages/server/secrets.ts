@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { AccessLevel, LiveGrant, SecretEntry } from '../shared/protocol.ts'
+import type { AccessLevel, ActionKind, LiveGrant, SecretEntry } from '../shared/protocol.ts'
 import { recordAudit } from './db.ts'
 import { computeActionHash, type ActionRequest } from './executors/types.ts'
 
@@ -112,12 +112,16 @@ export function createSecretsVault(
         updated_at = excluded.updated_at
     `).run(name, input.level, valueEnc, keyHint, description, now)
 
-    // If downgraded to never or ask, immediately revoke any active grant for this secret.
-    if (input.level === 'never') {
+    // If downgraded to never or ask, immediately revoke any active grant (including scoped grants) for this secret.
+    if (input.level === 'never' || input.level === 'ask') {
+      let changed = false
       for (const [id, g] of grants.entries()) {
-        if (g.kind === 'secret' && g.target === name) grants.delete(id)
+        if (g.kind === 'secret' && (g.target === name || g.target.startsWith(`${name}@`))) {
+          grants.delete(id)
+          changed = true
+        }
       }
-      onGrantsChanged?.(grants.size)
+      if (changed) onGrantsChanged?.(grants.size)
     }
 
     recordAudit(db, actor, 'secret.upserted', {
@@ -132,7 +136,7 @@ export function createSecretsVault(
     const name = normalizeName(rawName)
     const res = db.prepare('DELETE FROM secrets WHERE name = ?').run(name)
     for (const [id, g] of grants.entries()) {
-      if (g.kind === 'secret' && g.target === name) grants.delete(id)
+      if (g.kind === 'secret' && (g.target === name || g.target.startsWith(`${name}@`))) grants.delete(id)
     }
     onGrantsChanged?.(grants.size)
     if (res.changes > 0) {
@@ -162,6 +166,7 @@ export function createSecretsVault(
   function grant(input: {
     kind: LiveGrant['kind']
     target: string
+    scope?: string | null
     ttlMs?: number
     grantedBy?: string
   }): LiveGrant {
@@ -171,20 +176,22 @@ export function createSecretsVault(
       id: randomUUID().slice(0, 12),
       kind: input.kind,
       target: input.target,
+      scope: input.scope ?? null,
       grantedBy: input.grantedBy ?? 'owner',
       createdAt: now,
       expiresAt: now + (input.ttlMs ?? DEFAULT_GRANT_TTL_MS),
     }
     grants.set(item.id, item)
-    recordAudit(db, item.grantedBy, 'grant.issued', { kind: item.kind, target: item.target, expiresAt: item.expiresAt })
+    recordAudit(db, item.grantedBy, 'grant.issued', { kind: item.kind, target: item.target, scope: item.scope, expiresAt: item.expiresAt })
     onGrantsChanged?.(grants.size)
     return item
   }
 
-  function hasActiveGrant(kind: LiveGrant['kind'], target: string): boolean {
+  function hasActiveGrant(kind: LiveGrant['kind'], target: string, scope?: string | null): boolean {
     pruneExpiredGrants()
+    const wantScope = scope ?? null
     for (const g of grants.values()) {
-      if (g.kind === kind && g.target === target && g.expiresAt > Date.now()) {
+      if (g.kind === kind && g.target === target && (g.scope ?? null) === wantScope && g.expiresAt > Date.now()) {
         return true
       }
     }
@@ -218,6 +225,8 @@ export function createSecretsVault(
     rawName: string,
     opts: {
       purpose: string
+      scope?: string
+      actionKind?: ActionKind
       approve?: (req: ActionRequest) => Promise<boolean>
       allowAskWithoutPrompt?: boolean
     },
@@ -231,25 +240,30 @@ export function createSecretsVault(
       throw new Error(`凭证 ${name} 为 never 级别，禁止智能体调用`)
     }
 
-    if (row.level === 'ask' && !hasActiveGrant('secret', name)) {
+    const cleanScope = opts.scope?.trim().slice(0, 120) || null
+    const grantTarget = cleanScope ? `${name}@${cleanScope}` : name
+    const kind: ActionKind = opts.actionKind ?? 'http.request'
+
+    if (row.level === 'ask' && !hasActiveGrant('secret', name, cleanScope)) {
       if (!opts.approve) {
         throw new Error(`凭证 ${name} 需要人工审批授权（ask 级别）`)
       }
+      const scopeHint = cleanScope ? `（仅限目标 ${cleanScope}）` : ''
       const approved = await opts.approve({
-        kind: 'http.request',
+        kind,
         title: `授权使用凭证 ${name}`,
         target: `credential://${name}`,
-        summary: `用途：${opts.purpose.slice(0, 200)}。放行后将授予 15 分钟限时租约（可随时在「生效中授权」一键急停）。`,
-        actionHash: computeActionHash({ kind: 'http.request', target: `credential://${name}`, content: opts.purpose }),
+        summary: `用途：${opts.purpose.slice(0, 200)}${scopeHint}。放行后将授予 15 分钟限时租约（可随时在「生效中授权」一键急停）。`,
+        actionHash: computeActionHash({ kind, target: grantTarget, content: opts.purpose }),
       })
       if (!approved) {
-        recordAudit(db, 'owner', 'secret.denied', { name, purpose: opts.purpose })
+        recordAudit(db, 'owner', 'secret.denied', { name, scope: cleanScope, purpose: opts.purpose })
         throw new Error(`用户拒绝授权使用凭证 ${name}`)
       }
-      grant({ kind: 'secret', target: name, ttlMs: DEFAULT_GRANT_TTL_MS, grantedBy: 'approval' })
+      grant({ kind: 'secret', target: name, scope: cleanScope, ttlMs: DEFAULT_GRANT_TTL_MS, grantedBy: 'approval' })
     }
 
-    recordAudit(db, 'agent', 'secret.used', { name, level: row.level, purpose: opts.purpose.slice(0, 120) })
+    recordAudit(db, 'agent', 'secret.used', { name, scope: cleanScope || null, level: row.level, purpose: opts.purpose.slice(0, 120) })
     return decrypt(row.value_enc)
   }
 
@@ -258,7 +272,7 @@ export function createSecretsVault(
    */
   async function resolveString(
     raw: string,
-    opts: { purpose: string; approve?: (req: ActionRequest) => Promise<boolean> },
+    opts: { purpose: string; scope?: string; actionKind?: ActionKind; approve?: (req: ActionRequest) => Promise<boolean> },
   ): Promise<string> {
     const matches = Array.from(raw.matchAll(CREDENTIAL_HANDLE_RE))
     if (!matches.length) return raw

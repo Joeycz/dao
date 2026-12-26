@@ -208,6 +208,21 @@ export function useServer() {
         })
       })
 
+      events.addEventListener('job.output.reset', event => {
+        alive(event)
+        const { jobId, updatedAt } = JSON.parse((event as MessageEvent).data) as { jobId: string; updatedAt: number }
+        setState(current => {
+          if (!current) return current
+          const index = current.jobs.findIndex(item => item.id === jobId)
+          if (index < 0) return current
+          const target = current.jobs[index]!
+          return {
+            ...current,
+            jobs: current.jobs.with(index, { ...target, output: '', updatedAt }),
+          }
+        })
+      })
+
       events.addEventListener('job.tool', event => {
         alive(event)
         const { jobId, activity } = JSON.parse((event as MessageEvent).data) as {

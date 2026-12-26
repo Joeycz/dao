@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { ActionKind, CompactionRecord, JobUsage, ToolActivity, WaitingReason } from '../../shared/protocol.ts'
+import type { ActionKind, ArtifactKind, CompactionRecord, JobAttempt, JobUsage, ToolActivity, WaitingReason } from '../../shared/protocol.ts'
 
 export interface ActionRequest {
   kind: ActionKind
@@ -14,11 +14,13 @@ export interface ActionRequest {
 export interface ExecutorHooks {
   signal: AbortSignal
   onText: (delta: string) => void
+  onOutputReset?: () => void
   onActivity: () => void
   onToolEvent?: (activity: ToolActivity) => void
   onUsage?: (usage: JobUsage) => void
+  onAttempt?: (attempt: JobAttempt) => void
   onCompaction?: (record: CompactionRecord) => void
-  onSaveArtifact?: (artifact: { content: string; mimeType?: string }) => string
+  onSaveArtifact?: (artifact: { content: string; mimeType?: string; filename?: string; title?: string; kind?: ArtifactKind }) => string
   onSteerReady?: (steerFn: ((note: string) => Promise<void>) | null) => void
   onWaitStateChange?: (waiting: boolean, reason?: WaitingReason) => void
   approve: (request: ActionRequest) => Promise<boolean>
@@ -29,6 +31,7 @@ export interface ExecutorRunInput {
   jobId: string
   prompt: string
   providerId?: string
+  allowFailover?: boolean
 }
 
 export interface ExecutorAdapter {
