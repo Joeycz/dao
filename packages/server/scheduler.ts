@@ -4,6 +4,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { ScheduleEntry } from '../shared/protocol.ts'
 import type { OrgPolicy } from './config.ts'
 import { recordAudit } from './db.ts'
+import type { NotificationSink } from './notify.ts'
 import { createLocalSandboxedBashOperations, createRemoteSandboxBashOperations } from './sandbox-worker.ts'
 import type { Timeline } from './timeline.ts'
 
@@ -120,11 +121,12 @@ export function createScheduler(options: {
   dataDir: string
   sandboxSocket?: string
   orgPolicy?: OrgPolicy
+  notify?: NotificationSink
   timeline: Timeline
   getSecrets: () => string[]
   isConfigured: () => boolean
 }) {
-  const { db, dataDir, sandboxSocket, orgPolicy, timeline, getSecrets, isConfigured } = options
+  const { db, dataDir, sandboxSocket, orgPolicy, notify, timeline, getSecrets, isConfigured } = options
   const workspaceRoot = resolve(dataDir, 'workspace')
   let timer: NodeJS.Timeout | undefined
   let lastCheckedMinute = -1
@@ -235,6 +237,7 @@ export function createScheduler(options: {
       'UPDATE schedules SET last_run_at = ?, last_status = ?, last_gate_skipped = 0, next_run_at = ? WHERE id = ?',
     ).run(now, 'triggered', nextRunAt, row.id)
     recordAudit(db, actor, 'schedule.triggered', { id: row.id, name: row.name }, { jobId: job.id })
+    void Promise.resolve(notify?.onScheduleTriggered?.({ scheduleId: row.id, name: row.name, jobId: job.id })).catch(() => {})
     return { skipped: false, jobId: job.id, gateOutput: gateContext }
   }
 

@@ -57,6 +57,12 @@ export function SettingsPage({
   const [computerDevices, setComputerDevices] = useState<Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>>([])
   const [newCode, setNewCode] = useState<{ code: string; connectUrl: string; expiresAt: number } | null>(null)
   const [copied, setCopied] = useState<'idle' | 'ok' | 'fail'>('idle')
+  const [notifyPerm, setNotifyPerm] = useState<string>(() => (
+    typeof window !== 'undefined' && 'Notification' in window ? window.Notification.permission : 'unsupported'
+  ))
+  const [notifyMuted, setNotifyMuted] = useState<boolean>(() => (
+    typeof window !== 'undefined' ? window.localStorage?.getItem('dao_notify_enabled') === '0' : false
+  ))
   // Multi-provider add form
   const [pName, setPName] = useState('')
   const [pUrl, setPUrl] = useState('')
@@ -183,6 +189,46 @@ export function SettingsPage({
               {!state.providerLocked && (
                 <button type="button" className="secondary" onClick={() => void handleToggleMode()}>
                   切换为{state.executionMode === 'autonomous' ? '写前审批' : '工位自主'}
+                </button>
+              )}
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="card-head">
+              <div>
+                <h3>客户端主动通知</h3>
+                <p className="tab-hint">
+                  任务完成、等待审批、需要人工接管或隐私盲填时，通过 Dao 客户端主动提醒（默认隐藏正文与敏感内容）。
+                  当前浏览器权限：{notifyPerm === 'granted' ? (notifyMuted ? '已静音' : '已开启') : notifyPerm === 'denied' ? '已被浏览器拒绝' : notifyPerm === 'unsupported' ? '当前环境不支持' : '尚未授权'}
+                </p>
+              </div>
+              {notifyPerm === 'default' && (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={async () => {
+                    if (typeof window !== 'undefined' && 'Notification' in window) {
+                      const perm = await window.Notification.requestPermission()
+                      setNotifyPerm(perm)
+                    }
+                  }}
+                >
+                  开启浏览器通知
+                </button>
+              )}
+              {notifyPerm === 'granted' && (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    const nextMuted = !notifyMuted
+                    setNotifyMuted(nextMuted)
+                    if (nextMuted) window.localStorage?.setItem('dao_notify_enabled', '0')
+                    else window.localStorage?.removeItem('dao_notify_enabled')
+                  }}
+                >
+                  {notifyMuted ? '恢复通知' : '静音本端通知'}
                 </button>
               )}
             </div>

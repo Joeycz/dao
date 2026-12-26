@@ -194,8 +194,14 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     ...browser.getEphemeralSecrets(),
   ]
 
+  const deviceChannel = createDeviceChannel(db, {
+    isSessionActive: sessionId => auth.isSessionActive(sessionId),
+  })
   const memory = createMemoryStore(db, dataDir, allSecrets)
-  const notify = options.notify ?? createAuditNotificationSink(db)
+  const notify = options.notify ?? createAuditNotificationSink(db, {
+    emit: ev => emitStreamEvent?.(ev),
+    pushToDesktop: n => deviceChannel.broadcastNotification(n),
+  })
   const webToolsFactory = createWebTools({
     secrets,
     allowPrivateUrls: options.allowPrivateWebFetch,
@@ -208,6 +214,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     sensitiveSites: config.sensitiveSites,
     takeoverTimeoutMs: config.takeoverTimeoutMs,
     blindInputTimeoutMs: config.blindInputTimeoutMs,
+    notify,
     emit: ev => emitStreamEvent?.(ev),
   })
   const browserTouchedJobs = new Set<string>()
@@ -219,9 +226,6 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     sensitiveSites: config.sensitiveSites,
     allowPrivateUrls: options.allowPrivateWebFetch,
     onBrowserTouched: jobId => browserTouchedJobs.add(jobId),
-  })
-  const deviceChannel = createDeviceChannel(db, {
-    isSessionActive: sessionId => auth.isSessionActive(sessionId),
   })
   const computerToolsFactory = createComputerTools({ deviceChannel, secrets })
 
@@ -395,6 +399,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     dataDir,
     sandboxSocket: config.sandboxSocket,
     orgPolicy: config.orgPolicy,
+    notify,
     timeline,
     getSecrets: allSecrets,
     isConfigured: () => provider.get().configured,
@@ -943,6 +948,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         granted: z.boolean(),
         expiresAt: z.number().int().nullable(),
         platform: z.string().trim().max(32).optional(),
+        driverReady: z.boolean().optional(),
+        driverDetail: z.string().trim().max(200).nullable().optional(),
       }).parse(req.body)
       const updated = deviceChannel.updateDeviceStatus(session.id, body)
       if (!updated) throw new RequestError(409, '设备控制通道尚未连接')

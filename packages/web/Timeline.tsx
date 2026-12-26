@@ -285,7 +285,7 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
       ? waitingReasonLabels[job.waitingReason]
       : statusLabels[job.status]
 
-  return <article>
+  return <article data-job-id={job.id}>
     <time dateTime={new Date(job.createdAt).toISOString()}>{time.format(job.createdAt)}</time>
     <div className="question">{job.prompt}</div>
     {steers.length > 0 && <div className="steer-list" aria-label="实时插话纠偏">

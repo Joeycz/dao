@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
+import type { NotificationEvent } from '../shared/protocol.ts'
 import { recordAudit } from './db.ts'
 
 /**
@@ -24,6 +25,8 @@ export interface ConnectedComputerDevice {
   platform: string
   granted: boolean
   expiresAt: number | null
+  driverReady: boolean
+  driverDetail: string | null
   connectedAt: number
 }
 
@@ -117,6 +120,8 @@ export function createDeviceChannel(db: DatabaseSync, options: {
       platform: input.platform,
       granted: false, // ALWAYS starts disabled (fail-closed) until Desktop explicitly reports human local grant!
       expiresAt: null,
+      driverReady: false,
+      driverDetail: null,
       connectedAt: Date.now(),
       sessionExpiresAt: input.sessionExpiresAt ?? 0,
       stream: input.stream,
@@ -143,6 +148,8 @@ export function createDeviceChannel(db: DatabaseSync, options: {
       platform: dev.platform,
       granted: dev.granted,
       expiresAt: dev.expiresAt,
+      driverReady: dev.driverReady,
+      driverDetail: dev.driverDetail,
       connectedAt: dev.connectedAt,
     }
   }
@@ -151,16 +158,22 @@ export function createDeviceChannel(db: DatabaseSync, options: {
    * Called ONLY by the paired Desktop client itself to report its local human-controlled guard state.
    * There is intentionally NO server endpoint allowing anyone to remotely enable a Desktop's guard.
    */
-  function updateDeviceStatus(sessionId: string, input: { granted: boolean; expiresAt: number | null; platform?: string }): ConnectedComputerDevice | null {
+  function updateDeviceStatus(
+    sessionId: string,
+    input: { granted: boolean; expiresAt: number | null; platform?: string; driverReady?: boolean; driverDetail?: string | null },
+  ): ConnectedComputerDevice | null {
     const dev = devices.get(sessionId)
     if (!dev) return null
     const validGrant = input.granted && typeof input.expiresAt === 'number' && input.expiresAt > Date.now()
     dev.granted = validGrant
     dev.expiresAt = validGrant ? input.expiresAt : null
     if (input.platform) dev.platform = input.platform
+    if (typeof input.driverReady === 'boolean') dev.driverReady = input.driverReady
+    if (input.driverDetail !== undefined) dev.driverDetail = input.driverDetail
     recordAudit(db, dev.deviceName, validGrant ? 'computer.local_grant_enabled' : 'computer.local_grant_disabled', {
       deviceId: dev.id,
       expiresAt: dev.expiresAt,
+      driverReady: dev.driverReady,
     })
     return {
       id: dev.id,
@@ -169,7 +182,16 @@ export function createDeviceChannel(db: DatabaseSync, options: {
       platform: dev.platform,
       granted: dev.granted,
       expiresAt: dev.expiresAt,
+      driverReady: dev.driverReady,
+      driverDetail: dev.driverDetail,
       connectedAt: dev.connectedAt,
+    }
+  }
+
+  function broadcastNotification(notification: NotificationEvent) {
+    for (const dev of devices.values()) {
+      if (dev.closed) continue
+      writeSse(dev.stream, 'notification', notification)
     }
   }
 
@@ -188,6 +210,8 @@ export function createDeviceChannel(db: DatabaseSync, options: {
         platform: dev.platform,
         granted: dev.granted,
         expiresAt: dev.expiresAt,
+        driverReady: dev.driverReady,
+        driverDetail: dev.driverDetail,
         connectedAt: dev.connectedAt,
       })
     }
@@ -305,6 +329,7 @@ export function createDeviceChannel(db: DatabaseSync, options: {
     terminateSession,
     sweepInvalidSessions,
     updateDeviceStatus,
+    broadcastNotification,
     listDevices,
     hasGrantedDevice: () => getGrantedDevice() !== null,
     revokeDevice,

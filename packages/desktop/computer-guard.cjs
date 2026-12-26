@@ -24,11 +24,85 @@ const ALLOWED_CUA_TOOLS = new Set([
 const MAX_LEASE_MS = 4 * 60 * 60 * 1000
 const DEFAULT_LEASE_MS = 30 * 60 * 1000
 
+function execCapture(bin, argv, timeoutMs = 8_000) {
+  return new Promise(resolve => {
+    execFile(bin, argv, { timeout: timeoutMs, maxBuffer: 1024 * 1024, env: process.env }, (err, stdout, stderr) => {
+      resolve({
+        ok: !err,
+        code: err && typeof err.code === 'number' ? err.code : (err ? 1 : 0),
+        stdout: String(stdout || '').trim(),
+        stderr: String(stderr || '').trim(),
+        error: err ? err.message : null,
+      })
+    })
+  })
+}
+
+/**
+ * Probes local cua-driver CLI installation, daemon state, and macOS TCC permissions (read-only).
+ */
+async function probeDriver(cuaBin = process.env.CUA_DRIVER_PATH || 'cua-driver', execFn = execCapture) {
+  const platform = process.platform
+  const platformVerified = platform === 'darwin'
+  const ver = await execFn(cuaBin, ['--version'], 4_000)
+  if (!ver.ok || !ver.stdout) {
+    return {
+      installed: false,
+      version: null,
+      daemonRunning: false,
+      accessibility: null,
+      screenRecording: null,
+      platform,
+      platformVerified,
+      ready: false,
+      detail: '未检测到 cua-driver 可执行文件（请先安装 cua-driver 或设置 CUA_DRIVER_PATH）',
+    }
+  }
+  const version = ver.stdout.split('\n')[0].trim()
+  const perm = await execFn(cuaBin, ['permissions', 'status', '--json'], 5_000)
+  let accessibility = null
+  let screenRecording = null
+  let daemonRunning = false
+  if (perm.ok && perm.stdout) {
+    try {
+      const parsed = JSON.parse(perm.stdout)
+      if (typeof parsed.accessibility === 'boolean') accessibility = parsed.accessibility
+      if (typeof parsed.screen_recording === 'boolean') screenRecording = parsed.screen_recording
+      if (typeof parsed.daemon_running === 'boolean') daemonRunning = parsed.daemon_running
+    } catch { /* non-JSON output on non-macOS builds */ }
+  }
+  const permsOk = platform === 'darwin' ? (accessibility === true && screenRecording === true) : true
+  const ready = permsOk && daemonRunning
+  let detail = `${version}`
+  if (!platformVerified) {
+    detail += ` · ${platform} 平台尚未真机实测`
+  } else if (accessibility === false || screenRecording === false) {
+    detail += ' · 缺少 macOS 辅助功能或屏幕录制权限'
+  } else if (!daemonRunning) {
+    detail += ' · 权限已就绪，但 Cua Driver 守护进程未启动（请先运行 cua-driver start）'
+  } else {
+    detail += ' · 驱动与权限均已就绪'
+  }
+  return {
+    installed: true,
+    version,
+    daemonRunning,
+    accessibility,
+    screenRecording,
+    platform,
+    platformVerified,
+    ready,
+    detail,
+  }
+}
+
 function defaultRunCua(bin, tool, args, signal) {
   return new Promise((resolve, reject) => {
+    // Real cua-driver >= 0.49 CLI invokes MCP tools via `cua-driver call <tool-name> <json-args>`.
+    const argv = ['call', tool, JSON.stringify(args || {})]
     const child = execFile(
       bin,
-      [tool, JSON.stringify(args || {})],
+      argv,
       { timeout: 20_000, maxBuffer: 4 * 1024 * 1024, env: process.env },
       (err, stdout, stderr) => {
         if (err) {
@@ -141,6 +215,7 @@ function createComputerGuard(options = {}) {
     grant,
     revoke,
     execute,
+    probeDriver: () => probeDriver(cuaBin),
   }
 }
 
@@ -148,5 +223,6 @@ module.exports = {
   ALLOWED_CUA_TOOLS,
   DEFAULT_LEASE_MS,
   MAX_LEASE_MS,
+  probeDriver,
   createComputerGuard,
 }

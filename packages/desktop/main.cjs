@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, clipboard, ipcMain, session } = require('electron')
+const { app, BrowserWindow, Menu, Notification, dialog, clipboard, globalShortcut, ipcMain, session } = require('electron')
 const { randomUUID } = require('node:crypto')
 const { join } = require('node:path')
 const { pathToFileURL } = require('node:url')
@@ -67,20 +67,47 @@ function startDesktop() {
   let setupWindow = null
   let appWindow = null
   let channelAbort = null
+  let channelReconnectTimer = null
+  let channelOnline = false
+  let pairedOnline = false
+  let driverState = { installed: false, ready: false, detail: '尚未检测 cua-driver 驱动' }
+
+  function syncKillSwitchHotkey(granted) {
+    try { globalShortcut.unregister('CommandOrControl+Shift+K') } catch { /* ignore */ }
+    if (granted) {
+      try {
+        globalShortcut.register('CommandOrControl+Shift+K', () => {
+          computerGuard.revoke('global-hotkey-kill-switch')
+        })
+      } catch { /* ignore if OS blocks global hotkey */ }
+    }
+  }
 
   const computerGuard = createComputerGuard({
     onChange(st) {
+      syncKillSwitchHotkey(st.granted)
       rebuildMenu()
       void syncGuardStatus(st)
-      if (st.granted) startDeviceChannel()
-      else stopDeviceChannel()
+      if (st.granted && !channelOnline) startDeviceChannel()
     },
   })
+
+  async function refreshDriverProbe() {
+    try {
+      driverState = await computerGuard.probeDriver()
+    } catch {
+      driverState = { installed: false, ready: false, detail: '驱动探测失败' }
+    }
+    rebuildMenu()
+    if (channelOnline) void syncGuardStatus(computerGuard.status())
+    return driverState
+  }
 
   async function getSessionCookieHeader(origin) {
     if (!origin) return ''
     try {
-      const cookies = await session.defaultSession.cookies.get({ url: origin, name: 'dao_session' })
+      // Server issues dao_session with Path=/api; query ${origin}/api so Electron's cookie store matches it!
+      const cookies = await session.defaultSession.cookies.get({ url: `${origin}/api`, name: 'dao_session' })
       if (!cookies.length) return ''
       return `dao_session=${cookies[0].value}`
     } catch {
@@ -105,6 +132,8 @@ function startDesktop() {
           granted: st.granted,
           expiresAt: st.expiresAt,
           platform: process.platform,
+          driverReady: !!driverState.ready,
+          driverDetail: driverState.detail || null,
         }),
         signal: AbortSignal.timeout(5000),
       })
@@ -112,28 +141,92 @@ function startDesktop() {
   }
 
   function stopDeviceChannel() {
+    if (channelReconnectTimer) {
+      clearTimeout(channelReconnectTimer)
+      channelReconnectTimer = null
+    }
     if (channelAbort) {
       channelAbort.abort()
       channelAbort = null
     }
+    if (channelOnline) {
+      channelOnline = false
+      rebuildMenu()
+    }
   }
 
-  function startDeviceChannel() {
-    stopDeviceChannel()
-    if (!activeOrigin || !computerGuard.isGranted()) return
+  function showDesktopNotification(payload) {
+    if (!Notification.isSupported()) return
+    try {
+      const n = new Notification({
+        title: String(payload?.title || 'Dao 通知'),
+        body: String(payload?.body || ''),
+      })
+      n.on('click', () => {
+        if (appWindow && !appWindow.isDestroyed()) {
+          if (appWindow.isMinimized()) appWindow.restore()
+          appWindow.show()
+          appWindow.focus()
+        }
+      })
+      n.show()
+    } catch { /* ignore OS notification error */ }
+  }
+
+  function startDeviceChannel(attempt = 0) {
+    if (channelReconnectTimer) {
+      clearTimeout(channelReconnectTimer)
+      channelReconnectTimer = null
+    }
+    if (channelAbort) {
+      channelAbort.abort()
+      channelAbort = null
+    }
+    if (!activeOrigin) return
     const controller = new AbortController()
     channelAbort = controller
     const origin = activeOrigin
 
+    const scheduleReconnect = (nextAttempt) => {
+      if (controller.signal.aborted || activeOrigin !== origin) return
+      const delay = Math.min(15_000, 2000 * Math.pow(1.6, Math.min(nextAttempt, 4)))
+      channelReconnectTimer = setTimeout(() => {
+        channelReconnectTimer = null
+        if (!controller.signal.aborted && activeOrigin === origin) startDeviceChannel(nextAttempt + 1)
+      }, delay)
+    }
+
     ;(async () => {
       const cookie = await getSessionCookieHeader(origin)
-      if (!cookie || controller.signal.aborted) return
+      pairedOnline = Boolean(cookie)
+      if (!cookie || controller.signal.aborted) {
+        channelOnline = false
+        rebuildMenu()
+        // Re-check periodically in case user just completed pairing inside appWindow.
+        scheduleReconnect(Math.min(attempt + 1, 3))
+        return
+      }
       try {
         const res = await fetch(`${origin}/api/device/channel?platform=${encodeURIComponent(process.platform)}`, {
           headers: { Cookie: cookie, Accept: 'text/event-stream' },
           signal: controller.signal,
         })
-        if (!res.ok || !res.body) return
+        if (res.status === 401 || res.status === 403) {
+          pairedOnline = false
+          channelOnline = false
+          if (computerGuard.isGranted()) computerGuard.revoke('session-unauthorized')
+          rebuildMenu()
+          scheduleReconnect(3)
+          return
+        }
+        if (!res.ok || !res.body) {
+          channelOnline = false
+          rebuildMenu()
+          scheduleReconnect(attempt)
+          return
+        }
+        channelOnline = true
+        rebuildMenu()
         await syncGuardStatus(computerGuard.status())
         const reader = res.body.getReader()
         const decoder = new TextDecoder()
@@ -151,9 +244,13 @@ function startDesktop() {
               if (line.startsWith('event:')) evType = line.slice(6).trim()
               else if (line.startsWith('data:')) dataStr += line.slice(5).trim()
             }
+            if (evType === 'notification' && dataStr) {
+              try { showDesktopNotification(JSON.parse(dataStr)) } catch { /* ignore */ }
+              continue
+            }
             if (evType === 'computer.revoke') {
               computerGuard.revoke('remote-kill-switch')
-              return
+              continue
             }
             if (evType === 'computer.command' && dataStr) {
               const cmd = JSON.parse(dataStr)
@@ -177,7 +274,14 @@ function startDesktop() {
             }
           }
         }
-      } catch { /* channel closed */ }
+        channelOnline = false
+        rebuildMenu()
+        scheduleReconnect(0)
+      } catch {
+        channelOnline = false
+        rebuildMenu()
+        scheduleReconnect(attempt)
+      }
     })()
   }
 
@@ -186,24 +290,47 @@ function startDesktop() {
       await dialog.showMessageBox({ message: '请先连接并配对 Dao 服务端', buttons: ['确定'] })
       return
     }
+    const probe = await refreshDriverProbe()
+    if (!probe.installed) {
+      await dialog.showMessageBox(appWindow || setupWindow || undefined, {
+        type: 'error',
+        title: '未检测到 cua-driver 驱动',
+        message: '本机尚未安装 cua-driver，无法开启桌面控制',
+        detail: `${probe.detail}\n\n请先安装 cua-driver CLI，然后点击「重新检测本机驱动」再授权。`,
+        buttons: ['知道了'],
+      })
+      return
+    }
+    if (process.platform === 'darwin' && (probe.accessibility === false || probe.screenRecording === false)) {
+      await dialog.showMessageBox(appWindow || setupWindow || undefined, {
+        type: 'warning',
+        title: '缺少 macOS 系统权限',
+        message: '请先授予 CuaDriver 辅助功能与屏幕录制权限',
+        detail: `${probe.detail}\n\n请前往「系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制」授权后再试。`,
+        buttons: ['知道了'],
+      })
+      return
+    }
+    const warnLine = !probe.ready ? `\n\n注意：${probe.detail}` : ''
     const { response } = await dialog.showMessageBox(appWindow || setupWindow || undefined, {
       type: 'warning',
       title: '开启本机桌面控制授权 (Local Guard)',
       message: `确认授予 Dao 本机桌面控制权限（${minutes} 分钟）？`,
-      detail: 'Dao 将可通过本地 cua-driver 无障碍树协助操作桌面窗口。授权到期自动失效，你随时可按 Cmd/Ctrl+Shift+K 或从菜单一键急停。服务端无法自行开启此权限。',
+      detail: `Dao 将可通过本地 cua-driver 无障碍树协助操作桌面窗口。授权到期自动失效，你随时可按全局快捷键 Cmd/Ctrl+Shift+K 或从菜单一键急停。服务端无法自行开启此权限。${warnLine}`,
       buttons: ['取消', `确认授权 ${minutes} 分钟`],
       defaultId: 0,
       cancelId: 0,
     })
     if (response === 1) {
       computerGuard.grant(minutes * 60 * 1000)
+      if (!channelOnline) startDeviceChannel()
     }
   }
 
   // Register strict request isolation once on the default session for both onboarding and remote app windows.
-  // Only allow sanitized clipboard write so user-initiated "Copy" buttons work; deny all other permissions.
-  session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'clipboard-sanitized-write')
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'clipboard-sanitized-write'))
+  // Allow sanitized clipboard write & same-origin notifications; deny all other permissions.
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'clipboard-sanitized-write' || permission === 'notifications')
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'clipboard-sanitized-write' || permission === 'notifications'))
   session.defaultSession.on('will-download', event => event.preventDefault())
   session.defaultSession.webRequest.onBeforeRequest((details, done) => {
     if (setupWindow && !setupWindow.isDestroyed() && details.webContentsId === setupWindow.webContents.id) {
@@ -234,17 +361,30 @@ function startDesktop() {
         label: '本机控制',
         submenu: [
           {
+            label: `1. 配对会话：${pairedOnline ? '已配对' : '未配对（请先在窗口内完成配对）'}`,
+            enabled: false,
+          },
+          {
+            label: `2. 反向通道：${channelOnline ? '已在线（可接收系统通知与指令）' : '未连接'}`,
+            enabled: false,
+          },
+          {
             label: computerGuard.isGranted()
-              ? `状态：已授权至 ${new Date(computerGuard.status().expiresAt).toLocaleTimeString('zh-CN')}`
-              : '状态：已关闭（默认安全，服务端不可远程开启）',
+              ? `3. 本机授权：已授权至 ${new Date(computerGuard.status().expiresAt).toLocaleTimeString('zh-CN')}`
+              : '3. 本机授权：已关闭（默认安全，服务端不可远程开启）',
+            enabled: false,
+          },
+          {
+            label: `4. 驱动能力：${driverState.ready ? '就绪' : '未就绪'} · ${driverState.detail}`,
             enabled: false,
           },
           { type: 'separator' },
+          { label: '重新检测本机驱动', click: () => void refreshDriverProbe() },
           { label: '开启限时授权（30 分钟）…', click: () => void confirmAndGrantLocal(30) },
           { label: '开启限时授权（2 小时）…', click: () => void confirmAndGrantLocal(120) },
           { type: 'separator' },
           {
-            label: '立即急停并撤销本机控制',
+            label: '立即急停并撤销本机控制（全局快捷键）',
             accelerator: 'CmdOrCtrl+Shift+K',
             enabled: computerGuard.isGranted(),
             click: () => computerGuard.revoke('menu-kill-switch'),
@@ -344,6 +484,8 @@ function startDesktop() {
     const targetUrl = pairCode ? `${origin}/#pair=${encodeURIComponent(pairCode)}` : origin
     try {
       await appWindow.loadURL(targetUrl)
+      void refreshDriverProbe()
+      startDeviceChannel()
       return { ok: true }
     } catch {
       const reason = `加载 ${origin} 失败，请检查网络连接或服务状态。`
@@ -400,6 +542,7 @@ function startDesktop() {
   })
 
   app.on('before-quit', () => {
+    syncKillSwitchHotkey(false)
     if (computerGuard.isGranted()) computerGuard.revoke('app-quit')
     stopDeviceChannel()
   })

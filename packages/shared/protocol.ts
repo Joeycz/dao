@@ -281,6 +281,27 @@ export type AuditEvent = {
   createdAt: number
 }
 
+export type NotificationCategory =
+  | 'job.completed'
+  | 'job.failed'
+  | 'approval.pending'
+  | 'browser.takeover'
+  | 'browser.blind_input'
+  | 'schedule.triggered'
+  | 'device.grant_expiring'
+  | 'security.alert'
+
+export type NotificationEvent = {
+  id: string
+  dedupeKey: string
+  category: NotificationCategory
+  title: string
+  body: string
+  jobId?: string | null
+  requiresAction?: boolean
+  createdAt: number
+}
+
 export type StreamEventPayload =
   | { type: 'ready'; data: { lastEventId: number; bootId?: string } }
   | { type: 'resync'; data: { lastEventId: number; bootId?: string } }
@@ -299,3 +320,4 @@ export type StreamEventPayload =
   | { type: 'browser.takeover.resolved'; data: { id: string; jobId: string; status: 'completed' | 'cancelled' | 'timeout' } }
   | { type: 'browser.blind_input.requested'; data: BlindInputRequest }
   | { type: 'browser.blind_input.resolved'; data: { id: string; jobId: string; status: 'filled' | 'cancelled' | 'failed' | 'timeout' } }
+  | { type: 'notification'; data: NotificationEvent }

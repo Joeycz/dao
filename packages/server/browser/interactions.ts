@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { BlindInputField, BlindInputRequest, BrowserTakeoverRequest, StreamEventPayload } from '../../shared/protocol.ts'
 import { recordAudit } from '../db.ts'
 import type { ExecutorHooks } from '../executors/types.ts'
+import type { NotificationSink } from '../notify.ts'
 import type { SecretsVault } from '../secrets.ts'
 import type { BlindFillResult, CdpBrowserManager } from './cdp.ts'
 import { classifySensitiveUrl } from './sensitive-sites.ts'
@@ -24,9 +25,10 @@ export function createBrowserInteractions(options: {
   sensitiveSites?: string[]
   takeoverTimeoutMs?: number
   blindInputTimeoutMs?: number
+  notify?: NotificationSink
   emit: (event: StreamEventPayload) => void
 }) {
-  const { db, browser, secrets, sensitiveSites, emit } = options
+  const { db, browser, secrets, sensitiveSites, notify, emit } = options
   const takeoverTimeoutMs = options.takeoverTimeoutMs ?? 15 * 60 * 1000
   const blindInputTimeoutMs = options.blindInputTimeoutMs ?? 10 * 60 * 1000
   let activeTakeover: PendingTakeover | null = null
@@ -59,6 +61,7 @@ export function createBrowserInteractions(options: {
     input.hooks.onWaitStateChange?.(true, 'takeover')
     recordAudit(db, 'agent', 'browser.takeover_requested', { id: req.id, origin: req.origin, expiresAt: req.expiresAt }, { jobId: input.jobId })
     emit({ type: 'browser.takeover.requested', data: req })
+    void Promise.resolve(notify?.onTakeoverRequested?.(req)).catch(() => {})
 
     return await new Promise(resolve => {
       let settled = false
@@ -159,6 +162,7 @@ export function createBrowserInteractions(options: {
       expiresAt: req.expiresAt,
     }, { jobId: input.jobId })
     emit({ type: 'browser.blind_input.requested', data: req })
+    void Promise.resolve(notify?.onBlindInputRequested?.(req)).catch(() => {})
 
     return await new Promise(resolve => {
       let settled = false

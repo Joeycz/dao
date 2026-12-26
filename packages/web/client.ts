@@ -18,6 +18,7 @@ import type {
   LiveGrant,
   McpServerEntry,
   MemoryItem,
+  NotificationEvent,
   ProviderEntry,
   ProviderStatus,
   ScheduleEntry,
@@ -309,6 +310,24 @@ export function useServer() {
         alive(event)
         const { id } = JSON.parse((event as MessageEvent).data) as { id: string }
         setState(current => current && current.pendingBlindInput?.id === id ? { ...current, pendingBlindInput: null } : current)
+      })
+
+      events.addEventListener('notification', event => {
+        alive(event)
+        try {
+          const n = JSON.parse((event as MessageEvent).data) as NotificationEvent
+          if (typeof window === 'undefined' || !('Notification' in window)) return
+          if (window.Notification.permission !== 'granted') return
+          if (window.localStorage?.getItem('dao_notify_enabled') === '0') return
+          if (!document.hidden && !n.requiresAction) return
+          const notice = new window.Notification(n.title, { body: n.body, tag: n.dedupeKey })
+          notice.onclick = () => {
+            window.focus()
+            if (n.jobId) {
+              document.querySelector(`[data-job-id="${n.jobId}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            }
+          }
+        } catch { /* ignore unsupported browser notification API */ }
       })
 
       events.addEventListener('job.status', event => {
