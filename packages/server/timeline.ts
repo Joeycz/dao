@@ -349,7 +349,7 @@ export function createTimeline(options: {
   const interruptedRows = db.prepare("SELECT * FROM jobs WHERE status IN ('running', 'waiting') ORDER BY seq").all() as unknown as JobRow[]
   for (const row of interruptedRows) {
     const job = hydrateJob(row)
-    transition(job, 'failed', '服务已中断，任务未重试。请检查工作区后再决定是否重新发送。')
+    transition(job, 'failed', '服务已中断，这次任务未自动重试。请确认现状后再决定是否重新发送。')
     recordAudit(db, 'system', 'job.interrupted_on_restart', {}, { jobId: job.id })
   }
 
@@ -458,7 +458,7 @@ export function createTimeline(options: {
               state.flushFinal?.()
               recordAudit(db, 'system', 'job.silence_timeout', { silenceTimeoutMs: config.silenceTimeoutMs }, { jobId: job.id })
               controller.abort(new Error('silence-timeout'))
-              transition(job, 'failed', '任务响应超时（静默看门狗已中止），请检查网络或模型状态后重试。')
+              transition(job, 'failed', '等待响应超时，已自动停止，请检查网络后重试。')
             }
           }, checkIntervalMs),
         }

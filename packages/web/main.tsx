@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createRoot } from 'react-dom/client'
 import {
   ArrowRight, ArrowUp, Brain, Check, Clock, CornerDownRight, Cpu, Eye, EyeOff,
-  FilePenLine, Globe, KeyRound, Laptop, ListChecks, MessageSquare, PanelRight, Plug, Settings, ShieldCheck, WifiOff, X,
+  FilePenLine, Globe, KeyRound, Laptop, ListChecks, MessageSquare, PanelRight, Settings, ShieldCheck, WifiOff, X,
 } from 'lucide-react'
 import type { ProviderApi, ProviderStatus } from '../shared/protocol.ts'
 import { BlindInputModal, RemoteBrowserModal, useLiveBrowserStream, type LiveBrowserFrame } from './BrowserModals.tsx'
@@ -10,15 +10,14 @@ import { requestId, useServer, type ClientState, type GetArtifact, type Post } f
 import { RightDrawer, type DrawerTab } from './RightDrawer.tsx'
 import { SettingsPage } from './SettingsPage.tsx'
 import { Timeline, type OpenBrowserTarget } from './Timeline.tsx'
-import { ConnectorsView, MemoryView, SchedulesView } from './WorkspaceViews.tsx'
+import { MemoryView, SchedulesView } from './WorkspaceViews.tsx'
 import './style.css'
 
-type ActiveView = 'chat' | 'memory' | 'connectors' | 'schedules' | 'settings'
+type ActiveView = 'chat' | 'memory' | 'schedules' | 'settings'
 
 const VIEW_TITLES: Record<ActiveView, string> = {
   chat: '对话',
   memory: '长期记忆',
-  connectors: '连接与金库',
   schedules: '定时任务',
   settings: '设置',
 }
@@ -67,7 +66,7 @@ function StepBar({ step }: { step: 2 | 3 }) {
       {step > 2 && <Check size={13} />}2. 设备配对
     </span>
     <span className="step-sep" aria-hidden="true">›</span>
-    <span className={`step ${step === 3 ? 'current' : ''}`}>3. 配置模型</span>
+    <span className={`step ${step === 3 ? 'current' : ''}`}>3. 连接 AI 服务</span>
   </nav>
 }
 
@@ -100,7 +99,7 @@ function Pair({ post }: { post: Post }) {
     <StepBar step={2} />
     <img className="art" src="/landscape.svg" alt="" />
     <h1>连接你的 Dao</h1>
-    <p>已连通服务器 <code>{location.host}</code>，输入一次性配对码或连接串完成设备绑定。</p>
+    <p>已连上你的服务器，输入一次性配对码即可开始使用。</p>
     <form className="pair" onSubmit={async event => {
       event.preventDefault()
       const cleanToken = extractPairToken(token)
@@ -109,24 +108,24 @@ function Pair({ post }: { post: Post }) {
       await post('/pair', { token: cleanToken, deviceName: deviceName.trim() || undefined })
       setBusy(false)
     }}>
-      <label htmlFor="token">一次性配对码（或完整 <code>dao://connect?...</code> 连接串）</label>
+      <label htmlFor="token">一次性配对码（或连接信息）</label>
       <div className="token">
         <KeyRound size={18} />
         <input id="token" autoComplete="off" spellCheck={false} type={show ? 'text' : 'password'}
-          placeholder="粘贴配对码或 dao://connect?..." value={token}
+          placeholder="粘贴配对码或连接信息" value={token}
           onChange={event => setToken(extractPairToken(event.target.value))} />
         <button type="button" onClick={() => setShow(!show)} aria-label={show ? '隐藏配对码' : '显示配对码'}>
           {show ? <EyeOff size={18} /> : <Eye size={18} />}
         </button>
       </div>
-      <label htmlFor="deviceName">设备名称（用于多端管理与单设备吊销）</label>
+      <label htmlFor="deviceName">设备名称</label>
       <div className="token">
         <Laptop size={18} />
-        <input id="deviceName" maxLength={64} placeholder="例如 MacBook Pro"
+        <input id="deviceName" maxLength={64} placeholder="例如 我的 MacBook"
           value={deviceName} onChange={event => setDeviceName(event.target.value)} />
       </div>
-      <button className="primary" disabled={!token.trim() || busy}>{busy ? '配对中…' : '配对并继续'} <ArrowRight size={18} /></button>
-      <small>首次启动可在服务器终端或 <code>.dao/pairing-code</code> 获取配对码；新增设备请运行 <code>deploy/mesh/mesh.sh pair</code> 或 <code>node packages/server/main.ts pair</code>。</small>
+      <button className="primary" disabled={!token.trim() || busy}>{busy ? '连接中…' : '确认连接'} <ArrowRight size={18} /></button>
+      <small>首次配对码在安装完成提示中显示；添加其他设备可在已登录设备的「设置 → 我的设备」中一键生成。</small>
     </form>
   </main>
 }
@@ -141,32 +140,32 @@ const PROVIDER_PRESETS: Array<{
 }> = [
   {
     id: 'deepseek',
-    title: 'DeepSeek 官方',
-    note: '推荐 · OpenAI 兼容协议',
+    title: 'DeepSeek',
+    note: '推荐 · 填好密钥即可直接用',
     baseUrl: 'https://api.deepseek.com',
     model: 'deepseek-chat',
     api: 'openai-completions',
   },
   {
-    id: 'anthropic',
-    title: 'Anthropic / 兼容网关',
-    note: 'Claude 官方 · Magpie · Anthropic 代理',
-    baseUrl: 'https://api.anthropic.com',
-    model: 'claude-sonnet-4-6',
-    api: 'anthropic-messages',
-  },
-  {
     id: 'ark',
-    title: '火山方舟 (Volcengine)',
-    note: '国内高并发 · 支持 DeepSeek / 豆包',
+    title: '火山方舟',
+    note: '国内高速 · 支持 DeepSeek / 豆包',
     baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
     model: 'deepseek-v3-250324',
     api: 'openai-completions',
   },
   {
+    id: 'anthropic',
+    title: 'Claude / 兼容服务',
+    note: '支持官方账号或自建代理服务',
+    baseUrl: 'https://api.anthropic.com',
+    model: 'claude-sonnet-4-6',
+    api: 'anthropic-messages',
+  },
+  {
     id: 'custom',
-    title: '自定义模型网关',
-    note: '支持 OpenAI 兼容与 Anthropic 协议',
+    title: '自定义 AI 服务',
+    note: '填写自己的服务地址与型号',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     model: 'qwen-max',
     api: 'openai-completions',
@@ -245,12 +244,14 @@ function ModelSetup({ state, post, applyProvider, onClose }: {
     }
   }
 
+  const showServiceDetails = preset === 'custom' || preset === 'anthropic'
+
   return <main className="welcome">
     {!onClose && <StepBar step={3} />}
-    <h1>{onClose ? '更新主模型配置' : '配置你的 AI 模型'}</h1>
-    <p>密钥经服务端 AES-256-GCM 加密保存且只写不回显，保存后立即热生效，无需重启服务。</p>
+    <h1>{onClose ? '修改 AI 服务' : '连接你的 AI 服务'}</h1>
+    <p>密钥会加密保存在你自己的服务器上，保存后立即生效。</p>
 
-    <div className="preset-grid" role="radiogroup" aria-label="模型服务商预设">
+    <div className="preset-grid" role="radiogroup" aria-label="AI 服务选择">
       {PROVIDER_PRESETS.map(item => (
         <button
           key={item.id}
@@ -267,49 +268,66 @@ function ModelSetup({ state, post, applyProvider, onClose }: {
     </div>
 
     <form className="pair setup-form" onSubmit={event => void handleSubmit(event)}>
-      <label htmlFor="apiProtocol">接口协议</label>
-      <div className="token">
-        <select id="apiProtocol" value={apiProtocol} onChange={e => setApiProtocol(e.target.value as ProviderApi)} style={{ width: '100%', background: 'transparent', border: 0, color: 'inherit', font: 'inherit', outline: 'none' }}>
-          <option value="openai-completions">OpenAI 兼容（/v1/chat/completions）</option>
-          <option value="anthropic-messages">Anthropic 协议（/v1/messages · Claude / Magpie）</option>
-        </select>
-      </div>
-
-      <label htmlFor="baseUrl">API Base URL</label>
-      <div className="token">
-        <input id="baseUrl" type="url" required value={baseUrl} onChange={e => setBaseUrl(e.target.value)}
-          placeholder={apiProtocol === 'anthropic-messages' ? 'https://api.anthropic.com 或 http://magpie:3425' : 'https://api.deepseek.com'} />
-      </div>
-
-      <label htmlFor="modelName">模型名称</label>
-      <div className="token">
-        <Cpu size={18} />
-        <input id="modelName" required value={model} onChange={e => setModel(e.target.value)}
-          placeholder="deepseek-chat" />
-      </div>
-
       <label htmlFor="apiKey">
-        API Key {state.keyHint ? <small className="inline-hint">（当前已配置 {state.keyHint}，留空保持不变）</small> : null}
+        访问密钥 {state.keyHint ? <small className="inline-hint">（当前已保存 {state.keyHint}，留空保持不变）</small> : null}
       </label>
       <div className="token">
         <KeyRound size={18} />
         <input id="apiKey" autoComplete="off" spellCheck={false} type={showKey ? 'text' : 'password'}
           required={!state.configured} value={apiKey} onChange={e => setApiKey(e.target.value)}
-          placeholder={state.configured ? '留空保持当前密钥，或输入新密钥覆盖' : '粘贴你的模型 API Key'} />
+          placeholder={state.configured ? '留空保持当前密钥，或粘贴新密钥覆盖' : '粘贴你的访问密钥'} />
         <button type="button" onClick={() => setShowKey(v => !v)} aria-label={showKey ? '隐藏密钥' : '显示密钥'}>
           {showKey ? <EyeOff size={18} /> : <Eye size={18} />}
         </button>
       </div>
 
+      {showServiceDetails ? <>
+        <label htmlFor="apiProtocol">接口类型</label>
+        <div className="token">
+          <select id="apiProtocol" value={apiProtocol} onChange={e => setApiProtocol(e.target.value as ProviderApi)} style={{ width: '100%', background: 'transparent', border: 0, color: 'inherit', font: 'inherit', outline: 'none' }}>
+            <option value="openai-completions">标准兼容接口</option>
+            <option value="anthropic-messages">Claude 兼容接口</option>
+          </select>
+        </div>
+
+        <label htmlFor="baseUrl">服务地址</label>
+        <div className="token">
+          <input id="baseUrl" type="url" required value={baseUrl} onChange={e => setBaseUrl(e.target.value)}
+            placeholder="https://..." />
+        </div>
+
+        <label htmlFor="modelName">服务型号</label>
+        <div className="token">
+          <Cpu size={18} />
+          <input id="modelName" required value={model} onChange={e => setModel(e.target.value)}
+            placeholder="填写型号名称" />
+        </div>
+      </> : (
+        <details style={{ marginBottom: 12 }}>
+          <summary style={{ cursor: 'pointer', fontSize: 13, color: 'var(--muted)' }}>自定义服务地址与型号（可选）</summary>
+          <div style={{ marginTop: 10 }}>
+            <label htmlFor="baseUrl">服务地址</label>
+            <div className="token">
+              <input id="baseUrl" type="url" required value={baseUrl} onChange={e => setBaseUrl(e.target.value)} />
+            </div>
+            <label htmlFor="modelName">服务型号</label>
+            <div className="token">
+              <Cpu size={18} />
+              <input id="modelName" required value={model} onChange={e => setModel(e.target.value)} />
+            </div>
+          </div>
+        </details>
+      )}
+
       <label className="checkbox-row">
         <input type="checkbox" checked={testConnection} onChange={e => toggleTestConnection(e.target.checked)} />
-        保存前测试模型接口连通性（发送轻量 /models 校验）
+        保存前先检查服务是否连通
       </label>
 
       <div className="form-actions">
         {onClose && <button type="button" className="secondary" onClick={onClose}>取消</button>}
         <button className="primary" disabled={busy || !baseUrl.trim() || !model.trim() || (!state.configured && !apiKey.trim())}>
-          {busy ? '保存中…' : onClose ? '保存更改' : '保存并进入对话'} <ArrowRight size={18} />
+          {busy ? '保存中…' : onClose ? '保存更改' : '保存并开始使用'} <ArrowRight size={18} />
         </button>
       </div>
     </form>
@@ -321,7 +339,7 @@ const starters = [
   { Icon: Globe, title: '持续监控网页', prompt: '帮我持续监控一个网页，当内容有重要变化时主动通知我。先问我需要监控的网址和关注点。' },
   { Icon: ListChecks, title: '产品对比调研', prompt: '帮我调研几个同类产品并整理成一份对比报告文档交付给我。先问我需要对比的产品和维度。' },
   { Icon: ShieldCheck, title: '协助登录业务系统', prompt: '帮我打开一个需要登录的业务系统办理事务，遇到扫码或验证码时随时通知我接管。先问我目标网站和具体任务。' },
-  { Icon: FilePenLine, title: '整理资料生成文档', prompt: '帮我整理工作区里的资料，提炼核心结论并生成一份可下载的正式文档。' },
+  { Icon: FilePenLine, title: '整理资料生成文档', prompt: '帮我整理现有的资料，提炼核心结论并生成一份可下载的正式文档。' },
 ]
 
 type Pending = { prompt: string; key: string; providerId?: string }
@@ -431,10 +449,10 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenB
       activeBrowserJobId={activeBrowserJobId}
     />}
     <div className="column compose-area">
-      {!state.configured && <p className="notice">服务端已锁定模型配置且未提供 API Key，请联系管理员配置 <code>DEEPSEEK_API_KEY</code>。</p>}
+      {!state.configured && <p className="notice">尚未完成 AI 服务配置，请联系管理员完成设置。</p>}
       <form className="composer" onSubmit={event => { event.preventDefault(); submit() }}>
         <textarea aria-label="消息" ref={input} rows={2} readOnly={!!pending} maxLength={16000}
-          value={draft} placeholder={runningJob ? '任务执行中：点「插话」实时纠偏，或回车排队新任务…' : empty ? '把任务交给 Dao…' : '继续对话…'}
+          value={draft} placeholder={runningJob ? '任务进行中：点「插话」中途补充，或回车发送下一条…' : empty ? '把任务交给 Dao…' : '继续对话…'}
           onChange={event => setDraft(event.target.value)}
           onKeyDown={event => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229
@@ -448,17 +466,17 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenB
             {pending ? (!online || retrying ? '待发送 · 恢复连接后自动重试' : '发送中…')
               : enabledProviders.length > 1 ? (
                 <select
-                  aria-label="选择模型"
+                  aria-label="选择 AI 服务"
                   className="provider-select"
                   value={selectedProviderId}
                   onChange={e => setSelectedProviderId(e.target.value)}
                 >
-                  <option value="">智能选择模型</option>
+                  <option value="">自动选择 AI</option>
                   {enabledProviders.map(p => (
                     <option key={p.id} value={p.id}>{p.name}</option>
                   ))}
                 </select>
-              ) : (state.executionMode === 'confirm-writes' ? '写前确认已开启' : '准备就绪')}
+              ) : (state.executionMode === 'confirm-writes' ? '每步执行前先确认' : '准备就绪')}
           </span>
           <div className="toolbar-actions">
             {runningJob && (
@@ -467,7 +485,7 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenB
                 className="steer-btn"
                 disabled={!draft.trim() || steering}
                 onClick={() => void submitSteer()}
-                title="在不中断当前任务的前提下注入纠偏指令"
+                title="中途补充要求，不用打断当前任务"
               >
                 <CornerDownRight size={14} />{steering ? '发送中' : '插话'}
               </button>
@@ -634,19 +652,10 @@ function App() {
           </button>
           <button
             type="button"
-            className={`rail-btn ${activeView === 'connectors' && !editingModel ? 'active' : ''}`}
-            onClick={() => navigate('connectors')}
-            title="连接与金库"
-            aria-label="连接与金库"
-          >
-            <Plug size={19} />
-          </button>
-          <button
-            type="button"
             className={`rail-btn ${activeView === 'schedules' && !editingModel ? 'active' : ''}`}
             onClick={() => navigate('schedules')}
-            title="定时巡检"
-            aria-label="定时巡检"
+            title="定时任务"
+            aria-label="定时任务"
           >
             <Clock size={19} />
           </button>
@@ -657,8 +666,8 @@ function App() {
             type="button"
             className={`rail-btn ${drawerOpen && drawerTab === 'approvals' ? 'active' : ''}`}
             onClick={() => toggleDrawerTab('approvals')}
-            title="批准记录与授权"
-            aria-label="批准记录"
+            title="操作记录"
+            aria-label="操作记录"
           >
             <ShieldCheck size={19} />
           </button>
@@ -677,7 +686,7 @@ function App() {
       <div className="stage">
         <div className="stage-header">
           <div className="stage-title">
-            <strong>{editingModel ? '主模型配置' : VIEW_TITLES[activeView]}</strong>
+            <strong>{editingModel ? 'AI 服务设置' : VIEW_TITLES[activeView]}</strong>
           </div>
           <div className="stage-actions">
             {state.browserConfigured && (
@@ -685,7 +694,7 @@ function App() {
                 type="button"
                 className="stage-chip"
                 onClick={() => toggleDrawerTab('browser')}
-                title="侧栏展开/收起远程浏览器"
+                title="展开/收起云端浏览器"
               >
                 <Globe size={15} /><span>浏览器</span>
               </button>
@@ -706,7 +715,7 @@ function App() {
                 else setDrawerOpen(true)
               }}
               aria-label={drawerOpen ? '收起右侧面板' : '展开右侧面板'}
-              title={drawerOpen ? '收起右侧面板' : '展开右侧面板（批准记录 / 远程浏览器 / 运行态）'}
+              title={drawerOpen ? '收起右侧面板' : '展开右侧面板'}
             >
               <PanelRight size={17} />
             </button>
@@ -737,8 +746,6 @@ function App() {
             />
           ) : activeView === 'memory' ? (
             <MemoryView post={post} listMemories={listMemories} />
-          ) : activeView === 'connectors' ? (
-            <ConnectorsView post={post} listVaultAndMcp={listVaultAndMcp} />
           ) : activeView === 'schedules' ? (
             <SchedulesView post={post} listSchedules={listSchedules} />
           ) : (

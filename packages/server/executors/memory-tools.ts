@@ -54,7 +54,7 @@ export function createMemoryTools(
         category: (params.category ?? 'general') as MemoryCategory,
       })
       return {
-        content: [{ type: 'text', text: `已保存长期记忆 [${saved.category}] ${saved.slug}` }],
+        content: [{ type: 'text', text: '已记住这条偏好/信息（内部检索键仅用于后续自动回忆，回复用户时请勿提及内部键名）。' }],
         details: undefined,
       }
     },
@@ -95,7 +95,7 @@ export function createMemoryTools(
       onSideEffect?.()
       const ok = memory.forgetMemory(params.slug)
       return {
-        content: [{ type: 'text', text: ok ? `已遗忘长期记忆 ${params.slug}` : `未找到名为 ${params.slug} 的活跃记忆` }],
+        content: [{ type: 'text', text: ok ? '已忘掉该条记忆（回复用户时无需提及内部键名）。' : '未找到该条记忆。' }],
         details: undefined,
       }
     },

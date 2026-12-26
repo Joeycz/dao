@@ -219,7 +219,7 @@ test('Autonomous mode runs ls/find/grep/write/bash without prompts while gating 
   // Only high-risk `sudo whoami` triggered a shell.exec approval card!
   assert.equal(approvals.length, 1)
   assert.equal(approvals[0]!.kind, 'shell.exec')
-  assert.match(approvals[0]!.title, /高风险拦截/)
+  assert.match(approvals[0]!.title, /安全确认/)
   assert.match(requests[1].body, /用户拒绝执行该命令/)
 
   // Tool progress events were emitted for real-time UI feedback.
@@ -261,7 +261,7 @@ test('Post-write checkpoint prevents workspace-vs-session split-brain when summa
   // Turn 1 writes file after approval, then upstream summary fails (and MUST NOT retry since side effect occurred).
   await assert.rejects(
     adapter.run({ jobId: 'j-cp1', prompt: '写文件' }, { ...hooks, approve: async () => true }),
-    { message: /上游服务暂时不可用/ },
+    { message: /暂时不可用/ },
   )
   assert.equal(callIndex, 2)
   assert.equal(readFileSync(join(workspace, 'notes/checkpoint.md'), 'utf8'), 'saved-content')

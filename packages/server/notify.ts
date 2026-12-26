@@ -67,14 +67,14 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
   }
 
   const approvalKindLabels: Record<string, string> = {
-    'file.write': '有一项文件写入操作正在等待确认',
-    'file.edit': '有一项文件修改操作正在等待确认',
-    'shell.exec': '有一项终端命令正在等待确认',
-    'browser.action': '有一项高风险网页操作正在等待确认',
-    'http.request': '有一项外部网络凭证请求正在等待确认',
-    'mcp.call': '有一项外部连接器调用正在等待确认',
-    'secret.use': '有一项凭证使用请求正在等待确认',
-    'computer.action': '有一项本机桌面操作正在等待确认',
+    'file.write': '有一项保存文件的操作正在等待你的确认',
+    'file.edit': '有一项修改文件的操作正在等待你的确认',
+    'shell.exec': '有一项系统操作正在等待你的确认',
+    'browser.action': '有一项重要网页操作正在等待你的确认',
+    'http.request': '有一项外部请求正在等待你的确认',
+    'mcp.call': '有一项外部扩展操作正在等待你的确认',
+    'secret.use': '有一项密码本使用请求正在等待你的确认',
+    'computer.action': '有一项电脑操作正在等待你的确认',
   }
 
   return {
@@ -89,7 +89,7 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
         category: 'approval.pending',
         title: 'Dao 需要你确认操作',
         // Never leak raw file paths, URLs, or prompt details into OS/Web lock-screen notifications!
-        body: approvalKindLabels[approval.kind] ?? '有一项高风险操作正在等待批准，请打开 Dao 查看详情',
+        body: approvalKindLabels[approval.kind] ?? '有一项重要操作正在等待确认，请打开 Dao 查看',
         jobId: approval.jobId,
         requiresAction: true,
       })
@@ -104,8 +104,8 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
       dispatch({
         dedupeKey: `job:${job.id}:${job.status}`,
         category: isFailed ? 'job.failed' : 'job.completed',
-        title: isFailed ? 'Dao 任务执行失败' : 'Dao 已完成任务',
-        body: isFailed ? '后台任务未能完成，请打开 Dao 查看详情' : '点击查看最新结果与交付物',
+        title: isFailed ? 'Dao 任务未完成' : 'Dao 已完成任务',
+        body: isFailed ? '后台任务未能完成，请打开 Dao 查看详情' : '点击查看最新结果',
         jobId: job.id,
         requiresAction: isFailed,
       })
@@ -115,8 +115,8 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
       dispatch({
         dedupeKey: `takeover:${req.id}`,
         category: 'browser.takeover',
-        title: 'Dao 需要你接管远程浏览器',
-        body: req.origin ? `请在 ${req.origin} 完成扫码或验证后交还控制` : '请打开远程浏览器完成人工操作',
+        title: 'Dao 需要你操作一下浏览器',
+        body: req.origin ? `请在 ${req.origin} 完成扫码或验证后交还给 Dao` : '请打开浏览器完成验证',
         jobId: req.jobId,
         requiresAction: true,
       })
@@ -126,8 +126,8 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
       dispatch({
         dedupeKey: `blind:${req.id}`,
         category: 'browser.blind_input',
-        title: 'Dao 需要安全输入账号/验证码',
-        body: req.origin ? `目标站点：${req.origin}（输入内容不进入模型上下文）` : '请通过隐私盲填框输入凭证',
+        title: 'Dao 需要你安全输入账号或验证码',
+        body: req.origin ? `当前网站：${req.origin}（输入内容不会留在对话记录里）` : '请通过安全窗口输入账号或验证码',
         jobId: req.jobId,
         requiresAction: true,
       })

@@ -15,24 +15,24 @@ export function classifyError(err: unknown): {
 } {
   const msg = err instanceof Error ? err.message : String(err)
   if (/\b(401|403)\b|unauthorized|invalid.?api.?key/i.test(msg)) {
-    return { category: 'auth', retryable: false, failoverEligible: true, userMessage: '模型鉴权失败，请检查服务端密钥' }
+    return { category: 'auth', retryable: false, failoverEligible: true, userMessage: 'AI 服务密钥验证未通过，请到「设置 → AI 服务」检查' }
   }
   if (/\b429\b|rate.?limit|too many requests/i.test(msg)) {
-    return { category: 'rate_limit', retryable: true, failoverEligible: true, userMessage: '模型接口触发限流，已重试仍未恢复，请稍后再试' }
+    return { category: 'rate_limit', retryable: true, failoverEligible: true, userMessage: 'AI 服务当前请求过多，请稍后再试' }
   }
   if (/context.?length|maximum context|token.?limit|too long/i.test(msg)) {
-    return { category: 'context_overflow', retryable: false, failoverEligible: false, userMessage: '对话上下文过长，请稍后重试或触发压缩' }
+    return { category: 'context_overflow', retryable: false, failoverEligible: false, userMessage: '本次对话内容过长，请稍后重试' }
   }
   if (/\b(500|502|503|504)\b|bad gateway|service unavailable|overloaded/i.test(msg)) {
-    return { category: 'upstream', retryable: true, failoverEligible: true, userMessage: '模型上游服务暂时不可用，已重试仍未恢复' }
+    return { category: 'upstream', retryable: true, failoverEligible: true, userMessage: 'AI 服务暂时不可用，已自动重试仍未恢复，请稍后再试' }
   }
   if (/ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|socket hang up|network/i.test(msg)) {
-    return { category: 'network', retryable: true, failoverEligible: true, userMessage: '连接模型服务失败，请检查服务端网络与模型地址' }
+    return { category: 'network', retryable: true, failoverEligible: true, userMessage: '暂时连不上 AI 服务，请检查网络或服务地址' }
   }
   if (/timeout|timed out/i.test(msg)) {
-    return { category: 'timeout', retryable: true, failoverEligible: true, userMessage: '模型响应超时，请稍后再试' }
+    return { category: 'timeout', retryable: true, failoverEligible: true, userMessage: 'AI 服务响应超时，请稍后再试' }
   }
-  return { category: 'unknown', retryable: false, failoverEligible: false, userMessage: 'Pi 执行失败，请检查模型地址、模型名称和服务状态' }
+  return { category: 'unknown', retryable: false, failoverEligible: false, userMessage: '处理这次请求时遇到异常，请检查 AI 服务设置或稍后再试' }
 }
 
 export const HIGH_RISK_SHELL_PATTERNS: { pattern: RegExp; reason: string }[] = [

@@ -286,39 +286,39 @@
 </head>
 <body>
   <header>
-    <div class="brand"><span class="mark">道</span>Dao Desktop</div>
+    <div class="brand"><span class="mark">道</span>Dao</div>
     <div class="stepbar">
-      <span class="step current">1. 部署/连接云服务</span>
+      <span class="step current">1. 部署/连接服务</span>
       <span>›</span>
-      <span class="step">2. 设备配对</span>
+      <span class="step">2. 绑定设备</span>
       <span>›</span>
-      <span class="step">3. 配置模型</span>
+      <span class="step">3. 连接 AI 服务</span>
     </div>
   </header>
 
   <main>
     <div id="offlineBanner" class="offline-banner">
-      <strong id="offlineTitle">暂时无法连接你的 Dao 云服务</strong>
+      <strong id="offlineTitle">暂时无法连接你的 Dao 服务</strong>
       <p id="offlineDetail"></p>
       <div class="guide-row">
         <button id="retryBtn" class="btn primary" type="button">立即重试连接</button>
-        <span style="font-size:12px;color:var(--muted)">云端后台任务不受本机断线影响，重连后自动续传。</span>
+        <span style="font-size:12px;color:var(--muted)">云端后台任务不受本机断线影响，重连后会自动同步最新进度。</span>
       </div>
     </div>
 
     <div>
       <h1>先连上你的私有 Dao 云服务</h1>
-      <p class="lead">Dao 的所有任务执行、长期记忆与工作区都运行在你自己的云端；桌面端、Web 与后续移动端都是零信任私网接入的轻量客户端。建议优先使用一台独立、不存放敏感宿主机数据的干净云主机部署 Dao，控制面密钥与数据库将自动与执行工作站隔离。</p>
+      <p class="lead">Dao 的所有后台任务、长期记忆与文件都运行在你自己的服务器上；桌面端、网页版与后续移动端都是轻量客户端，仅由你本人私密接入。建议使用一台独立、不存放私密数据的干净云服务器，系统会自动隔离敏感密钥与任务执行环境。</p>
     </div>
 
     <div class="choice-grid" role="radiogroup">
       <button id="pickDeploy" class="choice active" type="button">
         <strong>部署一台新的私有云服务 <span class="tag">推荐起点</span></strong>
-        <span>支持阿里云、腾讯云、火山引擎、华为云与任意 Linux 主机，也支持一键复制给 AI 代理代装。</span>
+        <span>支持阿里云、腾讯云、火山引擎、华为云与任意 Linux 主机，也可以一键复制提示词让 AI 帮你完成安装。</span>
       </button>
       <button id="pickConnect" class="choice" type="button">
-        <strong>我已有 Dao 云服务，立即接入</strong>
-        <span>粘贴 <code>dao://connect?...</code> 一键连接串或直接输入私网 / 本机服务器地址。</span>
+        <strong>我已有 Dao 服务，直接连接</strong>
+        <span>粘贴 <code>dao://connect?...</code> 一键连接串，或直接输入你的服务器地址。</span>
       </button>
     </div>
 
@@ -326,7 +326,7 @@
     <section id="deployPanel" class="panel show">
       <div class="guide-row">
         <strong style="font-size:14.5px">1. 选择你的云服务商</strong>
-        <span style="font-size:12px;color:var(--muted)">未来托管云与 API 自动建机将直接在此扩展</span>
+        <span style="font-size:12px;color:var(--muted)">后续将支持一键托管云开通，免买服务器</span>
       </div>
       <div id="providerList" class="providers"></div>
 
@@ -342,15 +342,15 @@
 
       <div id="cmdSection">
         <div class="guide-row" style="margin-bottom:8px">
-          <strong style="font-size:14px">2. 在服务器终端执行部署命令</strong>
+          <strong style="font-size:14px">2. 在服务器终端粘贴运行安装命令</strong>
           <div class="tabs" id="modeTabs">
-            <button class="tab active" data-mode="mesh-proxy" type="button">国内反代私网 (无 443)</button>
-            <button class="tab" data-mode="mesh-acme" type="button">公网 443 私网直连</button>
-            <button class="tab" data-mode="docker" type="button">Docker 单机体验</button>
+            <button class="tab active" data-mode="mesh-proxy" type="button">国内服务器安装（免备案）</button>
+            <button class="tab" data-mode="mesh-acme" type="button">公网直连安装</button>
+            <button class="tab" data-mode="docker" type="button">单机快速体验</button>
           </div>
         </div>
         <div class="input-row" id="domainRow" style="margin-bottom:8px">
-          <input id="domainInput" type="text" value="mesh.example.com" placeholder="你的自建私网域名，如 mesh.example.com" />
+          <input id="domainInput" type="text" value="mesh.example.com" placeholder="你的专属域名，如 mesh.example.com" />
         </div>
         <pre id="cmdPre"></pre>
         <div class="guide-row" style="margin-top:10px">
@@ -358,27 +358,27 @@
             <button id="copyCmdBtn" class="btn" type="button">复制安装命令</button>
             <button id="copyPromptBtn" class="btn" type="button">复制「让 AI 帮我部署」提示词</button>
           </div>
-          <button id="goConnectBtn" class="btn primary" type="button">部署好了，去输入连接串 →</button>
+          <button id="goConnectBtn" class="btn primary" type="button">安装好了，去输入连接串 →</button>
         </div>
       </div>
     </section>
 
     <!-- Panel B: Connect Existing Server -->
     <section id="connectPanel" class="panel">
-      <strong style="font-size:14.5px">输入服务器地址或一次性连接串</strong>
+      <strong style="font-size:14.5px">输入服务器地址或一键连接串</strong>
       <p style="margin:0;font-size:13px;color:var(--muted);line-height:1.6">
-        推荐直接粘贴服务端签发的 <code>dao://connect?url=...&amp;code=...</code>（将自动校验连通性并预填配对码），也可手动输入 <code>http://dao.mesh.internal</code> 或自定义域名。
+        推荐直接粘贴服务器生成的 <code>dao://connect?url=...&amp;code=...</code>（会自动校验连接并填好配对码），也可手动输入你的服务器地址。
       </p>
       <form id="connectForm" style="display:flex;flex-direction:column;gap:10px">
         <div class="input-row">
-          <input id="serverInput" type="text" required placeholder="dao://connect?url=...&code=... 或 http://dao.mesh.internal" />
-          <button id="connectBtn" class="btn primary" type="submit" style="height:44px">探测并连接</button>
+          <input id="serverInput" type="text" required placeholder="粘贴 dao://connect?... 或输入服务器地址" />
+          <button id="connectBtn" class="btn primary" type="submit" style="height:44px">连接服务器</button>
         </div>
         <div id="connectStatus" class="status" role="status"></div>
       </form>
       <div class="foot-note">
-        <span>还没有部署云端？<button id="backDeployBtn" class="link-btn" type="button">查看国内云部署指引</button></span>
-        <button id="devLocalBtn" class="link-btn" type="button">开发模式：填入本机服务地址 (127.0.0.1:5370)</button>
+        <span>还没有部署服务器？<button id="backDeployBtn" class="link-btn" type="button">查看安装指引</button></span>
+        <button id="devLocalBtn" class="link-btn" type="button" style="display:none">填入本机地址 (127.0.0.1:5370)</button>
       </div>
     </section>
   </main>
@@ -489,7 +489,7 @@
     document.getElementById('connectForm').onsubmit = async ev => {
       ev.preventDefault();
       connectStatus.className = 'status';
-      connectStatus.textContent = '正在探测服务器健康状态…';
+      connectStatus.textContent = '正在连接服务器…';
       connectBtn.disabled = true;
       const res = await window.daoSetup.probeAndConnect(serverInput.value);
       connectBtn.disabled = false;
@@ -497,12 +497,17 @@
         connectStatus.textContent = res.error || '无法连接服务器';
       } else {
         connectStatus.className = 'status ok';
-        connectStatus.textContent = '连通成功，正在打开 Dao…';
+        connectStatus.textContent = '连接成功，正在打开 Dao…';
       }
     };
 
     window.daoSetup.getState().then(async s => {
       state = s;
+      if (state.debugMode) {
+        const devBtn = document.getElementById('devLocalBtn');
+        devBtn.style.display = 'inline';
+        devBtn.textContent = '填入本机地址 (' + state.devOrigin.replace(/^https?:\/\//, '') + ')';
+      }
       if (state.savedOrigin) serverInput.value = state.savedOrigin;
       if (state.offline) {
         document.getElementById('offlineBanner').classList.add('show');

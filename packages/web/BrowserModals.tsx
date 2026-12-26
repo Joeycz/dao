@@ -53,15 +53,15 @@ export function BlindInputModal({ request, post }: {
       <div className="origin-verify">
         <Globe size={15} />
         <div>
-          <strong>当前真实页面域名：{request.origin || request.url}</strong>
+          <strong>当前真实网站：{request.origin || request.url}</strong>
           <small>{request.url}</small>
         </div>
-        {request.sensitive && <span className="pill-warn">高敏站点</span>}
+        {request.sensitive && <span className="pill-warn">重要网站</span>}
       </div>
 
       <p className="privacy-banner">
         <ShieldAlert size={15} />
-        <span>安全盲填说明：你输入的内容仅经控制面通过 CDP Isolated World 直接写入当前确认域名的目标输入框（页面本身会接收登录输入），<strong>绝不写入聊天记录、数据库或模型上下文</strong>，且页面回显（含短验证码）会自动脱敏。</span>
+        <span>安全输入说明：你填写的内容会直接安全填入当前网站的输入框，<strong>绝不会留在对话记录中，Dao 也看不到明文</strong>。提交前请确认上方网站域名正确。</span>
       </p>
 
       {request.reason && <p className="tab-hint">{request.reason}</p>}
@@ -81,7 +81,7 @@ export function BlindInputModal({ request, post }: {
                 type={isSecret && !show ? 'password' : 'text'}
                 value={values[field.id] ?? ''}
                 onChange={e => setValues(prev => ({ ...prev, [field.id]: e.target.value }))}
-                placeholder={isSecret ? '安全输入（不进入模型上下文）' : `输入 ${field.label}`}
+                placeholder={isSecret ? '安全输入（不会留在对话里）' : `输入 ${field.label}`}
               />
               {isSecret && (
                 <button
@@ -103,11 +103,11 @@ export function BlindInputModal({ request, post }: {
         {request.allowSaveToVault && <>
           <label className="checkbox-row" style={{ margin: '2px 0' }}>
             <input type="checkbox" checked={saveVault} onChange={e => setSaveVault(e.target.checked)} />
-            同时加密存入 Dao 凭证金库（默认 ask 审批复用）
+            同时保存到密码本（下次使用前会先征求你同意）
           </label>
           {saveVault && (
             <input
-              placeholder="凭证前缀（如 aliyun_admin）"
+              placeholder="备注名称（如 某网站账号）"
               value={vaultPrefix}
               onChange={e => setVaultPrefix(e.target.value)}
             />
@@ -117,7 +117,7 @@ export function BlindInputModal({ request, post }: {
         <div className="form-actions" style={{ marginTop: 8 }}>
           <button type="button" className="secondary" disabled={busy} onClick={() => void handleCancel()}>取消</button>
           <button type="submit" className="primary" style={{ flex: 1, height: 42 }} disabled={busy}>
-            <Check size={16} />{busy ? '盲填中…' : '安全盲填到远程浏览器'}
+            <Check size={16} />{busy ? '填入中…' : '安全填入网页'}
           </button>
         </div>
       </form>
@@ -415,13 +415,13 @@ export function LiveBrowserViewport({ takeover, post, stream, compact, onExpandT
   return <div className={`live-browser-wrap ${compact ? 'compact' : ''}`}>
     <div className="live-browser-status">
       <span className={`live-dot ${streamStatus}`} />
-      <span>{navBusy ? '页面加载中…' : streamStatus === 'live' ? '实时交互已连接' : streamStatus === 'error' ? '连接异常' : '正在连接远程浏览器…'}</span>
+      <span>{navBusy ? '页面加载中…' : streamStatus === 'live' ? '已连接' : streamStatus === 'error' ? '连接异常' : '正在连接浏览器…'}</span>
       <span className="live-title" title={title}>{title}</span>
     </div>
 
     {takeover && <div className="takeover-banner">
-      <strong>Dao 请求人工协助：</strong>{takeover.reason}
-      <small>此处的点击与输入直接发往远程浏览器，不进入模型对话上下文。</small>
+      <strong>Dao 需要你帮忙操作一下：</strong>{takeover.reason}
+      <small>你在这里的点击和输入会直接作用于网页，不会留在对话记录中。</small>
     </div>}
 
     {displayTabs.length > 0 && (
@@ -502,7 +502,7 @@ export function LiveBrowserViewport({ takeover, post, stream, compact, onExpandT
           {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
         </button>
       )}
-      <button type="button" className="mini danger" onClick={() => void post('/browser/scrub')} title="立即清空 Cookies 与存储">
+      <button type="button" className="mini danger" onClick={() => void post('/browser/scrub')} title="清空登录状态与缓存">
         <Trash2 size={13} />
       </button>
     </form>
@@ -597,11 +597,11 @@ export function RemoteBrowserModal({ takeover, post, stream, onClose, onDock }: 
   onClose: () => void
   onDock?: () => void
 }) {
-  return <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="远程浏览器实时接管">
+  return <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="云端浏览器">
     <div className="modal-card browser-modal">
       <div className="dialog-title">
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-          <Globe size={18} />{takeover ? '接管远程浏览器' : '远程云端浏览器'}
+          <Globe size={18} />{takeover ? '操作云端浏览器' : '云端浏览器'}
         </span>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           {onDock && (

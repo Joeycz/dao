@@ -123,7 +123,7 @@ export function createScheduleTools(
         return {
           content: [{
             type: 'text',
-            text: `已保存定时任务「${saved.name}」（ID: ${saved.id}，下次执行：${nextText}）。用户可在左侧「定时任务」页面随时查看、暂停、立即执行或删除。`,
+            text: `已保存定时任务「${saved.name}」（下次执行：${nextText}；内部任务编号 ${saved.id} 仅供后续修改使用，回复用户时勿提及编号或 Cron 表达式）。用户可在左侧「定时任务」页面随时查看、暂停、立即执行或删除。`,
           }],
           details: undefined,
         }

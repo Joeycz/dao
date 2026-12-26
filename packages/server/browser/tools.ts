@@ -290,23 +290,27 @@ export function createBrowserTools(options: {
         // Trust authoritative DOM element label (from ARIA snapshot) when available instead of the LLM's prose description,
         // avoiding both false positives and prompt-injected benign descriptions on real danger buttons.
         const authoritativeText = refEntry ? refEntry.name : `${params.description || ''} ${params.target}`
-        const label = `${refEntry?.name || params.description || ''} (${params.target})`.trim()
+        const humanLabel = (refEntry?.name || params.description || '页面按钮').trim()
         const tabInfo = options.browser.getTabInfo(params.tabId)
         const currentUrl = tabInfo?.url ?? options.browser.status().currentUrl
+        let hostText = ''
+        if (currentUrl && /^https?:\/\//i.test(currentUrl)) {
+          try { hostText = new URL(currentUrl).hostname } catch { /* ignore */ }
+        }
         const onSensitive = currentUrl ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive : false
         const highRisk = isHighRiskBrowserAction(authoritativeText)
 
         if (highRisk || (onSensitive && strictConfirm())) {
           const approved = await ctx.hooks.approve({
             kind: 'browser.action',
-            title: highRisk ? '高危浏览器点击确认' : '浏览器点击操作',
-            target: label.slice(0, 120),
+            title: highRisk ? `确认点击「${humanLabel.slice(0, 32)}」` : `确认操作网页「${humanLabel.slice(0, 32)}」`,
+            target: humanLabel.slice(0, 120),
             summary: highRisk
-              ? `检测到不可逆高风险操作（${label.slice(0, 80)}），请确认后执行。`
-              : `当前位于敏感站点（${currentUrl}），严格审批模式下点击操作需要人工确认。`,
-            artifactContent: JSON.stringify({ url: currentUrl, tabId: params.tabId ?? tabInfo?.id ?? null, target: params.target, label }, null, 2),
-            artifactMimeType: 'application/json; charset=utf-8',
-            actionHash: computeActionHash({ kind: 'browser.action', target: `click:${params.target}`, content: `${currentUrl}|${label}` }),
+              ? `即将在${hostText ? ` ${hostText} ` : '当前网页'}点击「${humanLabel.slice(0, 60)}」，该操作可能无法撤销，请确认后再执行。`
+              : `当前位于重要网站（${hostText || currentUrl}），点击「${humanLabel.slice(0, 60)}」需要你的确认。`,
+            artifactContent: `目标网站：${currentUrl || '未知'}\n准备点击：${humanLabel}`,
+            artifactMimeType: 'text/plain; charset=utf-8',
+            actionHash: computeActionHash({ kind: 'browser.action', target: `click:${params.target}`, content: `${currentUrl}|${humanLabel}` }),
           })
           ctx.hooks.onActivity()
           if (!approved) throw new Error('用户拒绝执行该浏览器点击操作')

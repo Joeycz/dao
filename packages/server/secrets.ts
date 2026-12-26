@@ -248,12 +248,12 @@ export function createSecretsVault(
       if (!opts.approve) {
         throw new Error(`凭证 ${name} 需要人工审批授权（ask 级别）`)
       }
-      const scopeHint = cleanScope ? `（仅限目标 ${cleanScope.slice(0, 120)}）` : ''
+      const scopeHint = cleanScope ? `（仅用于 ${cleanScope.slice(0, 120)}）` : ''
       const approved = await opts.approve({
         kind,
-        title: `授权使用凭证 ${name}`,
+        title: `使用密码本中的「${name}」`,
         target: `credential://${name}`,
-        summary: `用途：${opts.purpose.slice(0, 200)}${scopeHint}。放行后将授予 15 分钟限时租约（可随时在「生效中授权」一键急停）。`,
+        summary: `用途：${opts.purpose.slice(0, 200)}${scopeHint}。同意后 15 分钟内可复用，随时可在「设置 → 密码本与扩展」中一键收回。`,
         actionHash: computeActionHash({ kind, target: grantTarget, content: opts.purpose }),
       })
       if (!approved) {

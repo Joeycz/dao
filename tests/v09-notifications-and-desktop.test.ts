@@ -87,7 +87,7 @@ test('P1-02: NotificationSink deduplicates events, hides secrets/prompts, and pu
       createdAt: Date.now(),
     })
     assert.equal(desktopNotices.length, 2)
-    assert.match(desktopNotices[1]!.title, /接管/)
+    assert.match(desktopNotices[1]!.title, /浏览器|接管/)
   } finally {
     db.close()
     rmSync(home, { recursive: true, force: true })

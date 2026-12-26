@@ -7,6 +7,73 @@ import type {
 } from '../shared/protocol.ts'
 import type { Post } from './client.ts'
 
+const MEMORY_CATEGORY_LABELS: Record<MemoryCategory, string> = {
+  user: '偏好习惯',
+  project: '常用事项',
+  decision: '重要约定',
+  archive: '历史摘要',
+  general: '其他',
+}
+
+const ACCESS_LEVEL_LABELS: Record<AccessLevel, string> = {
+  ask: '每次使用前问我',
+  auto: '允许自动使用',
+  never: '禁止自动使用',
+}
+
+const GRANT_KIND_LABELS: Record<LiveGrant['kind'], string> = {
+  secret: '密码本',
+  mcp: '外部扩展',
+  computer: '电脑操作',
+}
+
+const WEEKDAY_NAMES: Record<string, string> = {
+  '0': '周日',
+  '1': '周一',
+  '2': '周二',
+  '3': '周三',
+  '4': '周四',
+  '5': '周五',
+  '6': '周六',
+  '7': '周日',
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0')
+}
+
+export function describeScheduleCadence(sc: ScheduleEntry): string {
+  if (sc.kind === 'once') {
+    return sc.runAt ? `单次 · ${formatShortLocal(sc.runAt)}` : '仅执行一次'
+  }
+  const parts = (sc.cronExpr || '').trim().split(/\s+/)
+  if (parts.length !== 5) return '周期执行'
+  const [min, hour, dom, mon, dow] = parts as [string, string, string, string, string]
+  if (hour === '*' && dom === '*' && mon === '*' && dow === '*') {
+    const step = min.match(/^\*\/(\d+)$/)
+    if (step) return `每 ${step[1]} 分钟`
+    if (min === '*') return '每分钟'
+  }
+  if (/^\d+$/.test(min) && dom === '*' && mon === '*' && dow === '*') {
+    const stepH = hour.match(/^\*\/(\d+)$/)
+    if (stepH) return `每 ${stepH[1]} 小时`
+  }
+  if (/^\d+$/.test(min) && /^\d+$/.test(hour) && mon === '*') {
+    const hhmm = `${pad2(Number(hour))}:${pad2(Number(min))}`
+    if (dom === '*' && dow === '*') return `每天 ${hhmm}`
+    if (dom === '*' && dow === '1-5') return `工作日 ${hhmm}`
+    if (dom === '*' && (dow === '0,6' || dow === '6,0' || dow === '6-7')) return `周末 ${hhmm}`
+    if (dom === '*' && WEEKDAY_NAMES[dow]) return `每${WEEKDAY_NAMES[dow]} ${hhmm}`
+    if (/^\d+$/.test(dom) && dow === '*') return `每月 ${dom} 日 ${hhmm}`
+  }
+  return '自定义周期'
+}
+
+function memoryHeading(m: MemoryItem): string {
+  const firstLine = m.content.split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? ''
+  return firstLine.length > 42 ? `${firstLine.slice(0, 42)}…` : (firstLine || '已保存的记忆')
+}
+
 export function MemoryView({ post, listMemories }: {
   post: Post
   listMemories: () => Promise<{ memories: MemoryItem[]; compactions: CompactionRecord[] }>
@@ -14,7 +81,6 @@ export function MemoryView({ post, listMemories }: {
   const [memories, setMemories] = useState<MemoryItem[]>([])
   const [compactions, setCompactions] = useState<CompactionRecord[]>([])
   const [filter, setFilter] = useState<MemoryCategory | 'all'>('all')
-  const [slug, setSlug] = useState('')
   const [cat, setCat] = useState<MemoryCategory>('user')
   const [content, setContent] = useState('')
 
@@ -28,10 +94,10 @@ export function MemoryView({ post, listMemories }: {
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault()
-    if (!slug.trim() || !content.trim()) return
-    const res = await post('/memories', { slug: slug.trim(), category: cat, content: content.trim() })
+    if (!content.trim()) return
+    const autoSlug = `note-${Date.now().toString(36)}`
+    const res = await post('/memories', { slug: autoSlug, category: cat, content: content.trim() })
     if (res.status === 'ok') {
-      setSlug('')
       setContent('')
       await load()
     }
@@ -48,32 +114,32 @@ export function MemoryView({ post, listMemories }: {
     <div className="workspace-head">
       <div>
         <h2><Brain size={20} style={{ verticalAlign: -3, marginRight: 7 }} />长期记忆</h2>
-        <p>跨轮次持久保留的偏好、项目事实与决策（自动执行密钥脱敏，支持 SQLite FTS5 全文检索）。</p>
+        <p>Dao 跨对话记住的你的偏好、常用信息和重要约定，随时可以查看或删除。</p>
       </div>
     </div>
 
     <div className="workspace-grid">
       <section className="card">
         <div className="card-head">
-          <h3>结构化记忆 ({shown.length})</h3>
+          <h3>已记住的内容 ({shown.length})</h3>
           <select className="provider-select" value={filter} onChange={e => setFilter(e.target.value as MemoryCategory | 'all')}>
             <option value="all">全部分类</option>
-            <option value="user">user（偏好）</option>
-            <option value="project">project（项目）</option>
-            <option value="decision">decision（决策）</option>
-            <option value="archive">archive（归档）</option>
-            <option value="general">general（通用）</option>
+            <option value="user">偏好习惯</option>
+            <option value="project">常用事项</option>
+            <option value="decision">重要约定</option>
+            <option value="archive">历史摘要</option>
+            <option value="general">其他</option>
           </select>
         </div>
-        <ul className="device-list" style={{ maxHeight: 360 }}>
-          {shown.length === 0 && <li><small>暂无记忆条目。可在对话中让 Dao 记住偏好，或在右侧手动新增。</small></li>}
+        <ul className="device-list" style={{ maxHeight: 380 }}>
+          {shown.length === 0 && <li><small>还没有记住任何内容。可以在对话里直接让 Dao 记住，或在右侧手动添加。</small></li>}
           {shown.map(m => <li key={m.slug}>
             <div>
-              <strong>[{m.category}] {m.slug}</strong>
+              <strong>{MEMORY_CATEGORY_LABELS[m.category] ?? '其他'} · {memoryHeading(m)}</strong>
               <small>{m.content}</small>
             </div>
             <button type="button" className="mini danger" onClick={() => void handleForget(m.slug)}>
-              <Trash2 size={13} />遗忘
+              <Trash2 size={13} />删除
             </button>
           </li>)}
         </ul>
@@ -81,46 +147,45 @@ export function MemoryView({ post, listMemories }: {
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         <section className="card">
-          <h3>手动写入长期记忆</h3>
+          <h3>手动让 Dao 记住</h3>
           <form className="inline-form" style={{ borderTop: 0, paddingTop: 4 }} onSubmit={e => void handleSave(e)}>
-            <div className="inline-grid">
-              <input required placeholder="标识 slug（如 work-style）" value={slug} onChange={e => setSlug(e.target.value)} />
-              <select value={cat} onChange={e => setCat(e.target.value as MemoryCategory)}>
-                <option value="user">user（用户偏好）</option>
-                <option value="project">project（项目事实）</option>
-                <option value="decision">decision（关键决策）</option>
-                <option value="general">general（通用）</option>
-              </select>
-            </div>
-            <textarea rows={3} required placeholder="要长期记住的事实或红线要求…" value={content} onChange={e => setContent(e.target.value)} />
-            <button type="submit" className="primary full-btn"><Plus size={15} />保存长期记忆</button>
+            <select value={cat} onChange={e => setCat(e.target.value as MemoryCategory)}>
+              <option value="user">偏好习惯</option>
+              <option value="project">常用事项</option>
+              <option value="decision">重要约定</option>
+              <option value="general">其他</option>
+            </select>
+            <textarea rows={4} required placeholder="写下希望 Dao 一直记住的偏好、习惯或要求…" value={content} onChange={e => setContent(e.target.value)} />
+            <button type="submit" className="primary full-btn"><Plus size={15} />记住这条信息</button>
           </form>
         </section>
 
-        <section className="card">
-          <h3><Archive size={15} style={{ verticalAlign: -2, marginRight: 6 }} />会话压缩归档 ({compactions.length})</h3>
-          <ul className="device-list" style={{ maxHeight: 200 }}>
-            {compactions.length === 0 && <li><small>单会话尚未触发上下文压缩归档。</small></li>}
-            {compactions.map(c => <li key={c.id}>
-              <div>
-                <strong>{c.archiveFile}</strong>
-                <small>{c.summary.slice(0, 140)}{c.summary.length > 140 ? '…' : ''}</small>
-              </div>
-            </li>)}
-          </ul>
-        </section>
+        {compactions.length > 0 && (
+          <section className="card">
+            <h3><Archive size={15} style={{ verticalAlign: -2, marginRight: 6 }} />较早对话摘要 ({compactions.length})</h3>
+            <ul className="device-list" style={{ maxHeight: 200 }}>
+              {compactions.map(c => <li key={c.id}>
+                <div>
+                  <strong>{formatShortLocal(c.createdAt)} 的对话摘要</strong>
+                  <small>{c.summary.slice(0, 140)}{c.summary.length > 140 ? '…' : ''}</small>
+                </div>
+              </li>)}
+            </ul>
+          </section>
+        )}
       </div>
     </div>
   </div>
 }
 
-export function ConnectorsView({ post, listVaultAndMcp }: {
+export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
   post: Post
   listVaultAndMcp: () => Promise<{
     secrets: SecretEntry[]
     grants: LiveGrant[]
     servers: McpServerEntry[]
   }>
+  embedded?: boolean
 }) {
   const [secretsList, setSecretsList] = useState<SecretEntry[]>([])
   const [grants, setGrants] = useState<LiveGrant[]>([])
@@ -171,41 +236,35 @@ export function ConnectorsView({ post, listVaultAndMcp }: {
     }
   }
 
-  return <div className="workspace-page">
-    <div className="workspace-head">
-      <div>
-        <h2><Plug size={20} style={{ verticalAlign: -3, marginRight: 7 }} />连接器与凭证金库</h2>
-        <p>统一治理 MCP Server（Stdio / Streamable HTTP）、三级凭证金库（<code>credential://</code> 出站注入）与生效中授权租约。</p>
-      </div>
-    </div>
-
-    <section className="card" style={{ marginBottom: 14 }}>
+  const content = <>
+    <section className="card" style={{ marginBottom: embedded ? 0 : 14 }}>
       <div className="card-head">
-        <h3><ShieldAlert size={15} style={{ verticalAlign: -2, marginRight: 6 }} />生效中授权租约 / Live Accesses ({grants.length})</h3>
+        <h3><ShieldAlert size={15} style={{ verticalAlign: -2, marginRight: 6 }} />当前临时授权 ({grants.length})</h3>
         {grants.length > 0 && (
-          <button type="button" className="mini danger" onClick={async () => { await post('/grants/revoke-all'); await load() }}>一键急停全部</button>
+          <button type="button" className="mini danger" onClick={async () => { await post('/grants/revoke-all'); await load() }}>一键收回全部</button>
         )}
       </div>
       <ul className="device-list">
-        {grants.length === 0 && <li><small>当前无生效中的限时授权租约。</small></li>}
+        {grants.length === 0 && <li><small>当前没有生效中的临时授权。</small></li>}
         {grants.map(g => <li key={g.id}>
           <div>
-            <strong>[{g.kind}] {g.target}</strong>
-            <small>授权方：{g.grantedBy} · 过期：{new Date(g.expiresAt).toLocaleTimeString('zh-CN')}</small>
+            <strong>{GRANT_KIND_LABELS[g.kind] ?? '扩展'} · {g.target}</strong>
+            <small>有效期至 {new Date(g.expiresAt).toLocaleTimeString('zh-CN')}</small>
           </div>
-          <button type="button" className="mini danger" onClick={async () => { await post(`/grants/${encodeURIComponent(g.id)}/revoke`); await load() }}>撤销</button>
+          <button type="button" className="mini danger" onClick={async () => { await post(`/grants/${encodeURIComponent(g.id)}/revoke`); await load() }}>收回</button>
         </li>)}
       </ul>
     </section>
 
-    <div className="workspace-grid">
+    <div className={embedded ? 'settings-body' : 'workspace-grid'}>
       <section className="card">
-        <h3>三级凭证金库（credential://）</h3>
+        <h3>密码本</h3>
+        <p className="tab-hint" style={{ marginBottom: 8 }}>保存常用账号密钥或令牌，仅在需要登录或访问外部服务时安全填入，不会出现在对话中。</p>
         <ul className="device-list" style={{ maxHeight: 220 }}>
-          {secretsList.length === 0 && <li><small>暂无托管凭证。模型永远只见句柄，真实值只在出站边界注入。</small></li>}
+          {secretsList.length === 0 && <li><small>密码本还是空的。</small></li>}
           {secretsList.map(s => <li key={s.name}>
             <div>
-              <strong><code>credential://{s.name}</code> · [{s.level}]</strong>
+              <strong>{s.name} · {ACCESS_LEVEL_LABELS[s.level]}</strong>
               <small>{s.keyHint}{s.description ? ` · ${s.description}` : ''}</small>
             </div>
             <button type="button" className="mini danger" onClick={async () => { await post(`/secrets/${encodeURIComponent(s.name)}/delete`); await load() }}>
@@ -215,29 +274,30 @@ export function ConnectorsView({ post, listVaultAndMcp }: {
         </ul>
         <form className="inline-form" style={{ marginTop: 10 }} onSubmit={e => void handleAddSecret(e)}>
           <div className="inline-grid">
-            <input required placeholder="凭证名（如 github_token）" value={sName} onChange={e => setSName(e.target.value)} />
+            <input required placeholder="名称（字母/数字，如 work_mail）" value={sName} onChange={e => setSName(e.target.value)} />
             <select value={sLevel} onChange={e => setSLevel(e.target.value as AccessLevel)}>
-              <option value="ask">ask（需审批 + 15m 租约）</option>
-              <option value="auto">auto（出站边界自动注入）</option>
-              <option value="never">never（硬拒绝调用）</option>
+              <option value="ask">每次使用前问我</option>
+              <option value="auto">允许自动使用</option>
+              <option value="never">禁止自动使用</option>
             </select>
           </div>
           <div className="inline-grid">
-            <input type="password" required placeholder="凭证密文值" value={sValue} onChange={e => setSValue(e.target.value)} />
+            <input type="password" required placeholder="密码或密钥内容" value={sValue} onChange={e => setSValue(e.target.value)} />
             <input placeholder="备注说明（可选）" value={sDesc} onChange={e => setSDesc(e.target.value)} />
           </div>
-          <button type="submit" className="secondary full-btn"><Plus size={14} />存入凭证金库</button>
+          <button type="submit" className="secondary full-btn"><Plus size={14} />保存到密码本</button>
         </form>
       </section>
 
       <section className="card">
-        <h3>标准 MCP 连接器 ({servers.length})</h3>
+        <h3>外部扩展服务 ({servers.length})</h3>
+        <p className="tab-hint" style={{ marginBottom: 8 }}>接入第三方应用或工作流工具，扩展 Dao 的办事能力。</p>
         <ul className="device-list" style={{ maxHeight: 220 }}>
-          {servers.length === 0 && <li><small>暂无 MCP 连接器，支持本地 Stdio 命令与远程 Streamable HTTP。</small></li>}
+          {servers.length === 0 && <li><small>暂未添加外部扩展服务。</small></li>}
           {servers.map(m => <li key={m.id}>
             <div>
-              <strong>{m.name} · [{m.level}] · {m.connected ? `已连接 (${m.tools.length} 工具)` : '未连接'}</strong>
-              <small>{m.transport === 'http' ? m.url : `${m.command} ${(m.args ?? []).join(' ')}`}{m.lastError ? ` · 错误: ${m.lastError}` : ''}</small>
+              <strong>{m.name} · {ACCESS_LEVEL_LABELS[m.level]} · {m.connected ? `已连接（${m.tools.length} 项能力）` : '未连接'}</strong>
+              <small>{m.transport === 'http' ? m.url : `${m.command} ${(m.args ?? []).join(' ')}`}{m.lastError ? ` · 连接异常：${m.lastError}` : ''}</small>
             </div>
             <div style={{ display: 'flex', gap: 4 }}>
               <button type="button" className="mini" onClick={async () => { await post(`/mcp/${encodeURIComponent(m.id)}/reconnect`); await load() }} title="重连"><RefreshCw size={12} /></button>
@@ -247,28 +307,40 @@ export function ConnectorsView({ post, listVaultAndMcp }: {
         </ul>
         <form className="inline-form" style={{ marginTop: 10 }} onSubmit={e => void handleAddMcp(e)}>
           <div className="inline-grid">
-            <input required placeholder="名称（如 feishu / github）" value={mcpName} onChange={e => setMcpName(e.target.value)} />
+            <input required placeholder="名称（如 飞书 / 邮箱工具）" value={mcpName} onChange={e => setMcpName(e.target.value)} />
             <select value={mcpTransport} onChange={e => setMcpTransport(e.target.value as McpTransport)}>
-              <option value="http">Streamable HTTP</option>
-              <option value="stdio">本地 Stdio 命令</option>
+              <option value="http">在线服务地址</option>
+              <option value="stdio">本机程序</option>
             </select>
           </div>
-          <input required placeholder={mcpTransport === 'http' ? 'https://.../mcp' : '命令路径（如 npx / node）'}
+          <input required placeholder={mcpTransport === 'http' ? '扩展服务地址（https://...）' : '本机程序路径'}
             value={mcpEndpoint} onChange={e => setMcpEndpoint(e.target.value)} />
           <div className="inline-grid">
             {mcpTransport === 'stdio'
-              ? <input placeholder="参数（空格分隔）" value={mcpArgs} onChange={e => setMcpArgs(e.target.value)} />
-              : <span style={{ fontSize: 12, color: 'var(--muted)', alignSelf: 'center' }}>权限分级</span>}
+              ? <input placeholder="启动参数（空格分隔）" value={mcpArgs} onChange={e => setMcpArgs(e.target.value)} />
+              : <span style={{ fontSize: 12, color: 'var(--muted)', alignSelf: 'center' }}>使用权限</span>}
             <select value={mcpLevel} onChange={e => setMcpLevel(e.target.value as AccessLevel)}>
-              <option value="ask">ask（需审批）</option>
-              <option value="auto">auto（自动放行）</option>
-              <option value="never">never（禁用）</option>
+              <option value="ask">每次使用前问我</option>
+              <option value="auto">允许自动使用</option>
+              <option value="never">暂时禁用</option>
             </select>
           </div>
-          <button type="submit" className="primary full-btn"><Plus size={14} />添加并连接 MCP</button>
+          <button type="submit" className="primary full-btn"><Plus size={14} />添加并连接</button>
         </form>
       </section>
     </div>
+  </>
+
+  if (embedded) return content
+
+  return <div className="workspace-page">
+    <div className="workspace-head">
+      <div>
+        <h2><Plug size={20} style={{ verticalAlign: -3, marginRight: 7 }} />密码本与扩展</h2>
+        <p>统一管理保存的账号密码、外部扩展服务与当前生效的临时授权。</p>
+      </div>
+    </div>
+    {content}
   </div>
 }
 
@@ -290,7 +362,7 @@ const RUN_STATUS_LABELS: Record<string, string> = {
   gate_skipped: '无变化（已跳过）',
   skipped_overlap: '上轮未结束（已跳过）',
   missed: '已跳过过期计划',
-  unconfigured: '未配置模型',
+  unconfigured: '未连接 AI 服务',
 }
 
 export function SchedulesView({ post, listSchedules }: {
@@ -395,7 +467,7 @@ export function SchedulesView({ post, listSchedules }: {
                 <strong>
                   {sc.name}
                   {' '}
-                  <code style={{ fontWeight: 400 }}>{sc.kind === 'once' ? '单次' : sc.cronExpr}</code>
+                  <small style={{ fontWeight: 400, marginLeft: 4 }}>{describeScheduleCadence(sc)}</small>
                 </strong>
                 <small style={{ display: 'block', marginTop: 2 }}>
                   {nextText} · 上次：{statusText}
@@ -463,10 +535,10 @@ export function SchedulesView({ post, listSchedules }: {
                   <option value="daily">每天</option>
                   <option value="weekdays">每个工作日（周一至周五）</option>
                   <option value="weekly">每周指定一天</option>
-                  <option value="custom">自定义 Cron</option>
+                  <option value="custom">自定义周期规则</option>
                 </select>
                 {preset === 'custom' ? (
-                  <input required placeholder="5 段 Cron（如 0 9 * * *）" value={cronExpr} onChange={e => setCronExpr(e.target.value)} />
+                  <input required placeholder="如 0 9 * * *（分 时 日 月 周）" value={cronExpr} onChange={e => setCronExpr(e.target.value)} />
                 ) : (
                   <input type="time" required value={timeStr} onChange={e => {
                     setTimeStr(e.target.value)
@@ -496,13 +568,13 @@ export function SchedulesView({ post, listSchedules }: {
           <textarea rows={3} required placeholder="到时间后让 Dao 执行的具体内容…" value={prompt} onChange={e => setPrompt(e.target.value)} />
 
           <details style={{ fontSize: 12, color: 'var(--muted)' }}>
-            <summary style={{ cursor: 'pointer', marginBottom: 6 }}>高级选项（可选）</summary>
+            <summary style={{ cursor: 'pointer', marginBottom: 6 }}>更多选项（可选）</summary>
             <div style={{ display: 'grid', gap: 8, marginTop: 6 }}>
               <select value={misfirePolicy} onChange={e => setMisfirePolicy(e.target.value as ScheduleMisfirePolicy)}>
-                <option value="run_once">错过后补发一次（默认）</option>
+                <option value="run_once">错过时间后补发一次（默认）</option>
                 <option value="skip">超过 15 分钟跳过不补发</option>
               </select>
-              <input placeholder="Cheap Gate 前置检测命令（可选，退出码 0 且无输出时跳过）" value={gateCommand} onChange={e => setGateCommand(e.target.value)} />
+              <input placeholder="变更检测条件（可选，无变化时自动跳过执行）" value={gateCommand} onChange={e => setGateCommand(e.target.value)} />
             </div>
           </details>
 

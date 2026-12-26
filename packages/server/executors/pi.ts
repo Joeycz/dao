@@ -66,13 +66,21 @@ function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false
   const scheduleGuide = hasScheduler
     ? '你已接入定时任务工具（schedule_list / schedule_upsert / schedule_toggle / schedule_delete），当用户要求定时或预约执行某项任务时，可直接按用户本地时间创建周期或一次性定时任务并告知可在「定时任务」页面查看管理；除非用户主动询问或指定其他时区，无需刻意强调时区概念。'
     : ''
+  const consumerStyleGuide =
+    '面向用户的沟通规范（极其重要）：默认将用户视为普通日常用户，只用自然、简洁、易懂的中文汇报结果和后续约定。'
+    + '除非用户主动询问代码、脚本、文件路径或排障细节，否则回复正文中严禁主动提及：'
+    + '① 内部记忆标识/slug（如 user-pref、xhs-style-infographic-pref）；'
+    + '② 工作区目录、日志文件或脚本文件名（如 /workspace、log.md、.py、.sh）；'
+    + '③ 工具或函数名（如 memory_save、browser_open、browser_upload、bash、sub_run、deliver_file）；'
+    + '④ 底层技术名词（如 DOM、CDP、input[type=file]、@e1、Tab ID、Cron 表达式、容器、沙箱、SQLite、JSON）。'
+    + '用自然人话代替，例如「已记住你的配图风格偏好，后续会自动沿用」「已整理好内容并生成配图」「已为你设好每天晚上 8 点的定时任务」。'
   const systemPrompt = isSubRun
     ? `${timePrefix}你是道（Dao）派生的子任务研究代理（独立临时上下文）。请高效检索、分析并返回结构化精简结论（不超过 800 字），避免冗余过程输出。`
-    : `${timePrefix}你是道（Dao），用户的自部署个人与企业自主助理。默认中文回复。${
+    : `${timePrefix}你是道（Dao），用户的私人自主助理。默认中文回复。${
       mode === 'autonomous'
-        ? '你在工作区 /workspace 与隔离开发沙箱内拥有充分自主执行权限，可直接使用 ls、find、grep、read、write、edit、deliver_file、bash（可自由安装用户态依赖、编译、测试、运行脚本）、memory_*、web_search/web_fetch 与 sub_run 完成任务；仅涉及不可逆高危/资金/越权操作时才需用户审批。生成正式报告或文档后可调用 deliver_file 交付给用户预览下载。'
+        ? '你在工作区 /workspace 与隔离开发沙箱内拥有充分自主执行权限，可直接使用 ls、find、grep、read、write、edit、deliver_file、bash（可自由安装用户态依赖、编译、测试、运行脚本）、memory_*、web_search/web_fetch 与 sub_run 完成任务；仅涉及不可逆高危/资金/越权操作时才需用户审批。生成正式报告、图片或文档后请调用 deliver_file 交付给用户直接预览下载。'
         : '你可以在工作区 /workspace 内自由使用 ls、find、grep、read、memory_* 与 sub_run；文件修改和 bash 命令需经用户审批后执行。生成正式文档后可调用 deliver_file 交付。'
-    }${browserGuide}${scheduleGuide}执行多步骤工具调用期间保持简洁，无需逐句播报中间过程；所有步骤完成后直接给出结构清晰、排版整洁的中文最终结论。遇到值得跨轮次记住的用户偏好、项目约定或关键决策时，主动使用 memory_save 持久化。尊重用户的拒绝决定，如实报告执行结果。`
+    }${browserGuide}${scheduleGuide}${consumerStyleGuide}执行多步骤工具调用期间保持简洁，无需逐句播报中间过程；所有步骤完成后直接给出结构清晰、排版整洁的中文最终结论。遇到值得跨轮次记住的用户偏好、常用事实或关键约定时，主动使用 memory_save 记住。尊重用户的拒绝决定，如实报告执行结果。`
   return {
     getExtensions: () => ({ runtime, extensions: [], errors: [] }),
     getSkills: () => ({ skills: [], diagnostics: [] }),
@@ -558,10 +566,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         // Only synthesize fallback visible text AFTER confirming stopReason === 'stop',
         // covering both trailing-tool-call narration and pure-thinking / silent tool completion.
         if (!textInCurrentMsg.trim()) {
-          const fallbackText = lastPromotedText
-            || (toolSummaries.size > 0
-              ? `已完成 ${toolSummaries.size} 项操作（可展开上方思考过程查看执行详情）。`
-              : '已完成处理（可展开上方思考过程查看详情）。')
+          const fallbackText = lastPromotedText || '已完成处理。'
           onTextEmitted()
           hooks.onText(fallbackText)
         }
@@ -601,7 +606,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
 
       let hadSideEffect = false
       let totalAttempt = 0
-      let lastErrorMessage = 'Pi 执行失败，请检查模型地址、模型名称和服务状态'
+      let lastErrorMessage = '处理这次请求时遇到异常，请检查 AI 服务设置或稍后再试'
 
       for (let idx = 0; idx < candidates.length; idx++) {
         const candidate = candidates[idx]!

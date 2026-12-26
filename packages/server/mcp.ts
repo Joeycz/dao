@@ -271,9 +271,9 @@ export function createMcpHost(
             if (liveRow.level === 'ask' && !secrets.hasActiveGrant('mcp', row.id)) {
               const approved = await ctx.hooks.approve({
                 kind: 'mcp.call',
-                title: `调用外部连接器 ${row.name} · ${tool.name}`,
+                title: `使用外部扩展「${row.name}」`,
                 target: `mcp://${row.name}/${tool.name}`,
-                summary: `将调用外部 MCP 工具 ${tool.name}（参数 ${Buffer.byteLength(serializedArgs, 'utf8')} B）。放行后授予 15 分钟限时租约。`,
+                summary: `将调用外部扩展「${row.name}」执行操作。同意后 15 分钟内可复用，随时可在「设置 → 密码本与扩展」中一键收回。`,
                 artifactContent: serializedArgs,
                 artifactMimeType: 'application/json; charset=utf-8',
                 actionHash: computeActionHash({ kind: 'mcp.call', target: `${row.id}:${tool.name}`, content: serializedArgs }),

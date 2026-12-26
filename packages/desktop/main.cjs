@@ -47,14 +47,14 @@ async function probeServer(origin) {
       cache: 'no-store',
     })
     if (res.status === 401 || res.status === 403) {
-      return { ok: false, stage: 'auth', error: `访问被拒绝（HTTP ${res.status}）：私网身份未授权或 Host/Origin 不匹配。` }
+      return { ok: false, stage: 'auth', error: `访问被拒绝（HTTP ${res.status}）：请确认当前设备已接入你的私网，且服务器地址正确。` }
     }
     if (!res.ok) {
-      return { ok: false, stage: 'http', error: `服务器返回异常状态 HTTP ${res.status}，请确认 Dao 服务正常运行。` }
+      return { ok: false, stage: 'http', error: `服务器暂时无响应（HTTP ${res.status}），请确认 Dao 服务正在运行。` }
     }
     const data = await res.json()
     if (!data || data.service !== 'dao' || !data.ok) {
-      return { ok: false, stage: 'not_dao', error: '目标地址不是有效的 Dao 服务端（/api/health 校验未通过）。' }
+      return { ok: false, stage: 'not_dao', error: '这个地址似乎不是 Dao 服务，请核对后重试。' }
     }
     return { ok: true, stage: 'ok', health: data }
   } catch (err) {
@@ -74,7 +74,7 @@ function startDesktop() {
   let channelOnline = false
   let pairedOnline = false
   let killSwitchHotkeyRegistered = false
-  let driverState = { installed: false, ready: false, detail: '尚未检测 cua-driver 驱动' }
+  let driverState = { installed: false, ready: false, detail: '尚未检测本机操作支持' }
 
   function syncKillSwitchHotkey(granted) {
     try { globalShortcut.unregister('CommandOrControl+Shift+K') } catch { /* ignore */ }
@@ -305,16 +305,16 @@ function startDesktop() {
 
   async function confirmAndGrantLocal(minutes) {
     if (!activeOrigin) {
-      await dialog.showMessageBox({ message: '请先连接并配对 Dao 服务端', buttons: ['确定'] })
+      await dialog.showMessageBox({ message: '请先连接并登录你的 Dao 服务', buttons: ['确定'] })
       return
     }
     const probe = await refreshDriverProbe()
     if (!probe.installed) {
       await dialog.showMessageBox(appWindow || setupWindow || undefined, {
         type: 'error',
-        title: '未检测到 cua-driver 驱动',
-        message: '本机尚未安装 cua-driver，无法开启桌面控制',
-        detail: `${probe.detail}\n\n请先安装 cua-driver CLI，然后点击「重新检测本机驱动」再授权。`,
+        title: '尚未安装桌面操作组件',
+        message: '本机还未安装桌面操作组件，暂时无法授权',
+        detail: `${probe.detail}\n\n请先安装桌面操作组件（cua-driver），然后点击「重新检测本机能力」再开启授权。`,
         buttons: ['知道了'],
       })
       return
@@ -322,9 +322,9 @@ function startDesktop() {
     if (process.platform === 'darwin' && (probe.accessibility === false || probe.screenRecording === false)) {
       await dialog.showMessageBox(appWindow || setupWindow || undefined, {
         type: 'warning',
-        title: '缺少 macOS 系统权限',
-        message: '请先授予 CuaDriver 辅助功能与屏幕录制权限',
-        detail: `${probe.detail}\n\n请前往「系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制」授权后再试。`,
+        title: '需要开启系统权限',
+        message: '请先授予辅助功能与屏幕录制权限',
+        detail: `${probe.detail}\n\n请前往「系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制」勾选授权后再试。`,
         buttons: ['知道了'],
       })
       return
@@ -332,10 +332,10 @@ function startDesktop() {
     const warnLine = !probe.ready ? `\n\n注意：${probe.detail}` : ''
     const { response } = await dialog.showMessageBox(appWindow || setupWindow || undefined, {
       type: 'warning',
-      title: '开启本机桌面控制授权 (Local Guard)',
-      message: `确认授予 Dao 本机桌面控制权限（${minutes} 分钟）？`,
-      detail: `Dao 将可通过本地 cua-driver 无障碍树协助操作桌面窗口。授权到期自动失效，你随时可按全局快捷键 Cmd/Ctrl+Shift+K 或从菜单一键急停。服务端无法自行开启此权限。${warnLine}`,
-      buttons: ['取消', `确认授权 ${minutes} 分钟`],
+      title: '授权 Dao 操作这台电脑',
+      message: `确认允许 Dao 协助操作这台电脑（${minutes} 分钟）？`,
+      detail: `授权期间，Dao 可以帮你查看和操作当前电脑窗口。到期后会自动失效，你随时可按快捷键 Cmd/Ctrl+Shift+K 或从菜单中一键紧急停止。云端无法自行开启此权限。${warnLine}`,
+      buttons: ['取消', `确认允许 ${minutes} 分钟`],
       defaultId: 0,
       cancelId: 0,
     })
@@ -371,45 +371,45 @@ function startDesktop() {
       {
         label: '连接',
         submenu: [
-          ...(savedOrigin ? [{ label: `连接已保存服务器 (${savedOrigin})`, click: () => void openServer(savedOrigin) }] : []),
+          ...(savedOrigin ? [{ label: `连接上次的服务器 (${savedOrigin})`, click: () => void openServer(savedOrigin) }] : []),
           { label: '部署引导 / 切换服务器…', click: () => openOnboarding(null) },
           { type: 'separator' },
           { label: '重新连接', accelerator: 'CmdOrCtrl+R', click: () => void (activeOrigin ? openServer(activeOrigin) : openOnboarding(null)) },
-          { label: `开发模式 · 本机服务 (${devOrigin})`, click: () => void openServer(devOrigin) },
+          ...(debugMode ? [{ label: `连接本机服务 (${devOrigin})`, click: () => void openServer(devOrigin) }] : []),
           { type: 'separator' },
           { role: 'quit', label: '退出 Dao' },
         ],
       },
       {
-        label: '本机控制',
+        label: '电脑操作',
         submenu: [
           {
-            label: `1. 配对会话：${pairedOnline ? '已配对' : '未配对（请先在窗口内完成配对）'}`,
+            label: `1. 登录状态：${pairedOnline ? '已登录' : '未登录（请先在窗口内完成配对）'}`,
             enabled: false,
           },
           {
-            label: `2. 反向通道：${channelOnline ? '已在线（可接收系统通知与指令）' : '未连接'}`,
+            label: `2. 实时通知：${channelOnline ? '已连接' : '未连接'}`,
             enabled: false,
           },
           {
             label: computerGuard.isGranted()
-              ? `3. 本机授权：已授权至 ${new Date(computerGuard.status().expiresAt).toLocaleTimeString('zh-CN')}`
-              : '3. 本机授权：已关闭（默认安全，服务端不可远程开启）',
+              ? `3. 操作授权：已开启，至 ${new Date(computerGuard.status().expiresAt).toLocaleTimeString('zh-CN')} 自动关闭`
+              : '3. 操作授权：已关闭（默认安全，云端无法远程开启）',
             enabled: false,
           },
           {
-            label: `4. 驱动能力：${driverState.ready ? '就绪' : '未就绪'} · ${driverState.detail}`,
+            label: `4. 本机支持：${driverState.ready ? '已就绪' : '未就绪'}${driverState.detail ? ` · ${driverState.detail}` : ''}`,
             enabled: false,
           },
           { type: 'separator' },
-          { label: '重新检测本机驱动', click: () => void refreshDriverProbe() },
-          { label: '开启限时授权（30 分钟）…', click: () => void confirmAndGrantLocal(30) },
-          { label: '开启限时授权（2 小时）…', click: () => void confirmAndGrantLocal(120) },
+          { label: '重新检测本机能力', click: () => void refreshDriverProbe() },
+          { label: '允许操作电脑（30 分钟）…', click: () => void confirmAndGrantLocal(30) },
+          { label: '允许操作电脑（2 小时）…', click: () => void confirmAndGrantLocal(120) },
           { type: 'separator' },
           {
             label: computerGuard.isGranted() && !killSwitchHotkeyRegistered
-              ? '立即急停并撤销本机控制（注意：全局快捷键被系统占用，请用菜单急停）'
-              : '立即急停并撤销本机控制（全局快捷键）',
+              ? '紧急停止操作（快捷键被占用，请点此停止）'
+              : '紧急停止操作（立即撤销授权）',
             accelerator: 'CmdOrCtrl+Shift+K',
             enabled: computerGuard.isGranted(),
             click: () => computerGuard.revoke('menu-kill-switch'),
@@ -532,6 +532,7 @@ function startDesktop() {
       providers: CLOUD_PROVIDERS,
       savedOrigin,
       devOrigin,
+      debugMode,
       offline: offlineInfo,
     }
   })

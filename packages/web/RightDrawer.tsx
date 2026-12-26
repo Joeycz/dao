@@ -26,54 +26,54 @@ function describeAuditEvent(ev: AuditEvent): { title: string; detail: string } |
       }
     case 'browser.blind_input_filled':
       return {
-        title: `隐私盲填完成 · ${String(d.origin || '')}`,
-        detail: `字段：${Array.isArray(d.filledFields) ? d.filledFields.join(', ') : '凭证'}（未进入模型上下文）`,
+        title: `已安全填入登录信息 · ${String(d.origin || '')}`,
+        detail: '输入内容未留在对话记录中',
       }
     case 'browser.takeover_resolved':
       return {
-        title: `远程浏览器人工接管 · ${d.status === 'completed' ? '已交还' : '已取消'}`,
+        title: `浏览器手动操作 · ${d.status === 'completed' ? '已完成并交还' : '已取消'}`,
         detail: `操作者：${ev.actor}`,
       }
     case 'browser.sensitive_scrubbed':
       return {
-        title: '高敏站点会话已自动清痕',
-        detail: `原因：${String(d.reason || 'turn-end')}`,
+        title: '重要网站登录记录已自动清理',
+        detail: '已退出并清空临时状态',
       }
     case 'grant.issued':
       return {
-        title: `限时授权已生效 · [${String(d.kind || '')}] ${String(d.target || '')}`,
-        detail: '可随时点击急停撤销',
+        title: `临时授权已生效 · ${String(d.target || '')}`,
+        detail: '可随时在「设置」中一键收回',
       }
     case 'grant.revoked':
     case 'grant.revoked_all':
       return {
-        title: '限时授权已撤销',
+        title: '临时授权已收回',
         detail: `操作者：${ev.actor}`,
       }
     case 'computer.local_grant_enabled':
       return {
-        title: '本机桌面控制本地授权已开启',
+        title: '电脑操作授权已开启',
         detail: `设备：${ev.actor}`,
       }
     case 'computer.grant_revoked_remote':
       return {
-        title: '本机桌面控制已急停撤销',
+        title: '电脑操作授权已立即停止',
         detail: `操作者：${ev.actor}`,
       }
     case 'mcp.called':
       return {
-        title: `调用 MCP · ${String(d.serverName || '')}:${String(d.tool || '')}`,
-        detail: d.isError ? '返回错误' : '执行成功',
+        title: `使用了外部扩展 · ${String(d.serverName || '')}`,
+        detail: d.isError ? '未能完成' : '执行成功',
       }
     case 'schedule.gate_skipped':
       return {
-        title: `定时巡检跳过（0 Token）· ${String(d.name || '')}`,
-        detail: 'Cheap Gate 检测无变化',
+        title: `定时任务无变化已跳过 · ${String(d.name || '')}`,
+        detail: '内容暂无更新',
       }
     case 'schedule.triggered':
       return {
-        title: `定时巡检已触发 · ${String(d.name || '')}`,
-        detail: '已入队执行',
+        title: `定时任务已触发 · ${String(d.name || '')}`,
+        detail: '已开始处理',
       }
     default:
       return null
@@ -179,15 +179,15 @@ export function RightDrawer({
     <div className="drawer-tabs" role="tablist">
       <button type="button" role="tab" aria-selected={tab === 'approvals'}
         className={tab === 'approvals' ? 'active' : ''} onClick={() => onTabChange('approvals')}>
-        <ShieldCheck size={14} />批准记录
+        <ShieldCheck size={14} />操作记录
       </button>
       <button type="button" role="tab" aria-selected={tab === 'browser'}
         className={tab === 'browser' ? 'active' : ''} onClick={() => onTabChange('browser')}>
-        <Globe size={14} />远程浏览器
+        <Globe size={14} />浏览器
       </button>
       <button type="button" role="tab" aria-selected={tab === 'status'}
         className={tab === 'status' ? 'active' : ''} onClick={() => onTabChange('status')}>
-        <Activity size={14} />运行态
+        <Activity size={14} />助手状态
       </button>
     </div>
 
@@ -204,8 +204,8 @@ export function RightDrawer({
         ) : (
           <div className="drawer-empty">
             <Globe size={28} />
-            <strong>尚未接入云端浏览器</strong>
-            <p>使用 <code>./install.sh docker</code> 启动容器编排，或设置 <code>DAO_BROWSER_WS_ENDPOINT</code> 即可在此实时查看并接管远程浏览器。</p>
+            <strong>尚未开启云端浏览器</strong>
+            <p>当前服务器暂未开启云端浏览器，开启后可在这里实时查看和操作网页。</p>
           </div>
         )
       )}
@@ -213,22 +213,22 @@ export function RightDrawer({
       {tab === 'approvals' && <div className="drawer-list-wrap">
         {grants.length > 0 && <div className="grant-strip">
           <div className="dialog-subtitle" style={{ marginBottom: 6 }}>
-            <span>生效中租约 ({grants.length})</span>
-            <button type="button" className="mini danger" onClick={async () => { await post('/grants/revoke-all'); await refreshAudit() }}>一键急停</button>
+            <span>当前临时授权 ({grants.length})</span>
+            <button type="button" className="mini danger" onClick={async () => { await post('/grants/revoke-all'); await refreshAudit() }}>一键收回</button>
           </div>
           {grants.map(g => <div key={g.id} className="grant-chip">
-            <span>[{g.kind}] {g.target}</span>
-            <button type="button" className="mini danger" onClick={async () => { await post(`/grants/${encodeURIComponent(g.id)}/revoke`); await refreshAudit() }}>撤销</button>
+            <span>{g.target}</span>
+            <button type="button" className="mini danger" onClick={async () => { await post(`/grants/${encodeURIComponent(g.id)}/revoke`); await refreshAudit() }}>收回</button>
           </div>)}
         </div>}
 
         <div className="dialog-subtitle">
-          <span>批准与安全审计记录</span>
+          <span>近期操作与确认记录</span>
           <button type="button" className="mini" onClick={() => void refreshAudit()}>刷新</button>
         </div>
 
         <ul className="audit-list">
-          {readableAudit.length === 0 && <li className="audit-empty">暂无批准或安全事件记录。</li>}
+          {readableAudit.length === 0 && <li className="audit-empty">暂无操作记录。</li>}
           {readableAudit.map(({ ev, info }) => <li key={ev.id}>
             <div className="audit-icon">
               {ev.eventType.startsWith('browser.blind') ? <Lock size={14} /> : ev.eventType.startsWith('browser.') ? <Globe size={14} /> : <ShieldCheck size={14} />}
@@ -243,17 +243,15 @@ export function RightDrawer({
 
       {tab === 'status' && <div className="drawer-list-wrap">
         <dl style={{ marginTop: 4 }}>
-          <dt>主模型</dt><dd><code>{state.model}</code></dd>
-          <dt>可用模型源</dt><dd>{state.providers.length} 个</dd>
-          <dt>权限模式</dt><dd>{state.executionMode === 'autonomous' ? '工位全自主' : '写前逐次审批'}</dd>
-          <dt>部署环境</dt><dd>{state.deployProfile === 'private-mesh' ? '自建私网' : state.deployProfile === 'docker-local' ? 'Docker 容器' : '本机模式'}</dd>
-          <dt>执行隔离</dt><dd>{state.isolationLevel === 'container-sandbox' ? '独立容器沙箱（健康）' : state.isolationLevel === 'sandbox-unavailable' ? '沙箱异常（已阻断）' : '本机非隔离（写前确认）'}</dd>
-          <dt>云端浏览器</dt><dd>{state.browserConfigured ? '已接入 CDP' : '未配置'}</dd>
-          <dt>当前对话轮次</dt><dd>{state.jobs.length} 轮</dd>
-          <dt>历史压缩归档</dt><dd>{state.compactions.length} 次</dd>
+          <dt>服务连接</dt><dd>{online ? '正常' : '正在重连'}</dd>
+          <dt>AI 服务</dt><dd>{state.configured ? '已就绪' : '待配置'}</dd>
+          <dt>执行方式</dt><dd>{state.executionMode === 'autonomous' ? '自动完成（高风险操作先确认）' : '每步执行前先确认'}</dd>
+          <dt>云端浏览器</dt><dd>{state.browserConfigured ? '已就绪' : '未开启'}</dd>
+          <dt>安全隔离</dt><dd>{state.isolationLevel === 'container-sandbox' ? '独立环境运行' : state.isolationLevel === 'sandbox-unavailable' ? '工作环境异常' : '本机确认模式'}</dd>
+          <dt>近期对话</dt><dd>{state.jobs.length} 条</dd>
         </dl>
         <button type="button" className="secondary full-btn" onClick={onOpenSettings}>
-          <Settings2 size={15} />前往完整设置页
+          <Settings2 size={15} />打开设置
         </button>
       </div>}
     </div>

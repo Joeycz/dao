@@ -6,45 +6,45 @@ const CLOUD_PROVIDERS = [
     name: '阿里云 ECS',
     badge: '国内常用',
     consoleUrl: 'https://ecs.console.aliyun.com/',
-    spec: '推荐 2 vCPU / 4 GB 起步（长期多任务建议 4C8G），系统选 Ubuntu 24.04 LTS',
-    ports: '私网直连：安全组入方向放行 443/tcp 与 3478/udp；国内未备案或已有 Nginx 证书请选下方「国内反代模式」',
-    notes: '购买完成后登录服务器终端，执行下方一键命令即可拉起 Dao 云端与自建私网。',
+    spec: '推荐 2 核 4G 起步（多任务长期运行建议 4 核 8G），系统选 Ubuntu 24.04 LTS',
+    ports: '公网直连需放行 443/tcp 与 3478/udp；国内未备案或已有反代域名请选下方「国内服务器安装（免备案）」',
+    notes: '购买后打开服务器终端，粘贴下方一键命令即可完成安装。',
   },
   {
     id: 'tencent',
     name: '腾讯云 CVM / 轻量',
     badge: '国内常用',
     consoleUrl: 'https://console.cloud.tencent.com/lighthouse/instance/index',
-    spec: '推荐轻量应用服务器或 CVM（2C4G 起步），镜像选 Ubuntu 24.04 LTS',
-    ports: '在控制台「防火墙」放行 443/tcp 与 3478/udp；若无备案 443 请选「国内反代模式」',
-    notes: '支持直接通过腾讯云网页终端粘贴命令，无需本机额外配 SSH 工具。',
+    spec: '推荐轻量应用服务器或 CVM（2 核 4G 起步），系统选 Ubuntu 24.04 LTS',
+    ports: '在控制台「防火墙」放行 443/tcp 与 3478/udp；若无备案 443 请选「国内服务器安装（免备案）」',
+    notes: '可直接用腾讯云网页终端粘贴命令，无需在本机额外安装工具。',
   },
   {
     id: 'volcengine',
     name: '火山引擎 ECS',
     badge: '国内常用',
     consoleUrl: 'https://console.volcengine.com/ecs/',
-    spec: '推荐通用型 2C4G / 4C8G，操作系统选 Ubuntu 24.04 LTS',
-    ports: '安全组入方向放行 443/tcp 与 3478/udp（或反代模式由自有网关终止 TLS）',
-    notes: '部署后可在第 3 步直接选用「火山方舟」接入 DeepSeek / 豆包模型，同地域延迟更低。',
+    spec: '推荐通用型 2 核 4G / 4 核 8G，系统选 Ubuntu 24.04 LTS',
+    ports: '安全组放行 443/tcp 与 3478/udp（免备案模式由自有域名网关负责加密转发）',
+    notes: '安装完成后可直接选用「火山方舟」接入 DeepSeek / 豆包，同地域响应更快。',
   },
   {
     id: 'huawei',
     name: '华为云 ECS',
     badge: '国内常用',
     consoleUrl: 'https://console.huaweicloud.com/ecm/',
-    spec: '推荐通用计算型 2C4G / 4C8G，镜像选 Ubuntu 24.04 LTS',
-    ports: '安全组入方向放行 443/tcp 与 3478/udp（或按企业内网使用反代模式）',
-    notes: '适合企业私有化单细胞（Single-Cell）及后续多单元 Multi-Cell 隔离部署。',
+    spec: '推荐通用计算型 2 核 4G / 4 核 8G，系统选 Ubuntu 24.04 LTS',
+    ports: '安全组放行 443/tcp 与 3478/udp（或按企业内网选免备案反代安装）',
+    notes: '适合个人独享或企业内部私有部署，数据完全留在自己的服务器内。',
   },
   {
     id: 'custom',
-    name: '自有 Linux / Docker',
+    name: '自有 Linux / 家用主机',
     badge: '任意主机',
     consoleUrl: '',
-    spec: '任意已安装 Docker Compose 或 Node.js 24.12+ 的 Linux / macOS 服务器',
-    ports: '仅本机/内网体验只需 5370 端口；自建 Headscale 私网需 443/tcp + 3478/udp',
-    notes: '也适用于公司内网虚拟机、家庭 NAS 或本地开发测试环境。',
+    spec: '任意已安装 Docker 或 Node.js 24.12+ 的 Linux / macOS 机器',
+    ports: '仅本机/内网体验只需 5370 端口；跨网私密访问需放行 443/tcp 与 3478/udp',
+    notes: '适用于公司内网主机、家庭 NAS 或本机快速体验。',
   },
   {
     id: 'dao-cloud',
@@ -52,9 +52,9 @@ const CLOUD_PROVIDERS = [
     badge: '即将开放',
     comingSoon: true,
     consoleUrl: '',
-    spec: '每人专属隔离云端 Cell · 免买机免配置域名 · 一键开通即用',
-    ports: '自动托管零信任私网与证书，扫码或粘贴连接串即可多端接入',
-    notes: '当前版本聚焦完全开源自部署；托管云入口已在客户端预留，后续开放后可一键接入。',
+    spec: '每人独立专属云端空间 · 免买服务器、免配域名 · 一键开通即用',
+    ports: '自动托管私密连接与安全证书，扫码或粘贴连接串即可多设备接入',
+    notes: '当前版本聚焦完全开源自部署；托管云入口已预留，开放后可直接一键开通。',
   },
 ]
 
@@ -164,8 +164,8 @@ function classifyProbeFailure(origin, err) {
     return {
       stage: 'network',
       error: isMeshHost
-        ? `私网地址 ${origin} 连接超时或被拒绝：请确认服务器 gateway/dao 容器在线且已执行 tailscale serve。`
-        : `无法连接 ${origin}（连接被拒绝或超时）。请确认 Dao 服务已启动且防火墙已放行端口。`,
+        ? `无法连上私网服务 ${origin}：请确认服务器上的 Dao 服务已启动且私网转发在线。`
+        : `无法连接 ${origin}（连接被拒绝或超时），请确认 Dao 服务已启动且端口已放行。`,
     }
   }
   return {

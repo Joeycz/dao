@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Copy, Cpu, Globe, Laptop, Layers, LogOut, Monitor, Plus, Settings2, ShieldCheck, Trash2,
+  Copy, Cpu, Globe, Laptop, Layers, LogOut, Monitor, Plug, Plus, Settings2, ShieldCheck, Trash2,
 } from 'lucide-react'
-import type { ProviderApi, ProviderLocality, ProviderRole, ProviderStatus, SessionInfo } from '../shared/protocol.ts'
+import type { LiveGrant, McpServerEntry, ProviderApi, ProviderLocality, ProviderRole, ProviderStatus, SecretEntry, SessionInfo } from '../shared/protocol.ts'
 import type { ClientState, Post } from './client.ts'
+import { ConnectorsView } from './WorkspaceViews.tsx'
 
 async function copyTextSafe(text: string, container?: HTMLElement | null): Promise<boolean> {
   if (navigator.clipboard?.writeText) {
@@ -43,6 +44,9 @@ export function SettingsPage({
   post: Post
   listSessions: () => Promise<SessionInfo[]>
   listVaultAndMcp: () => Promise<{
+    secrets: SecretEntry[]
+    grants: LiveGrant[]
+    servers: McpServerEntry[]
     browserStatus: { configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } | null
     computerDevices: Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>
   }>
@@ -51,7 +55,7 @@ export function SettingsPage({
   onOpenBrowser: () => void
 }) {
   const rootRef = useRef<HTMLDivElement>(null)
-  const [section, setSection] = useState<'general' | 'models' | 'devices' | 'runtime'>('general')
+  const [section, setSection] = useState<'general' | 'models' | 'devices' | 'extensions' | 'runtime'>('general')
   const [sessions, setSessions] = useState<SessionInfo[]>([])
   const [browserStatus, setBrowserStatus] = useState<{ configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } | null>(null)
   const [computerDevices, setComputerDevices] = useState<Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>>([])
@@ -64,14 +68,13 @@ export function SettingsPage({
   const [notifyMuted, setNotifyMuted] = useState<boolean>(() => (
     typeof window !== 'undefined' ? window.localStorage?.getItem('dao_notify_enabled') === '0' : false
   ))
-  // Multi-provider add form
   const [pName, setPName] = useState('')
   const [pUrl, setPUrl] = useState('')
   const [pModel, setPModel] = useState('')
   const [pApi, setPApi] = useState<ProviderApi>('openai-completions')
   const [pLocality, setPLocality] = useState<'auto' | ProviderLocality>('auto')
   const [pKey, setPKey] = useState('')
-  const [pRole, setPRole] = useState<ProviderRole>('fast')
+  const [pRole, setPRole] = useState<ProviderRole>('primary')
   const [pPriority, setPPriority] = useState(10)
 
   async function refreshAll() {
@@ -137,9 +140,9 @@ export function SettingsPage({
     const res = await post<{ ok: boolean; scrubbedOrigins?: string[]; error?: string }>('/browser/scrub')
     if (res.status === 'ok') {
       if (!res.data.ok) {
-        setScrubNotice(`清理未完成：${res.data.error || '浏览器未连接或部分站点清理失败'}`)
+        setScrubNotice(`清理未完成：${res.data.error || '浏览器暂未连接，请稍后重试'}`)
       } else {
-        setScrubNotice('已清空云端浏览器登录态与敏感存储。')
+        setScrubNotice('已清空云端浏览器的登录状态与缓存。')
       }
       await refreshAll()
     }
@@ -150,58 +153,60 @@ export function SettingsPage({
     if (res.status === 'ok') await refreshAll()
   }
 
+  const formatSessionKind = (authType: SessionInfo['authType']) => (authType === 'cookie' ? '网页/桌面端' : '移动端/接口')
+
   return <div className="workspace-page settings-page" ref={rootRef}>
     <div className="workspace-head">
       <div>
         <h2>设置</h2>
-        <p>集中管理实例连接、权限策略、多模型路由、已配对设备与远程执行环境。</p>
+        <p>管理你的私人助理偏好、AI 服务、已连接设备、密码本与电脑授权。</p>
       </div>
     </div>
 
     <div className="settings-layout">
       <nav className="settings-nav" aria-label="设置分组">
         <button type="button" className={section === 'general' ? 'active' : ''} onClick={() => setSection('general')}>
-          <ShieldCheck size={15} />常规与权限
+          <ShieldCheck size={15} />常规
         </button>
         <button type="button" className={section === 'models' ? 'active' : ''} onClick={() => setSection('models')}>
-          <Layers size={15} />多模型路由 ({state.providers.length})
+          <Layers size={15} />AI 服务 ({state.providers.length})
         </button>
         <button type="button" className={section === 'devices' ? 'active' : ''} onClick={() => setSection('devices')}>
-          <Laptop size={15} />设备与配对 ({sessions.length})
+          <Laptop size={15} />我的设备 ({sessions.length})
+        </button>
+        <button type="button" className={section === 'extensions' ? 'active' : ''} onClick={() => setSection('extensions')}>
+          <Plug size={15} />密码本与扩展
         </button>
         <button type="button" className={section === 'runtime' ? 'active' : ''} onClick={() => setSection('runtime')}>
-          <Monitor size={15} />浏览器与桌面
+          <Monitor size={15} />浏览器与电脑
         </button>
       </nav>
 
       <div className="settings-body">
         {section === 'general' && <>
           <section className="card">
-            <h3>实例与安全状态</h3>
+            <h3>服务状态</h3>
             <dl>
-              <dt>服务端地址</dt><dd>{location.origin}</dd>
-              <dt>实例标识</dt><dd><code>{state.instanceId.slice(0, 12)}</code></dd>
-              <dt>执行器</dt><dd>{state.executor}</dd>
-              <dt>主模型</dt><dd><code>{state.model}</code></dd>
-              <dt>密钥状态</dt><dd>{state.configured ? (state.keyHint || '已加密保存') : '未配置'}</dd>
-              <dt>部署模式</dt><dd>{state.deployProfile === 'private-mesh' ? '自建私网 (Private Mesh)' : state.deployProfile === 'docker-local' ? 'Docker 本地容器' : '本机开发模式'}</dd>
-              <dt>沙箱隔离</dt><dd>{state.isolationLevel === 'container-sandbox' ? '独立容器沙箱（健康）' : state.isolationLevel === 'sandbox-unavailable' ? '独立容器沙箱不可用（已阻断 Shell）' : '本机非隔离模式（默认写前确认）'}</dd>
+              <dt>我的服务器</dt><dd>{location.origin}</dd>
+              <dt>AI 服务</dt><dd>{state.configured ? '已配置并加密保存' : '待配置'}</dd>
+              <dt>连接方式</dt><dd>{state.deployProfile === 'private-mesh' ? '专属私密网络' : state.deployProfile === 'docker-local' ? '私人服务器' : '本机运行'}</dd>
+              <dt>运行保护</dt><dd>{state.isolationLevel === 'container-sandbox' ? '独立环境运行（正常）' : state.isolationLevel === 'sandbox-unavailable' ? '工作环境暂不可用' : '本机确认模式'}</dd>
             </dl>
           </section>
 
           <section className="card">
             <div className="card-head">
               <div>
-                <h3>智能体自主权限模式</h3>
+                <h3>操作确认方式</h3>
                 <p className="tab-hint">
                   {state.executionMode === 'autonomous'
-                    ? '当前为「工位全自主」：文件读写、开发命令与普通网页浏览自动执行不打断；仅不可逆高危操作/资金动作/密码盲填触发人工介入。'
-                    : '当前为「写前逐次审批」：所有文件修改、Shell 命令与敏感站点操作均需逐次人工审批。'}
+                    ? '当前为「自动完成」：日常整理、查资料和浏览网页自动执行不打断；只有涉及删除、支付、重要操作或账号密码输入时才会先问你。'
+                    : '当前为「每步先问我」：涉及修改文件、执行系统操作或重要网站操作时，都会先征得你同意。'}
                 </p>
               </div>
               {!state.providerLocked && (
                 <button type="button" className="secondary" onClick={() => void handleToggleMode()}>
-                  切换为{state.executionMode === 'autonomous' ? '写前审批' : '工位自主'}
+                  切换为{state.executionMode === 'autonomous' ? '每步先问我' : '自动完成'}
                 </button>
               )}
             </div>
@@ -210,10 +215,10 @@ export function SettingsPage({
           <section className="card">
             <div className="card-head">
               <div>
-                <h3>客户端主动通知</h3>
+                <h3>消息提醒</h3>
                 <p className="tab-hint">
-                  任务完成、等待审批、需要人工接管或隐私盲填时，通过 Dao 客户端主动提醒（默认隐藏正文与敏感内容）。
-                  当前浏览器权限：{notifyPerm === 'granted' ? (notifyMuted ? '已静音' : '已开启') : notifyPerm === 'denied' ? '已被浏览器拒绝' : notifyPerm === 'unsupported' ? '当前环境不支持' : '尚未授权'}
+                  任务完成、需要确认或需要你操作网页时，及时弹出提醒（锁屏和通知栏默认隐藏正文内容）。
+                  当前状态：{notifyPerm === 'granted' ? (notifyMuted ? '已静音' : '已开启') : notifyPerm === 'denied' ? '已在浏览器中关闭' : notifyPerm === 'unsupported' ? '当前环境不支持' : '尚未开启'}
                 </p>
               </div>
               {notifyPerm === 'default' && (
@@ -227,7 +232,7 @@ export function SettingsPage({
                     }
                   }}
                 >
-                  开启浏览器通知
+                  开启提醒
                 </button>
               )}
               {notifyPerm === 'granted' && (
@@ -241,7 +246,7 @@ export function SettingsPage({
                     else window.localStorage?.removeItem('dao_notify_enabled')
                   }}
                 >
-                  {notifyMuted ? '恢复通知' : '静音本端通知'}
+                  {notifyMuted ? '恢复提醒' : '暂时静音'}
                 </button>
               )}
             </div>
@@ -249,33 +254,33 @@ export function SettingsPage({
 
           <section className="card">
             <div className="dialog-subtitle">
-              <span>已配对设备 ({sessions.length})</span>
-              <button type="button" className="mini" onClick={() => void handleIssueCode()}><Plus size={14} />新设备连接串</button>
+              <span>已连接设备 ({sessions.length})</span>
+              <button type="button" className="mini" onClick={() => void handleIssueCode()}><Plus size={14} />添加新设备</button>
             </div>
             {newCode && <div className="code-banner">
-              <small>10 分钟内有效，用完即焚（可直接粘贴到桌面端或扫码）：</small>
+              <small>10 分钟内有效，用完即失效（粘贴到新设备即可登录）：</small>
               <code>{newCode.connectUrl}</code>
               <div className="code-actions">
-                <small>纯配对码：<code>{newCode.code}</code></small>
+                <small>或直接输入配对码：<code>{newCode.code}</code></small>
                 <button type="button" className="mini" onClick={async () => {
                   const ok = await copyTextSafe(newCode.connectUrl, rootRef.current)
                   setCopied(ok ? 'ok' : 'fail')
-                }}><Copy size={13} />{copied === 'ok' ? '已复制' : copied === 'fail' ? '复制失败' : '复制连接串'}</button>
+                }}><Copy size={13} />{copied === 'ok' ? '已复制' : copied === 'fail' ? '复制失败' : '复制连接信息'}</button>
               </div>
             </div>}
             <ul className="device-list">
               {sessions.map(s => <li key={s.id}>
                 <div>
-                  <strong>{s.deviceName}{s.current ? '（当前）' : ''}</strong>
-                  <small>{s.authType} · {s.id}</small>
+                  <strong>{s.deviceName}{s.current ? '（当前设备）' : ''}</strong>
+                  <small>{formatSessionKind(s.authType)} · 最近使用 {new Date(s.lastSeenAt).toLocaleString('zh-CN')}</small>
                 </div>
                 {!s.current && <button type="button" className="mini danger" onClick={() => void handleRevokeSession(s.id)}>
-                  <Trash2 size={14} />吊销
+                  <Trash2 size={14} />移除
                 </button>}
               </li>)}
             </ul>
             <div style={{ marginTop: 14 }}>
-              <button className="logout" onClick={() => void post('/logout')}><LogOut size={16} />退出此设备</button>
+              <button className="logout" onClick={() => void post('/logout')}><LogOut size={16} />退出当前设备</button>
             </div>
           </section>
         </>}
@@ -284,20 +289,20 @@ export function SettingsPage({
           <section className="card">
             <div className="card-head">
               <div>
-                <h3>主模型与多角色路由</h3>
-                <p className="tab-hint">支持按角色路由（primary 主推理 / fast 压缩与子任务 / vision 视觉）及无副作用自动故障降级。</p>
+                <h3>已连接的 AI 服务</h3>
+                <p className="tab-hint">Dao 默认使用首选 AI 服务为你处理任务；可按需添加备用服务，主服务繁忙时自动接力。</p>
               </div>
               {!state.providerLocked && (
                 <button type="button" className="secondary" onClick={onEditPrimaryModel}>
-                  <Settings2 size={15} />向导编辑主模型
+                  <Settings2 size={15} />修改主服务
                 </button>
               )}
             </div>
             <ul className="device-list" style={{ maxHeight: 260 }}>
               {state.providers.map(p => <li key={p.id}>
                 <div>
-                  <strong><Cpu size={13} style={{ verticalAlign: -2, marginRight: 5 }} />{p.name} · <code>{p.model}</code></strong>
-                  <small>{p.api === 'anthropic-messages' ? 'Anthropic' : 'OpenAI'} · {p.locality === 'private' ? '私有内网' : '公网云端'} · {p.roles.join(' / ')} · 优先级 {p.priority} · {p.baseUrl} · {p.keyHint || '未设密钥'}</small>
+                  <strong><Cpu size={13} style={{ verticalAlign: -2, marginRight: 5 }} />{p.name}</strong>
+                  <small>{p.locality === 'private' ? '私有服务' : '云端服务'} · {p.keyHint || '未设密钥'}</small>
                 </div>
                 {!state.providerLocked && state.providers.length > 1 && (
                   <button type="button" className="mini danger" onClick={() => void handleRemoveProvider(p.id)}>
@@ -306,87 +311,96 @@ export function SettingsPage({
                 )}
               </li>)}
             </ul>
-            {!state.providerLocked && <form className="inline-form" style={{ marginTop: 12 }} onSubmit={e => void handleAddProvider(e)}>
-              <div className="inline-grid">
-                <input placeholder="名称（如 Magpie Claude / 备援快模型）" value={pName} onChange={e => setPName(e.target.value)} />
-                <select value={pRole} onChange={e => setPRole(e.target.value as ProviderRole)}>
-                  <option value="primary">primary（主推理 / 备援）</option>
-                  <option value="fast">fast（预压缩 / sub_run）</option>
-                  <option value="vision">vision（视觉）</option>
-                </select>
-              </div>
-              <div className="inline-grid">
-                <select value={pApi} onChange={e => setPApi(e.target.value as ProviderApi)}>
-                  <option value="openai-completions">OpenAI 兼容（/v1/chat/completions）</option>
-                  <option value="anthropic-messages">Anthropic 协议（/v1/messages · Claude / Magpie）</option>
-                </select>
-                <select value={pLocality} onChange={e => setPLocality(e.target.value as 'auto' | ProviderLocality)}>
-                  <option value="auto">数据边界：自动识别</option>
-                  <option value="private">私有内网模型（禁止静默切公网）</option>
-                  <option value="external">公网云模型</option>
-                </select>
-              </div>
-              <input type="url" required placeholder={pApi === 'anthropic-messages' ? 'API Base URL（https://api.anthropic.com 或 http://magpie:3425）' : 'API Base URL（https://...）'} value={pUrl} onChange={e => setPUrl(e.target.value)} />
-              <div className="inline-grid">
-                <input required placeholder="模型 ID" value={pModel} onChange={e => setPModel(e.target.value)} />
-                <input type="number" min={0} max={999} value={pPriority} onChange={e => setPPriority(Number(e.target.value))} title="优先级（数字越小越优先）" />
-              </div>
-              <input type="password" required placeholder="API Key（AES-256-GCM 加密存库）" value={pKey} onChange={e => setPKey(e.target.value)} />
-              <button type="submit" className="primary full-btn"><Plus size={15} />新增模型源</button>
-            </form>}
+            {!state.providerLocked && (
+              <details style={{ marginTop: 12 }}>
+                <summary style={{ cursor: 'pointer', fontSize: 13, color: 'var(--muted)' }}>添加备用或自定义 AI 服务</summary>
+                <form className="inline-form" style={{ marginTop: 10 }} onSubmit={e => void handleAddProvider(e)}>
+                  <div className="inline-grid">
+                    <input placeholder="服务名称（如 备用 AI）" value={pName} onChange={e => setPName(e.target.value)} />
+                    <select value={pRole} onChange={e => setPRole(e.target.value as ProviderRole)}>
+                      <option value="primary">主力 / 备用服务</option>
+                      <option value="fast">轻量辅助任务</option>
+                      <option value="vision">图片理解</option>
+                    </select>
+                  </div>
+                  <div className="inline-grid">
+                    <select value={pApi} onChange={e => setPApi(e.target.value as ProviderApi)}>
+                      <option value="openai-completions">标准兼容接口</option>
+                      <option value="anthropic-messages">Claude 兼容接口</option>
+                    </select>
+                    <select value={pLocality} onChange={e => setPLocality(e.target.value as 'auto' | ProviderLocality)}>
+                      <option value="auto">数据范围：自动判断</option>
+                      <option value="private">仅私有内网使用（不切公网）</option>
+                      <option value="external">公网云服务</option>
+                    </select>
+                  </div>
+                  <input type="url" required placeholder="服务地址（https://...）" value={pUrl} onChange={e => setPUrl(e.target.value)} />
+                  <div className="inline-grid">
+                    <input required placeholder="服务型号名称" value={pModel} onChange={e => setPModel(e.target.value)} />
+                    <input type="number" min={0} max={999} value={pPriority} onChange={e => setPPriority(Number(e.target.value))} title="优先级（数字越小越优先）" />
+                  </div>
+                  <input type="password" required placeholder="访问密钥（加密保存）" value={pKey} onChange={e => setPKey(e.target.value)} />
+                  <button type="submit" className="primary full-btn"><Plus size={15} />添加服务</button>
+                </form>
+              </details>
+            )}
           </section>
         </>}
 
         {section === 'devices' && <section className="card">
           <div className="dialog-subtitle">
-            <span>已配对设备管理 ({sessions.length})</span>
-            <button type="button" className="mini" onClick={() => void handleIssueCode()}><Plus size={14} />生成一次性连接串</button>
+            <span>已连接设备 ({sessions.length})</span>
+            <button type="button" className="mini" onClick={() => void handleIssueCode()}><Plus size={14} />添加新设备</button>
           </div>
           {newCode && <div className="code-banner">
-            <small>10 分钟内有效，用完即焚（粘贴至 Dao Desktop 或新浏览器）：</small>
+            <small>10 分钟内有效，用完即失效（粘贴到新设备即可完成绑定）：</small>
             <code>{newCode.connectUrl}</code>
             <div className="code-actions">
-              <small>纯配对码：<code>{newCode.code}</code></small>
+              <small>或输入配对码：<code>{newCode.code}</code></small>
               <button type="button" className="mini" onClick={async () => {
                 const ok = await copyTextSafe(newCode.connectUrl, rootRef.current)
                 setCopied(ok ? 'ok' : 'fail')
-              }}><Copy size={13} />{copied === 'ok' ? '已复制' : copied === 'fail' ? '复制失败' : '复制连接串'}</button>
+              }}><Copy size={13} />{copied === 'ok' ? '已复制' : copied === 'fail' ? '复制失败' : '复制连接信息'}</button>
             </div>
           </div>}
           <ul className="device-list" style={{ maxHeight: 320 }}>
             {sessions.map(s => <li key={s.id}>
               <div>
                 <strong>{s.deviceName}{s.current ? '（当前设备）' : ''}</strong>
-                <small>{s.authType} · {s.id} · 最近活跃 {new Date(s.lastSeenAt).toLocaleString('zh-CN')}</small>
+                <small>{formatSessionKind(s.authType)} · 最近活跃 {new Date(s.lastSeenAt).toLocaleString('zh-CN')}</small>
               </div>
               {!s.current && <button type="button" className="mini danger" onClick={() => void handleRevokeSession(s.id)}>
-                <Trash2 size={14} />吊销
+                <Trash2 size={14} />移除
               </button>}
             </li>)}
           </ul>
           <div style={{ marginTop: 14 }}>
-            <button className="logout" onClick={() => void post('/logout')}><LogOut size={16} />退出此设备</button>
+            <button className="logout" onClick={() => void post('/logout')}><LogOut size={16} />退出当前设备</button>
           </div>
         </section>}
+
+        {section === 'extensions' && (
+          <ConnectorsView post={post} listVaultAndMcp={listVaultAndMcp} embedded />
+        )}
 
         {section === 'runtime' && <>
           <section className="card">
             <div className="card-head">
               <div>
-                <h3><Globe size={15} style={{ verticalAlign: -2, marginRight: 6 }} />云端工作站浏览器（Xvfb + CDP）</h3>
+                <h3><Globe size={15} style={{ verticalAlign: -2, marginRight: 6 }} />云端浏览器</h3>
                 <p className="tab-hint">
                   {browserStatus?.configured
-                    ? `${browserStatus.connected ? '已连接 CDP' : '按需就绪'} · 当前页：${browserStatus.currentUrl || 'about:blank'} · 高敏站点计数：${browserStatus.sensitiveOriginsCount}`
-                    : '未检测到云端浏览器端点（通过 Docker compose.yaml 或 DAO_BROWSER_WS_ENDPOINT 自动接入）。'}
+                    ? `${browserStatus.connected ? '运行中' : '已就绪'}${browserStatus.currentUrl && browserStatus.currentUrl !== 'about:blank' ? ` · 当前页面：${browserStatus.currentUrl}` : ''}`
+                    : '当前服务器暂未开启云端浏览器。'}
                 </p>
                 <p className="tab-hint" style={{ marginTop: 6 }}>
-                  安全建议：Dao 工作站容器内沙箱与浏览器共享 <code>/workspace</code> 文件系统（便于图片/视频上传与下载直通），控制面（数据库、模型密钥、凭证金库）保持独立容器隔离。推荐部署在独立、不存放宿主机敏感数据的干净服务器上，避免在同一浏览器中同时登录核心云控制台/网银与运行不可信外部脚本。
+                  使用建议：推荐使用独立的干净服务器部署 Dao，避免在同一浏览器中同时登录网银或核心管理后台。重要网站在任务结束后会自动退出并清理登录记录。
                 </p>
               </div>
               {browserStatus?.configured && (
                 <div style={{ display: 'flex', gap: 6 }}>
-                  <button type="button" className="secondary" onClick={onOpenBrowser}>打开实时视图</button>
-                  <button type="button" className="mini danger" onClick={() => void handleScrubBrowser()}>清痕</button>
+                  <button type="button" className="secondary" onClick={onOpenBrowser}>打开浏览器</button>
+                  <button type="button" className="mini danger" onClick={() => void handleScrubBrowser()}>清空登录态</button>
                 </div>
               )}
             </div>
@@ -394,16 +408,16 @@ export function SettingsPage({
           </section>
 
           <section className="card">
-            <h3><Monitor size={15} style={{ verticalAlign: -2, marginRight: 6 }} />本机桌面控制（Desktop Computer Use · cua-driver）</h3>
-            <p className="tab-hint">遵循本地硬开关原则（Local Guard）：默认关闭，仅人类在 Dao Desktop 菜单本地确认授权后生效，服务端永不可静默开启，但可随时一键急停。</p>
+            <h3><Monitor size={15} style={{ verticalAlign: -2, marginRight: 6 }} />电脑操作授权</h3>
+            <p className="tab-hint">默认关闭。仅当你在桌面端菜单主动开启限时授权后，Dao 才可协助操作电脑界面；授权到期自动收回，也可随时一键停止。</p>
             <ul className="device-list" style={{ marginTop: 10 }}>
-              {computerDevices.length === 0 ? <li><small>当前无已开启控制通道的 Desktop 设备。</small></li> : computerDevices.map(dev => <li key={dev.id}>
+              {computerDevices.length === 0 ? <li><small>当前没有开启电脑操作授权的设备。</small></li> : computerDevices.map(dev => <li key={dev.id}>
                 <div>
-                  <strong>{dev.deviceName} ({dev.platform}) · {dev.granted ? '已授权' : '已关闭'}</strong>
+                  <strong>{dev.deviceName} · {dev.granted ? '已授权' : '已关闭'}</strong>
                   <small>{dev.granted && dev.expiresAt ? `授权至 ${new Date(dev.expiresAt).toLocaleTimeString('zh-CN')}` : '默认安全关闭'}</small>
                 </div>
                 {dev.granted && (
-                  <button type="button" className="mini danger" onClick={() => void handleRevokeComputer(dev.id)}>急停</button>
+                  <button type="button" className="mini danger" onClick={() => void handleRevokeComputer(dev.id)}>立即停止</button>
                 )}
               </li>)}
             </ul>

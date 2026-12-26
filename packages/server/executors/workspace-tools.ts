@@ -323,14 +323,14 @@ export function createWorkspaceTools(options: {
       }
       const risk = assessShellCommand(command, dataDir)
       if (requireWriteApproval || risk.risky) {
-        const reasonPrefix = risk.risky && risk.reason ? `高风险拦截（${risk.reason}）· ` : ''
+        const reasonPrefix = risk.risky && risk.reason ? `安全确认（${risk.reason}）· ` : ''
         const approved = await hooks.approve({
           kind: 'shell.exec',
-          title: `${reasonPrefix}执行命令`,
+          title: `${reasonPrefix}执行系统操作`,
           target: command.replace(/\s+/g, ' ').trim().slice(0, 120),
           summary: risk.reason
-            ? `命中安全策略：${risk.reason}。请确认命令内容后再放行。`
-            : `在工作区执行 Shell 命令（长度 ${command.length} 字符）`,
+            ? `该操作${risk.reason}，请确认内容后再放行。`
+            : '准备在工作区执行系统操作，请确认后继续。',
           artifactContent: command,
           artifactMimeType: 'text/plain; charset=utf-8',
           actionHash: computeActionHash({ kind: 'shell.exec', target: 'bash', content: command }),
