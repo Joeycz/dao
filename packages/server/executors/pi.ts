@@ -12,7 +12,7 @@ import {
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
-import type { ExecutionMode, ProviderRole } from '../../shared/protocol.ts'
+import type { ExecutionMode, ProviderApi, ProviderRole } from '../../shared/protocol.ts'
 import type { OrgPolicy } from '../config.ts'
 import type { LlmProxy } from '../llm-proxy.ts'
 import { scrubSecrets, type MemoryStore } from '../memory.ts'
@@ -38,10 +38,11 @@ export interface PiAdapterConfig {
   apiKey?: string
   baseUrl?: string
   model?: string
+  api?: ProviderApi
   executionMode?: ExecutionMode
   sandboxSocket?: string
   llmProxy?: LlmProxy
-  getProvider?: () => { id?: string; apiKey: string; baseUrl: string; model: string; executionMode?: ExecutionMode }
+  getProvider?: () => { id?: string; apiKey: string; baseUrl: string; model: string; api?: ProviderApi; executionMode?: ExecutionMode }
   resolveProviders?: (role: ProviderRole, overrideId?: string, opts?: { allowFailover?: boolean; restrictToPrivate?: boolean }) => ResolvedProvider[]
   getExecutionMode?: () => ExecutionMode
   getAllSecrets?: () => string[]
@@ -81,7 +82,25 @@ function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false
   }
 }
 
-async function configure(runtime: ModelRuntime, { model, apiKey, baseUrl }: { model: string; apiKey: string; baseUrl: string }) {
+async function configure(runtime: ModelRuntime, { model, apiKey, baseUrl, api }: { model: string; apiKey: string; baseUrl: string; api?: ProviderApi }) {
+  if (api === 'anthropic-messages') {
+    const provider = 'dao-anthropic'
+    // Anthropic SDK always appends /v1/messages to baseUrl; strip trailing /v1 so both http://host and http://host/v1 work cleanly.
+    const cleanBase = baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '')
+    runtime.registerProvider(provider, {
+      baseUrl: cleanBase,
+      api: 'anthropic-messages',
+      models: [{
+        id: model, name: model, input: ['text', 'image'], reasoning: true,
+        contextWindow: 200000, maxTokens: 16384,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      }],
+    })
+    await runtime.setRuntimeApiKey(provider, apiKey)
+    const selected = runtime.getModel(provider, model)
+    if (!selected) throw new Error('模型不可用')
+    return selected
+  }
   const known = runtime.getModel('deepseek', model)
   const provider = known ? 'deepseek' : 'dao'
   runtime.registerProvider(provider, known ? { baseUrl } : {
@@ -124,6 +143,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           apiKey: config.apiKey ?? '',
           baseUrl: config.baseUrl ?? 'https://api.deepseek.com',
           model: config.model ?? 'deepseek-flash',
+          api: config.api ?? 'openai-completions',
         }
     if (!p.apiKey) return []
     return [{
@@ -132,6 +152,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       apiKey: p.apiKey,
       baseUrl: p.baseUrl,
       model: p.model,
+      api: p.api ?? 'openai-completions',
       roles: ['primary', 'fast', 'vision'],
       locality: 'external',
       priority: 0,
@@ -175,11 +196,11 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         if (!candidate) throw new Error('未找到可用的子任务模型')
 
         const lease = config.llmProxy
-          ? await config.llmProxy.issueLease({ baseUrl: candidate.baseUrl, apiKey: candidate.apiKey })
+          ? await config.llmProxy.issueLease({ baseUrl: candidate.baseUrl, apiKey: candidate.apiKey, api: candidate.api })
           : null
         const runtimeCfg = lease
-          ? { model: candidate.model, baseUrl: lease.baseUrl, apiKey: lease.token }
-          : { model: candidate.model, baseUrl: candidate.baseUrl, apiKey: candidate.apiKey }
+          ? { model: candidate.model, baseUrl: lease.baseUrl, apiKey: lease.token, api: candidate.api }
+          : { model: candidate.model, baseUrl: candidate.baseUrl, apiKey: candidate.apiKey, api: candidate.api }
 
         const subRuntime = await ModelRuntime.create({
           modelsPath: null, credentials: new InMemoryCredentialStore(), refreshOnCreate: false,
@@ -281,7 +302,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       const restrictToPrivate = candidate.locality === 'private'
       const fastTarget = resolveCandidates('fast', undefined, { restrictToPrivate })[0] ?? candidate
       const compactLease = fastTarget && config.llmProxy
-        ? await config.llmProxy.issueLease({ baseUrl: fastTarget.baseUrl, apiKey: fastTarget.apiKey })
+        ? await config.llmProxy.issueLease({ baseUrl: fastTarget.baseUrl, apiKey: fastTarget.apiKey, api: fastTarget.api })
         : null
       try {
         const compacted = await config.memory.compactSessionIfNeeded(main, compactThreshold, {
@@ -290,6 +311,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
                 baseUrl: compactLease ? compactLease.baseUrl : fastTarget.baseUrl,
                 apiKey: compactLease ? compactLease.token : fastTarget.apiKey,
                 model: fastTarget.model,
+                api: fastTarget.api,
               }
             : null,
         })
@@ -300,11 +322,11 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     }
 
     const lease = config.llmProxy
-      ? await config.llmProxy.issueLease({ baseUrl: candidate.baseUrl, apiKey: candidate.apiKey })
+      ? await config.llmProxy.issueLease({ baseUrl: candidate.baseUrl, apiKey: candidate.apiKey, api: candidate.api })
       : null
     const runtimeModelCfg = lease
-      ? { model: candidate.model, baseUrl: lease.baseUrl, apiKey: lease.token }
-      : { model: candidate.model, baseUrl: candidate.baseUrl, apiKey: candidate.apiKey }
+      ? { model: candidate.model, baseUrl: lease.baseUrl, apiKey: lease.token, api: candidate.api }
+      : { model: candidate.model, baseUrl: candidate.baseUrl, apiKey: candidate.apiKey, api: candidate.api }
 
     const modelRuntime = await ModelRuntime.create({
       modelsPath: null, credentials: new InMemoryCredentialStore(), refreshOnCreate: false,

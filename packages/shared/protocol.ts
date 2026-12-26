@@ -15,12 +15,14 @@ export type AccessLevel = 'auto' | 'ask' | 'never'
 
 export type ProviderRole = 'primary' | 'fast' | 'vision'
 export type ProviderLocality = 'private' | 'external'
+export type ProviderApi = 'openai-completions' | 'anthropic-messages'
 
 export type ProviderEntry = {
   id: string
   name: string
   baseUrl: string
   model: string
+  api: ProviderApi
   keyHint: string | null
   roles: ProviderRole[]
   locality: ProviderLocality
@@ -229,6 +231,7 @@ export type JobsPage = {
   executor: string
   model: string
   baseUrl: string
+  api: ProviderApi
   configured: boolean
   providerLocked: boolean
   executionMode: ExecutionMode
@@ -253,6 +256,7 @@ export type ProviderStatus = {
   executor: string
   baseUrl: string
   model: string
+  api: ProviderApi
   configured: boolean
   locked: boolean
   executionMode: ExecutionMode

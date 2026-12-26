@@ -74,6 +74,7 @@ services:
       - DEEPSEEK_API_KEY
       - DAO_MODEL
       - DAO_BASE_URL
+      - DAO_API_PROTOCOL
       - DAO_OWNER_LOGIN
       - DAO_EXECUTION_MODE
       - DAO_LOCK_PROVIDER

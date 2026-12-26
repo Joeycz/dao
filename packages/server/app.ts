@@ -91,12 +91,15 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/devices\/computer\/[^/]+\/revoke$/,
 ]
 
-async function probeProviderConnection(baseUrl: string, apiKey: string) {
+async function probeProviderConnection(baseUrl: string, apiKey: string, api: 'openai-completions' | 'anthropic-messages' = 'openai-completions') {
   const probeBase = baseUrl.replace(/\/+$/, '')
   const probeUrl = probeBase.endsWith('/v1') ? `${probeBase}/models` : `${probeBase}/v1/models`
+  const probeHeaders: Record<string, string> = api === 'anthropic-messages'
+    ? { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
+    : { Authorization: `Bearer ${apiKey}` }
   try {
     const probe = await fetch(probeUrl, {
-      headers: { Authorization: `Bearer ${apiKey}` },
+      headers: probeHeaders,
       signal: AbortSignal.timeout(8_000),
     })
     if (probe.status === 401 || probe.status === 403) {
@@ -602,6 +605,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       const body = z.object({
         baseUrl: z.string().trim().url(),
         model: z.string().trim().min(1).max(128),
+        api: z.enum(['openai-completions', 'anthropic-messages']).optional(),
         apiKey: z.string().trim().max(512).optional(),
         executionMode: z.enum(['autonomous', 'confirm-writes']).optional(),
         testConnection: z.boolean().optional(),
@@ -620,11 +624,12 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       }
       const effectiveKey = suppliedKey || currentProv.apiKey
       if (!effectiveKey) throw new RequestError(400, '请填写有效的 API Key')
-      if (body.testConnection) await probeProviderConnection(body.baseUrl, effectiveKey)
+      const effectiveApi = body.api ?? currentProv.api
+      if (body.testConnection) await probeProviderConnection(body.baseUrl, effectiveKey, effectiveApi)
 
       try {
         provider.update(
-          { baseUrl: body.baseUrl, model: body.model, apiKey: body.apiKey, executionMode: body.executionMode },
+          { baseUrl: body.baseUrl, model: body.model, api: body.api, apiKey: body.apiKey, executionMode: body.executionMode },
           session.deviceName,
         )
       } catch (err) {
@@ -649,6 +654,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         name: z.string().trim().min(1).max(64).optional(),
         baseUrl: z.string().trim().url(),
         model: z.string().trim().min(1).max(128),
+        api: z.enum(['openai-completions', 'anthropic-messages']).optional(),
         apiKey: z.string().trim().max(512).optional(),
         roles: z.array(z.enum(['primary', 'fast', 'vision'])).min(1).max(3).optional(),
         locality: z.enum(['private', 'external']).optional(),
@@ -671,7 +677,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       }
       const effectiveKey = suppliedKey || existingMatch!.apiKey
       if (!effectiveKey) throw new RequestError(400, '请填写有效的 API Key')
-      if (body.testConnection) await probeProviderConnection(body.baseUrl, effectiveKey)
+      const effectiveApi = body.api ?? existingMatch?.api ?? 'openai-completions'
+      if (body.testConnection) await probeProviderConnection(body.baseUrl, effectiveKey, effectiveApi)
 
       try {
         const saved = provider.upsert({
@@ -679,6 +686,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
           name: body.name,
           baseUrl: body.baseUrl,
           model: body.model,
+          api: body.api,
           apiKey: body.apiKey,
           roles: body.roles as ProviderRole[] | undefined,
           locality: body.locality,
@@ -1109,6 +1117,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         executor: executor.displayName,
         model: p.model,
         baseUrl: p.baseUrl,
+        api: p.api,
         configured: p.configured,
         providerLocked: p.locked,
         executionMode: p.executionMode,

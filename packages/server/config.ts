@@ -118,6 +118,7 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
     apiKey: env.DEEPSEEK_API_KEY?.trim() || '',
     model: env.DAO_MODEL || 'deepseek-flash',
     baseUrl: env.DAO_BASE_URL || 'https://api.deepseek.com',
+    apiProtocol: (env.DAO_API_PROTOCOL?.trim() === 'anthropic-messages' ? 'anthropic-messages' : 'openai-completions') as 'openai-completions' | 'anthropic-messages',
     silenceTimeoutMs: positiveInt(env.DAO_SILENCE_TIMEOUT_MS, 90_000, 'DAO_SILENCE_TIMEOUT_MS'),
     approvalTtlMs: positiveInt(env.DAO_APPROVAL_TTL_MS, 24 * 60 * 60 * 1000, 'DAO_APPROVAL_TTL_MS'),
     takeoverTimeoutMs: positiveInt(env.DAO_TAKEOVER_TIMEOUT_MS, 15 * 60 * 1000, 'DAO_TAKEOVER_TIMEOUT_MS'),

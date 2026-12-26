@@ -1,11 +1,13 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { Readable } from 'node:stream'
+import type { ProviderApi } from '../shared/protocol.ts'
 import type { ProviderStore } from './provider.ts'
 
 export interface LlmProxyTarget {
   baseUrl: string
   apiKey: string
+  api?: ProviderApi
 }
 
 export interface LlmProxyLease {
@@ -39,10 +41,11 @@ export function createLlmProxy(provider: ProviderStore): LlmProxy {
     if (listenUrl) return listenUrl
     server = createServer(async (req, res) => {
       const authHeader = req.headers.authorization || ''
-      const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
+      const xApiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : ''
+      const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : xApiKey
       let matchedTarget: LlmProxyTarget | null | undefined
       for (const [token, target] of activeLeases.entries()) {
-        if (safeTokenMatch(provided, token)) {
+        if (provided && safeTokenMatch(provided, token)) {
           matchedTarget = target
           break
         }
@@ -54,7 +57,7 @@ export function createLlmProxy(provider: ProviderStore): LlmProxy {
 
       const target = matchedTarget ?? (() => {
         const p = provider.get()
-        return p.apiKey ? { baseUrl: p.baseUrl, apiKey: p.apiKey } : null
+        return p.apiKey ? { baseUrl: p.baseUrl, apiKey: p.apiKey, api: p.api } : null
       })()
       if (!target || !target.apiKey) {
         res.writeHead(503, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'provider-not-configured' }))
@@ -78,13 +81,25 @@ export function createLlmProxy(provider: ProviderStore): LlmProxy {
       })
 
       try {
+        const upstreamHeaders: Record<string, string> = {
+          'Content-Type': req.headers['content-type'] || 'application/json',
+          Accept: req.headers.accept || '*/*',
+        }
+        if (target.api === 'anthropic-messages') {
+          upstreamHeaders['x-api-key'] = target.apiKey
+          upstreamHeaders['anthropic-version'] = typeof req.headers['anthropic-version'] === 'string'
+            ? req.headers['anthropic-version']
+            : '2023-06-01'
+          if (typeof req.headers['anthropic-beta'] === 'string' && req.headers['anthropic-beta']) {
+            upstreamHeaders['anthropic-beta'] = req.headers['anthropic-beta']
+          }
+        } else {
+          upstreamHeaders.Authorization = `Bearer ${target.apiKey}`
+        }
+
         const upstreamRes = await fetch(upstreamUrl, {
           method: req.method || 'POST',
-          headers: {
-            'Content-Type': req.headers['content-type'] || 'application/json',
-            Accept: req.headers.accept || '*/*',
-            Authorization: `Bearer ${target.apiKey}`,
-          },
+          headers: upstreamHeaders,
           body: req.method === 'GET' || req.method === 'HEAD' ? undefined : bodyBuf,
           signal: controller.signal,
         })

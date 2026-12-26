@@ -4,7 +4,7 @@ import {
   ArrowRight, ArrowUp, Brain, Check, Clock, CornerDownRight, Cpu, Eye, EyeOff,
   FilePenLine, Globe, KeyRound, Laptop, ListChecks, MessageSquare, PanelRight, Plug, Settings, ShieldCheck, WifiOff, X,
 } from 'lucide-react'
-import type { ProviderStatus } from '../shared/protocol.ts'
+import type { ProviderApi, ProviderStatus } from '../shared/protocol.ts'
 import { BlindInputModal, RemoteBrowserModal, useLiveBrowserStream, type LiveBrowserFrame } from './BrowserModals.tsx'
 import { requestId, useServer, type ClientState, type GetArtifact, type Post } from './client.ts'
 import { RightDrawer, type DrawerTab } from './RightDrawer.tsx'
@@ -131,13 +131,29 @@ function Pair({ post }: { post: Post }) {
   </main>
 }
 
-const PROVIDER_PRESETS = [
+const PROVIDER_PRESETS: Array<{
+  id: string
+  title: string
+  note: string
+  baseUrl: string
+  model: string
+  api: ProviderApi
+}> = [
   {
     id: 'deepseek',
     title: 'DeepSeek 官方',
-    note: '推荐 · 原生兼容 Pi 执行器',
+    note: '推荐 · OpenAI 兼容协议',
     baseUrl: 'https://api.deepseek.com',
     model: 'deepseek-chat',
+    api: 'openai-completions',
+  },
+  {
+    id: 'anthropic',
+    title: 'Anthropic / 兼容网关',
+    note: 'Claude 官方 · Magpie · Anthropic 代理',
+    baseUrl: 'https://api.anthropic.com',
+    model: 'claude-sonnet-4-6',
+    api: 'anthropic-messages',
   },
   {
     id: 'ark',
@@ -145,22 +161,17 @@ const PROVIDER_PRESETS = [
     note: '国内高并发 · 支持 DeepSeek / 豆包',
     baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
     model: 'deepseek-v3-250324',
-  },
-  {
-    id: 'siliconflow',
-    title: '硅基流动 (SiliconFlow)',
-    note: '一站式国产开源模型 API',
-    baseUrl: 'https://api.siliconflow.cn/v1',
-    model: 'deepseek-ai/DeepSeek-V3',
+    api: 'openai-completions',
   },
   {
     id: 'custom',
-    title: '自定义 OpenAI 兼容',
-    note: '阿里云百炼 / 腾讯云 / 华为云 / 本地 Ollama',
+    title: '自定义模型网关',
+    note: '支持 OpenAI 兼容与 Anthropic 协议',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     model: 'qwen-max',
+    api: 'openai-completions',
   },
-] as const
+]
 
 function readSavedTestConnection(instanceId: string): boolean {
   try {
@@ -181,6 +192,7 @@ function ModelSetup({ state, post, applyProvider, onClose }: {
   const matchedPreset = namedPresets.find(p => p.baseUrl.replace(/\/+$/, '') === normalizedUrl)?.id
   const initialPreset = matchedPreset ?? (state.configured || (normalizedUrl && normalizedUrl !== 'https://api.deepseek.com') ? 'custom' : 'deepseek')
   const [preset, setPreset] = useState<string>(initialPreset)
+  const [apiProtocol, setApiProtocol] = useState<ProviderApi>(state.api || 'openai-completions')
   const [baseUrl, setBaseUrl] = useState(state.baseUrl || 'https://api.deepseek.com')
   const [model, setModel] = useState(state.model || 'deepseek-chat')
   const [apiKey, setApiKey] = useState('')
@@ -207,6 +219,7 @@ function ModelSetup({ state, post, applyProvider, onClose }: {
       }
       return
     }
+    setApiProtocol(target.api)
     setBaseUrl(target.baseUrl)
     setModel(target.model)
   }
@@ -221,6 +234,7 @@ function ModelSetup({ state, post, applyProvider, onClose }: {
     const res = await post<{ ok: true; provider: ProviderStatus }>('/provider', {
       baseUrl: baseUrl.trim(),
       model: model.trim(),
+      api: apiProtocol,
       apiKey: apiKey.trim() || undefined,
       testConnection,
     })
@@ -253,10 +267,18 @@ function ModelSetup({ state, post, applyProvider, onClose }: {
     </div>
 
     <form className="pair setup-form" onSubmit={event => void handleSubmit(event)}>
+      <label htmlFor="apiProtocol">接口协议</label>
+      <div className="token">
+        <select id="apiProtocol" value={apiProtocol} onChange={e => setApiProtocol(e.target.value as ProviderApi)} style={{ width: '100%', background: 'transparent', border: 0, color: 'inherit', font: 'inherit', outline: 'none' }}>
+          <option value="openai-completions">OpenAI 兼容（/v1/chat/completions）</option>
+          <option value="anthropic-messages">Anthropic 协议（/v1/messages · Claude / Magpie）</option>
+        </select>
+      </div>
+
       <label htmlFor="baseUrl">API Base URL</label>
       <div className="token">
         <input id="baseUrl" type="url" required value={baseUrl} onChange={e => setBaseUrl(e.target.value)}
-          placeholder="https://api.deepseek.com" />
+          placeholder={apiProtocol === 'anthropic-messages' ? 'https://api.anthropic.com 或 http://magpie:3425' : 'https://api.deepseek.com'} />
       </div>
 
       <label htmlFor="modelName">模型名称</label>

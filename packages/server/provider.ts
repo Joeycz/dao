@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { DeployProfile, ExecutionMode, IsolationLevel, ProviderEntry, ProviderLocality, ProviderRole, ProviderStatus } from '../shared/protocol.ts'
+import type { DeployProfile, ExecutionMode, IsolationLevel, ProviderApi, ProviderEntry, ProviderLocality, ProviderRole, ProviderStatus } from '../shared/protocol.ts'
 import type { Config } from './config.ts'
 import { recordAudit } from './db.ts'
 import { isPrivateHostnameLiteral } from './net-guard.ts'
@@ -11,6 +11,7 @@ export interface ResolvedProvider {
   apiKey: string
   baseUrl: string
   model: string
+  api: ProviderApi
   roles: ProviderRole[]
   locality: ProviderLocality
   priority: number
@@ -21,6 +22,7 @@ export interface RuntimeProvider {
   apiKey: string
   baseUrl: string
   model: string
+  api: ProviderApi
   configured: boolean
   locked: boolean
   executionMode: ExecutionMode
@@ -36,6 +38,7 @@ interface ProviderRow {
   name: string
   base_url: string
   model: string
+  api?: ProviderApi
   api_key_enc: string
   key_hint: string
   roles_json: string
@@ -44,6 +47,19 @@ interface ProviderRow {
   enabled: number
   created_at: number
   updated_at: number
+}
+
+export function inferProviderApi(baseUrl: string): ProviderApi {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase()
+    if (host === 'api.anthropic.com' || host.endsWith('.anthropic.com')) return 'anthropic-messages'
+  } catch { /* ignore */ }
+  return 'openai-completions'
+}
+
+function normalizeProviderApi(raw: string | undefined, fallback: ProviderApi): ProviderApi {
+  if (raw === 'anthropic-messages' || raw === 'openai-completions') return raw
+  return fallback
 }
 
 export function inferProviderLocality(baseUrl: string): ProviderLocality {
@@ -156,6 +172,7 @@ export function createProviderStore(
         name: '环境变量锁定配置',
         baseUrl: config.baseUrl,
         model: config.model,
+        api: config.apiProtocol,
         keyHint: maskKey(config.apiKey),
         roles: ['primary', 'fast', 'vision'],
         locality: inferProviderLocality(config.baseUrl),
@@ -172,6 +189,7 @@ export function createProviderStore(
         name: r.name,
         baseUrl: r.base_url,
         model: r.model,
+        api: normalizeProviderApi(r.api, inferProviderApi(r.base_url)),
         keyHint: r.key_hint || null,
         roles: JSON.parse(r.roles_json) as ProviderRole[],
         locality: r.locality === 'private' ? 'private' : inferProviderLocality(r.base_url),
@@ -187,6 +205,7 @@ export function createProviderStore(
         name: '默认环境变量',
         baseUrl: config.baseUrl,
         model: config.model,
+        api: config.apiProtocol,
         keyHint: maskKey(config.apiKey),
         roles: ['primary', 'fast'],
         locality: inferProviderLocality(config.baseUrl),
@@ -214,6 +233,7 @@ export function createProviderStore(
         apiKey: config.apiKey,
         baseUrl: config.baseUrl,
         model: config.model,
+        api: config.apiProtocol,
         roles: ['primary', 'fast', 'vision'],
         locality: lockedLocality,
         priority: 0,
@@ -233,6 +253,7 @@ export function createProviderStore(
           apiKey,
           baseUrl: row.base_url,
           model: row.model,
+          api: normalizeProviderApi(row.api, inferProviderApi(row.base_url)),
           roles: JSON.parse(row.roles_json) as ProviderRole[],
           locality: row.locality === 'private' ? 'private' : inferProviderLocality(row.base_url),
           priority: row.priority,
@@ -247,6 +268,7 @@ export function createProviderStore(
         apiKey: config.apiKey,
         baseUrl: config.baseUrl,
         model: config.model,
+        api: config.apiProtocol,
         roles: ['primary', 'fast'],
         locality: inferProviderLocality(config.baseUrl),
         priority: 0,
@@ -311,6 +333,7 @@ export function createProviderStore(
       apiKey: primary?.apiKey ?? '',
       baseUrl: primary?.baseUrl ?? config.baseUrl,
       model: primary?.model ?? config.model,
+      api: primary?.api ?? config.apiProtocol,
       configured: !!primary?.apiKey,
       locked: config.providerLocked,
       executionMode: config.orgPolicy.requireWriteApproval ? 'confirm-writes' : currentMode,
@@ -328,6 +351,7 @@ export function createProviderStore(
       executor: executorName,
       baseUrl: p.baseUrl,
       model: p.model,
+      api: p.api,
       configured: p.configured,
       locked: p.locked,
       executionMode: p.executionMode,
@@ -354,6 +378,7 @@ export function createProviderStore(
     name?: string
     baseUrl: string
     model: string
+    api?: ProviderApi
     apiKey?: string
     roles?: ProviderRole[]
     locality?: ProviderLocality
@@ -381,6 +406,8 @@ export function createProviderStore(
 
     const nextName = (input.name?.trim() || existing?.name || nextModel).slice(0, 64)
     const nextRoles = normalizeRoles(input.roles ?? (existing ? JSON.parse(existing.roles_json) as ProviderRole[] : ['primary', 'fast']))
+    const nextApi: ProviderApi = input.api
+      ?? (existing && existing.base_url === nextBaseUrl ? normalizeProviderApi(existing.api, inferProviderApi(nextBaseUrl)) : inferProviderApi(nextBaseUrl))
     const nextLocality: ProviderLocality = input.locality
       ?? (existing && existing.base_url === nextBaseUrl && existing.locality === 'private' ? 'private' : inferProviderLocality(nextBaseUrl))
     const nextPriority = Number.isInteger(input.priority) ? input.priority! : (existing?.priority ?? 0)
@@ -388,12 +415,13 @@ export function createProviderStore(
     const now = Date.now()
 
     db.prepare(`
-      INSERT INTO providers (id, name, base_url, model, api_key_enc, key_hint, roles_json, locality, priority, enabled, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO providers (id, name, base_url, model, api, api_key_enc, key_hint, roles_json, locality, priority, enabled, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         base_url = excluded.base_url,
         model = excluded.model,
+        api = excluded.api,
         api_key_enc = excluded.api_key_enc,
         key_hint = excluded.key_hint,
         roles_json = excluded.roles_json,
@@ -401,7 +429,7 @@ export function createProviderStore(
         priority = excluded.priority,
         enabled = excluded.enabled,
         updated_at = excluded.updated_at
-    `).run(id, nextName, nextBaseUrl, nextModel, nextApiKeyEnc, nextKeyHint, JSON.stringify(nextRoles), nextLocality, nextPriority, nextEnabled, existing?.created_at ?? now, now)
+    `).run(id, nextName, nextBaseUrl, nextModel, nextApi, nextApiKeyEnc, nextKeyHint, JSON.stringify(nextRoles), nextLocality, nextPriority, nextEnabled, existing?.created_at ?? now, now)
 
     // Keep legacy meta keys updated for default entry compatibility.
     if (id === 'default') {
@@ -415,6 +443,7 @@ export function createProviderStore(
       name: nextName,
       baseUrl: nextBaseUrl,
       model: nextModel,
+      api: nextApi,
       roles: nextRoles,
       locality: nextLocality,
       priority: nextPriority,
@@ -427,6 +456,7 @@ export function createProviderStore(
       name: nextName,
       baseUrl: nextBaseUrl,
       model: nextModel,
+      api: nextApi,
       keyHint: nextKeyHint,
       roles: nextRoles,
       locality: nextLocality,
@@ -448,7 +478,7 @@ export function createProviderStore(
   }
 
   // Backward-compatible single-provider update (updates the first/default primary entry).
-  function update(input: { baseUrl: string; model: string; apiKey?: string; executionMode?: ExecutionMode }, actor = 'owner'): RuntimeProvider {
+  function update(input: { baseUrl: string; model: string; api?: ProviderApi; apiKey?: string; executionMode?: ExecutionMode }, actor = 'owner'): RuntimeProvider {
     if (config.providerLocked) throw new Error('LOCKED')
     // Validate executionMode lock BEFORE mutating provider rows so rejected 403 requests never partially persist!
     if (input.executionMode && config.orgPolicy.requireWriteApproval) {
@@ -461,6 +491,7 @@ export function createProviderStore(
       name: currentPrimary?.name ?? '主模型',
       baseUrl: input.baseUrl,
       model: input.model,
+      api: input.api,
       apiKey: input.apiKey,
       roles: currentPrimary ? JSON.parse(currentPrimary.roles_json) as ProviderRole[] : ['primary', 'fast'],
       priority: currentPrimary?.priority ?? 0,

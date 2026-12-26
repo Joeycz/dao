@@ -19,6 +19,7 @@ import type {
   McpServerEntry,
   MemoryItem,
   NotificationEvent,
+  ProviderApi,
   ProviderEntry,
   ProviderStatus,
   ScheduleEntry,
@@ -49,6 +50,7 @@ export interface ClientState {
   executor: string
   model: string
   baseUrl: string
+  api: ProviderApi
   configured: boolean
   providerLocked: boolean
   executionMode: ExecutionMode
@@ -144,6 +146,7 @@ export function useServer() {
         executor: page.executor,
         model: page.model,
         baseUrl: page.baseUrl,
+        api: page.api ?? 'openai-completions',
         configured: page.configured,
         providerLocked: page.providerLocked,
         executionMode: page.executionMode,
@@ -578,6 +581,7 @@ export function useServer() {
       executor: p.executor,
       model: p.model,
       baseUrl: p.baseUrl,
+      api: p.api ?? current.api,
       configured: p.configured,
       providerLocked: p.locked,
       executionMode: p.executionMode,

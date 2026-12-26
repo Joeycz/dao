@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 4
+export const SCHEMA_VERSION = 5
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -297,6 +297,15 @@ function migrateToV4(db: DatabaseSync) {
   `)
 }
 
+function migrateToV5(db: DatabaseSync) {
+  const provCols = new Set(
+    (db.prepare('PRAGMA table_info(providers)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!provCols.has('api')) {
+    db.exec("ALTER TABLE providers ADD COLUMN api TEXT NOT NULL DEFAULT 'openai-completions';")
+  }
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -319,6 +328,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 2) migrateToV2(db)
       if (currentVersion < 3) migrateToV3(db)
       if (currentVersion < 4) migrateToV4(db)
+      if (currentVersion < 5) migrateToV5(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

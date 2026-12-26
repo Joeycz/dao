@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import type { CompactionRecord, MemoryCategory, MemoryItem } from '../shared/protocol.ts'
+import type { CompactionRecord, MemoryCategory, MemoryItem, ProviderApi } from '../shared/protocol.ts'
 import { recordAudit } from './db.ts'
 
 const MAX_CORE_MEMORY_BYTES = 4096
@@ -59,6 +59,7 @@ export interface CompactionLlmTarget {
   baseUrl: string
   apiKey: string
   model: string
+  api?: ProviderApi
 }
 
 export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSecrets: () => string[] = () => []) {
@@ -196,8 +197,38 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
 
   async function summarizeWithFastLlm(transcript: string, target: CompactionLlmTarget): Promise<string | null> {
     const base = target.baseUrl.replace(/\/+$/, '')
-    const url = base.endsWith('/v1') ? `${base}/chat/completions` : `${base}/v1/chat/completions`
+    const systemPrompt = '你是记忆压缩助手。请将对话记录提炼为简洁的中文要点（不超过 300 字），按「用户偏好 / 关键进展与文件 / 待办与决策」分条输出；绝不要包含任何密钥、Token 或密码。'
+    const userContent = scrubSecrets(transcript, getExtraSecrets()).slice(0, 6000)
     try {
+      if (target.api === 'anthropic-messages') {
+        const url = base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': target.apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model: target.model,
+            max_tokens: 450,
+            temperature: 0.1,
+            system: systemPrompt,
+            messages: [{ role: 'user', content: userContent }],
+          }),
+          signal: AbortSignal.timeout(12_000),
+        })
+        if (!res.ok) return null
+        const json = await res.json() as { content?: Array<{ type?: string; text?: string }> }
+        const text = (json.content ?? [])
+          .filter(b => b.type === 'text' && typeof b.text === 'string')
+          .map(b => b.text!)
+          .join('\n')
+          .trim()
+        return text ? scrubSecrets(text, getExtraSecrets()) : null
+      }
+
+      const url = base.endsWith('/v1') ? `${base}/chat/completions` : `${base}/v1/chat/completions`
       const res = await fetch(url, {
         method: 'POST',
         headers: {
@@ -209,14 +240,8 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
           temperature: 0.1,
           max_tokens: 450,
           messages: [
-            {
-              role: 'system',
-              content: '你是记忆压缩助手。请将对话记录提炼为简洁的中文要点（不超过 300 字），按「用户偏好 / 关键进展与文件 / 待办与决策」分条输出；绝不要包含任何密钥、Token 或密码。',
-            },
-            {
-              role: 'user',
-              content: scrubSecrets(transcript, getExtraSecrets()).slice(0, 6000),
-            },
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userContent },
           ],
         }),
         signal: AbortSignal.timeout(12_000),
