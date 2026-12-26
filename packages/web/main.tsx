@@ -420,7 +420,6 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenB
       jobs={state.jobs}
       activities={state.activities}
       steers={state.steers}
-      compactions={state.compactions}
       hasMore={state.hasMore}
       loadingMore={loadingMore}
       loadMore={loadMore}

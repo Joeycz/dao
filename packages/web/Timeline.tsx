@@ -1,10 +1,10 @@
-import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
-  Archive, ArrowDown, Check, ChevronDown, ChevronRight, CircleStop, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, ShieldQuestion, X,
+  ArrowDown, Check, ChevronDown, ChevronRight, CircleStop, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, ShieldQuestion, X,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import type { Approval, CompactionRecord, Job, JobMediaArtifact, ToolActivity } from '../shared/protocol.ts'
+import type { Approval, Job, JobMediaArtifact, ToolActivity } from '../shared/protocol.ts'
 import type { LiveBrowserFrame } from './BrowserModals.tsx'
 import { requestId, type GetArtifact, type Post, type SteerNote } from './client.ts'
 
@@ -79,17 +79,6 @@ const Reply = memo(function Reply({ text }: { text: string }) {
     }}>{normalized}</Markdown>
   </div>
 })
-
-function CompactionDivider({ record }: { record: CompactionRecord }) {
-  return <details className="compaction-divider">
-    <summary>
-      <Archive size={14} />
-      <span>已自动归档并压缩较早上下文</span>
-      <small>{record.archiveFile}</small>
-    </summary>
-    <div className="compaction-body"><Reply text={record.summary} /></div>
-  </details>
-}
 
 function BrowserPreviewCard({ artifact, active, liveFrame, isLiveStreaming, getArtifact, onOpenBrowserPreview }: {
   artifact: JobMediaArtifact | null
@@ -414,11 +403,10 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
   </article>
 })
 
-export function Timeline({ jobs, activities, steers, compactions, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId }: {
+export function Timeline({ jobs, activities, steers, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId }: {
   jobs: Job[]
   activities: Record<string, ToolActivity[]>
   steers: Record<string, SteerNote[]>
-  compactions: CompactionRecord[]
   hasMore: boolean
   loadingMore: boolean
   loadMore: () => void
@@ -434,14 +422,7 @@ export function Timeline({ jobs, activities, steers, compactions, hasMore, loadi
   useLayoutEffect(() => {
     const el = scroll.current!
     if (!paused) el.scrollTop = el.scrollHeight
-  }, [jobs, activities, steers, compactions, paused])
-
-  const compactionsBySeq = new Map<number, CompactionRecord[]>()
-  for (const c of compactions) {
-    const bucket = compactionsBySeq.get(c.afterJobSeq) ?? []
-    bucket.push(c)
-    compactionsBySeq.set(c.afterJobSeq, bucket)
-  }
+  }, [jobs, activities, steers, paused])
 
   let latestBrowserJobId: string | null = activeBrowserJobId ?? null
   if (!latestBrowserJobId) {
@@ -468,20 +449,18 @@ export function Timeline({ jobs, activities, steers, compactions, hasMore, loadi
           </button>
         </div>}
         {jobs.map(job => (
-          <Fragment key={job.id}>
-            <Turn
-              job={job}
-              activities={activities[job.id] ?? []}
-              steers={steers[job.id] ?? []}
-              post={post}
-              getArtifact={getArtifact}
-              onOpenBrowserPreview={onOpenBrowserPreview}
-              liveBrowserFrame={job.id === latestBrowserJobId ? liveBrowserFrame : null}
-              isLiveStreaming={job.id === latestBrowserJobId && !!browserStreaming}
-              forceShowBrowserCard={job.id === activeBrowserJobId}
-            />
-            {(compactionsBySeq.get(job.seq) ?? []).map(c => <CompactionDivider key={c.id} record={c} />)}
-          </Fragment>
+          <Turn
+            key={job.id}
+            job={job}
+            activities={activities[job.id] ?? []}
+            steers={steers[job.id] ?? []}
+            post={post}
+            getArtifact={getArtifact}
+            onOpenBrowserPreview={onOpenBrowserPreview}
+            liveBrowserFrame={job.id === latestBrowserJobId ? liveBrowserFrame : null}
+            isLiveStreaming={job.id === latestBrowserJobId && !!browserStreaming}
+            forceShowBrowserCard={job.id === activeBrowserJobId}
+          />
         ))}
       </div>
     </div>
