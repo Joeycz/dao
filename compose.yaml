@@ -14,7 +14,7 @@ services:
     shm_size: 2gb
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    cpus: ${DAO_SANDBOX_CPUS:-3.0}
+    cpus: ${DAO_SANDBOX_CPUS:-2.0}
     pids_limit: 1024
     mem_limit: ${DAO_SANDBOX_MEM:-4g}
     tmpfs:
