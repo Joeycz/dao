@@ -176,6 +176,15 @@ export function createAuthService(db: DatabaseSync, dataDir: string, options: {
     return { id: row.id, expiresAt: row.expires_at, authType: row.auth_type, deviceName: row.device_name }
   }
 
+  function isSessionActive(sessionId: string): boolean {
+    if (!sessionId) return false
+    const now = Date.now()
+    const row = db.prepare(
+      'SELECT 1 AS ok FROM sessions WHERE id = ? AND revoked_at IS NULL AND expires_at > ?',
+    ).get(sessionId, now) as { ok: number } | undefined
+    return Boolean(row)
+  }
+
   function revokeSession(sessionIdOrPrefix: string, actor = 'owner'): string | null {
     if (!/^[a-f0-9]{12,64}$/.test(sessionIdOrPrefix)) return null
     const now = Date.now()
@@ -220,6 +229,7 @@ export function createAuthService(db: DatabaseSync, dataDir: string, options: {
     issuePairingCode,
     pair,
     authenticate,
+    isSessionActive,
     revokeSession,
     listSessions,
   }

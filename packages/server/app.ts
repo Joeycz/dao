@@ -44,11 +44,18 @@ interface StreamClient {
   closed: boolean
 }
 
+interface BrowserStreamClient {
+  sessionId: string
+  expiresAt: number
+  close: () => void
+}
+
 export interface CreateAppOptions {
   executor?: ExecutorAdapter
   notify?: NotificationSink
   localCaller?: LocalCallerInspector
   allowPrivateWebFetch?: boolean
+  sessionCheckIntervalMs?: number
   rateLimit?: {
     rateWindowMs?: number
     maxAttemptsPerWindow?: number
@@ -170,6 +177,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   const localCaller = options.localCaller ?? createLocalCallerInspector({ enabled: config.localCallerGuard })
 
   const clients = new Set<StreamClient>()
+  const browserStreams = new Set<BrowserStreamClient>()
   let broadcastGrants: ((count: number) => void) | undefined
   let emitStreamEvent: ((ev: import('../shared/protocol.ts').StreamEventPayload) => void) | undefined
   const secrets = createSecretsVault(db, auth.sessionSecret, count => broadcastGrants?.(count))
@@ -210,7 +218,9 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     allowPrivateUrls: options.allowPrivateWebFetch,
     onBrowserTouched: jobId => browserTouchedJobs.add(jobId),
   })
-  const deviceChannel = createDeviceChannel(db)
+  const deviceChannel = createDeviceChannel(db, {
+    isSessionActive: sessionId => auth.isSessionActive(sessionId),
+  })
   const computerToolsFactory = createComputerTools({ deviceChannel, secrets })
 
   const executor = options.executor ?? createPiAdapter({
@@ -315,11 +325,33 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     }
   }
 
-  function closeSessionStreams(sessionId: string) {
+  function closeSessionStreams(sessionId: string, actor = 'owner') {
     for (const client of Array.from(clients)) {
       if (client.sessionId === sessionId) closeClient(client)
     }
+    for (const bs of Array.from(browserStreams)) {
+      if (bs.sessionId === sessionId) bs.close()
+    }
+    deviceChannel.terminateSession(sessionId, actor)
   }
+
+  function sweepRevokedOrExpiredSessions() {
+    const now = Date.now()
+    for (const client of Array.from(clients)) {
+      if (client.expiresAt <= now || !auth.isSessionActive(client.sessionId)) {
+        closeClient(client)
+      }
+    }
+    for (const bs of Array.from(browserStreams)) {
+      if (bs.expiresAt <= now || !auth.isSessionActive(bs.sessionId)) {
+        bs.close()
+      }
+    }
+    deviceChannel.sweepInvalidSessions()
+  }
+
+  const sessionSweepTimer = setInterval(sweepRevokedOrExpiredSessions, options.sessionCheckIntervalMs ?? 5_000)
+  sessionSweepTimer.unref?.()
 
   const timeline = createTimeline({
     db,
@@ -484,7 +516,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     api.post('/logout', async (req, reply) => {
       const session = reqSessions.get(req)!
       auth.revokeSession(session.id, session.deviceName)
-      closeSessionStreams(session.id)
+      closeSessionStreams(session.id, session.deviceName)
       reply.clearCookie(SESSION_COOKIE_NAME, { path: '/api' })
       return ok
     })
@@ -499,7 +531,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       const { id } = z.object({ id: z.string().regex(/^[a-f0-9]{12,64}$/) }).parse(req.params)
       const revokedFullId = auth.revokeSession(id, session.deviceName)
       if (!revokedFullId) throw new RequestError(404, '设备会话不存在或已失效')
-      closeSessionStreams(revokedFullId)
+      closeSessionStreams(revokedFullId, session.deviceName)
       return ok
     })
 
@@ -757,8 +789,9 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       pendingBlindInput: browserInteractions.getPendingBlindInput(),
     }))
 
-    api.get('/browser/stream', async (_req, reply) => {
+    api.get('/browser/stream', async (req, reply) => {
       if (!browser.configured()) throw new RequestError(503, '未配置云端浏览器')
+      const session = reqSessions.get(req)!
       reply.hijack()
       const stream = reply.raw
       stream.writeHead(200, {
@@ -768,17 +801,26 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       })
       let closed = false
       let unsubscribe: (() => void) | null = null
-      const heartbeat = setInterval(() => {
-        if (!closed && !stream.writableNeedDrain) stream.write('event: ping\ndata: {}\n\n')
-      }, 15_000)
-      heartbeat.unref?.()
+      let entry: BrowserStreamClient
       const cleanup = () => {
         if (closed) return
         closed = true
         clearInterval(heartbeat)
+        browserStreams.delete(entry)
         unsubscribe?.()
         try { stream.end() } catch { /* ignore */ }
       }
+      const heartbeat = setInterval(() => {
+        if (closed) return
+        if (session.expiresAt <= Date.now() || !auth.isSessionActive(session.id)) {
+          cleanup()
+          return
+        }
+        if (!stream.writableNeedDrain) stream.write('event: ping\ndata: {}\n\n')
+      }, 15_000)
+      heartbeat.unref?.()
+      entry = { sessionId: session.id, expiresAt: session.expiresAt, close: cleanup }
+      browserStreams.add(entry)
       stream.on('close', cleanup)
       try {
         unsubscribe = await browser.subscribeScreencast(frame => {
@@ -885,6 +927,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         deviceName: session.deviceName,
         platform: query.platform || 'desktop',
         stream,
+        sessionExpiresAt: session.expiresAt,
       })
     })
 
@@ -1037,7 +1080,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         closed: false,
         heartbeat: setInterval(() => {
           if (client.closed) return
-          if (client.expiresAt <= Date.now()) return closeClient(client)
+          if (client.expiresAt <= Date.now() || !auth.isSessionActive(client.sessionId)) return closeClient(client)
           if (!client.draining && !stream.writableNeedDrain) {
             stream.write('event: ping\ndata: {}\n\n')
           }
@@ -1121,8 +1164,10 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     timeline.start()
   })
   app.addHook('preClose', async () => {
+    clearInterval(sessionSweepTimer)
     scheduler.stop()
     for (const client of Array.from(clients)) closeClient(client)
+    for (const bs of Array.from(browserStreams)) bs.close()
     await timeline.stop()
   })
   app.addHook('onClose', async () => {

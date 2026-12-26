@@ -258,6 +258,8 @@ function startDesktop() {
   }
 
   function openOnboarding(offline = null) {
+    if (computerGuard.isGranted()) computerGuard.revoke('server-switched')
+    stopDeviceChannel()
     offlineInfo = offline
     if (appWindow && !appWindow.isDestroyed()) {
       appWindow.close()
@@ -290,6 +292,10 @@ function startDesktop() {
   }
 
   async function openServer(origin, pairCode = null) {
+    if (activeOrigin && activeOrigin !== origin) {
+      if (computerGuard.isGranted()) computerGuard.revoke('server-switched')
+      stopDeviceChannel()
+    }
     activeOrigin = origin
     const probe = await probeServer(origin)
     if (!probe.ok) {
@@ -391,6 +397,11 @@ function startDesktop() {
   ipcMain.handle('dao:build-prompt', (event, providerName, mode) => {
     assertOwnSetup(event)
     return buildAgentDeployPrompt(providerName, mode)
+  })
+
+  app.on('before-quit', () => {
+    if (computerGuard.isGranted()) computerGuard.revoke('app-quit')
+    stopDeviceChannel()
   })
 
   rebuildMenu()

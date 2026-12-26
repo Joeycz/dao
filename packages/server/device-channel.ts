@@ -29,6 +29,7 @@ export interface ConnectedComputerDevice {
 
 interface InternalDevice extends ConnectedComputerDevice {
   stream: ServerResponse
+  sessionExpiresAt: number
   heartbeat: NodeJS.Timeout
   closed: boolean
 }
@@ -44,15 +45,22 @@ interface PendingCommand {
 
 const DEVICE_HEARTBEAT_MS = 20_000
 
-export function createDeviceChannel(db: DatabaseSync) {
+export function createDeviceChannel(db: DatabaseSync, options: {
+  isSessionActive?: (sessionId: string) => boolean
+  heartbeatMs?: number
+} = {}) {
   const devices = new Map<string, InternalDevice>()
   const pending = new Map<string, PendingCommand>()
+  const heartbeatMs = options.heartbeatMs ?? DEVICE_HEARTBEAT_MS
 
   function writeSse(stream: ServerResponse, event: string, data: unknown) {
-    stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+    if (stream.writableEnded || stream.destroyed) return
+    try {
+      stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+    } catch { /* ignore closed pipe */ }
   }
 
-  function disconnectDevice(sessionId: string) {
+  function disconnectDevice(sessionId: string, reason = '桌面设备控制通道已断开') {
     const dev = devices.get(sessionId)
     if (!dev || dev.closed) return
     dev.closed = true
@@ -62,10 +70,36 @@ export function createDeviceChannel(db: DatabaseSync) {
       if (cmd.deviceSessionId === sessionId) {
         clearTimeout(cmd.timer)
         pending.delete(cmdId)
-        cmd.reject(new Error('桌面设备控制通道已断开'))
+        cmd.reject(new Error(reason))
       }
     }
     try { dev.stream.end() } catch { /* ignore */ }
+  }
+
+  function terminateSession(sessionId: string, actor = 'owner'): boolean {
+    const dev = devices.get(sessionId)
+    if (!dev || dev.closed) return false
+    const wasGranted = dev.granted
+    dev.granted = false
+    dev.expiresAt = null
+    writeSse(dev.stream, 'computer.revoke', { reason: `session-terminated:${actor}` })
+    if (wasGranted) {
+      recordAudit(db, actor, 'computer.grant_revoked_session', { deviceId: dev.id, deviceName: dev.deviceName })
+    }
+    disconnectDevice(sessionId, '设备会话已失效，桌面控制通道已关闭')
+    return true
+  }
+
+  function sweepInvalidSessions() {
+    const now = Date.now()
+    for (const dev of Array.from(devices.values())) {
+      if (dev.closed) continue
+      const expired = dev.sessionExpiresAt > 0 && dev.sessionExpiresAt <= now
+      const inactive = options.isSessionActive ? !options.isSessionActive(dev.sessionId) : false
+      if (expired || inactive) {
+        terminateSession(dev.sessionId, expired ? 'session-expired' : 'session-revoked')
+      }
+    }
   }
 
   function attach(input: {
@@ -73,6 +107,7 @@ export function createDeviceChannel(db: DatabaseSync) {
     deviceName: string
     platform: string
     stream: ServerResponse
+    sessionExpiresAt?: number
   }): ConnectedComputerDevice {
     disconnectDevice(input.sessionId)
     const dev: InternalDevice = {
@@ -83,11 +118,18 @@ export function createDeviceChannel(db: DatabaseSync) {
       granted: false, // ALWAYS starts disabled (fail-closed) until Desktop explicitly reports human local grant!
       expiresAt: null,
       connectedAt: Date.now(),
+      sessionExpiresAt: input.sessionExpiresAt ?? 0,
       stream: input.stream,
       closed: false,
       heartbeat: setInterval(() => {
-        if (!dev.closed) writeSse(dev.stream, 'ping', {})
-      }, DEVICE_HEARTBEAT_MS),
+        if (dev.closed) return
+        const now = Date.now()
+        if ((dev.sessionExpiresAt > 0 && dev.sessionExpiresAt <= now) || (options.isSessionActive && !options.isSessionActive(dev.sessionId))) {
+          terminateSession(dev.sessionId, 'session-invalid')
+          return
+        }
+        writeSse(dev.stream, 'ping', {})
+      }, heartbeatMs),
     }
     dev.heartbeat.unref?.()
     devices.set(input.sessionId, dev)
@@ -260,6 +302,8 @@ export function createDeviceChannel(db: DatabaseSync) {
   return {
     attach,
     disconnectDevice,
+    terminateSession,
+    sweepInvalidSessions,
     updateDeviceStatus,
     listDevices,
     hasGrantedDevice: () => getGrantedDevice() !== null,
