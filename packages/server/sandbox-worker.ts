@@ -4,7 +4,7 @@ import { createConnection, createServer, type Server, type Socket } from 'node:n
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { BashOperations } from '@earendil-works/pi-coding-agent'
-import { scrubSecrets } from './memory.ts'
+import { scrubSecrets } from './scrub.ts'
 
 const DEFAULT_PATH = '/home/node/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 const MAX_CMD_TIMEOUT_MS = 600_000

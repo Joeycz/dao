@@ -37,9 +37,7 @@ RUN if [ -n "$APT_MIRROR" ]; then \
 COPY package.json ./
 COPY deploy/worker-entrypoint.sh /app/worker-entrypoint.sh
 COPY packages/server/sandbox-worker.ts packages/server/sandbox-worker.ts
-COPY packages/server/memory.ts packages/server/memory.ts
-COPY packages/server/db.ts packages/server/db.ts
-COPY packages/shared/protocol.ts packages/shared/protocol.ts
+COPY packages/server/scrub.ts packages/server/scrub.ts
 RUN chmod 755 /app/worker-entrypoint.sh
 
 USER node
