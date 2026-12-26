@@ -25,7 +25,8 @@ import { createAuditNotificationSink, type NotificationSink } from './notify.ts'
 import { runDiagnostics } from './ops.ts'
 import { createProviderStore } from './provider.ts'
 import { probeSandboxHealth } from './sandbox-worker.ts'
-import { createScheduler } from './scheduler.ts'
+import { createScheduleTools } from './schedule-tools.ts'
+import { createScheduler, type Scheduler } from './scheduler.ts'
 import { createSecretsVault } from './secrets.ts'
 import { createTimeline, RequestError, type NumberedStreamEvent } from './timeline.ts'
 import { createWebTools } from './web-tools.ts'
@@ -82,7 +83,8 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/mcp$/,
   /^\/api\/mcp\/[^/]+\/(delete|reconnect)$/,
   /^\/api\/schedules$/,
-  /^\/api\/schedules\/[^/]+\/(delete|run)$/,
+  /^\/api\/schedules\/[^/]+\/(delete|run|toggle)$/,
+  /^\/api\/settings\/time-zone$/,
   /^\/api\/browser\/scrub$/,
   /^\/api\/browser\/input$/,
   /^\/api\/browser\/retention$/,
@@ -254,6 +256,11 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     onBrowserTouched: jobId => browserTouchedJobs.add(jobId),
   })
   const computerToolsFactory = createComputerTools({ deviceChannel, secrets })
+  let schedulerRef: Scheduler | null = null
+  const scheduleToolsFactory = createScheduleTools(() => {
+    if (!schedulerRef) throw new Error('调度器尚未初始化')
+    return schedulerRef
+  })
 
   const executor = options.executor ?? createPiAdapter({
     dataDir,
@@ -261,12 +268,14 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     llmProxy,
     resolveProviders: (role, overrideId, opts) => provider.resolveRole(role, overrideId, opts),
     getExecutionMode: () => provider.get().executionMode,
+    getTimeZone: () => schedulerRef?.getUserTimeZone() ?? null,
     getAllSecrets: allSecrets,
     extraTools: ctx => [
       ...(config.orgPolicy.denyActionKinds.includes('http.request') ? [] : webToolsFactory(ctx)),
       ...(config.orgPolicy.denyActionKinds.includes('mcp.call') ? [] : mcpHost.buildAgentTools(ctx)),
       ...(config.orgPolicy.denyActionKinds.includes('browser.action') ? [] : browserToolsFactory(ctx)),
       ...(config.orgPolicy.denyActionKinds.includes('computer.action') ? [] : computerToolsFactory(ctx)),
+      ...scheduleToolsFactory(ctx),
     ],
     compactThresholdBytes: config.compactThresholdBytes,
     retryDelaysMs: config.retryDelaysMs,
@@ -410,6 +419,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         } catch { /* best-effort final card snapshot */ }
       }
       await browser.onTurnFinished()
+      try { schedulerRef?.onJobCompleted(job) } catch { /* non-fatal */ }
     },
   })
 
@@ -431,6 +441,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     getSecrets: allSecrets,
     isConfigured: () => provider.get().configured,
   })
+  schedulerRef = scheduler
 
   function extractToken(req: { headers: Record<string, string | string[] | undefined>; cookies: Record<string, string | undefined> }): string | undefined {
     const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : ''
@@ -817,15 +828,36 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       return ok
     })
 
-    // --- Proactive Cron Scheduler with Cheap Gate ---
-    api.get('/schedules', async () => ({ schedules: scheduler.list() }))
+    // --- Silent Client Timezone Sync (Dreamshift cronzone pattern) ---
+    api.post('/settings/time-zone', async req => {
+      const session = reqSessions.get(req)!
+      const body = z.object({
+        timeZone: z.string().trim().min(1).max(64),
+      }).parse(req.body)
+      try {
+        const result = scheduler.setUserTimeZone(body.timeZone, session.deviceName)
+        return { ok: true, ...result }
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : '时区设置失败')
+      }
+    })
+
+    // --- Proactive Cron & One-Shot Scheduler with Cheap Gate ---
+    api.get('/schedules', async () => ({
+      schedules: scheduler.list(),
+      userTimeZone: scheduler.getUserTimeZone(),
+    }))
 
     api.post('/schedules', async req => {
       const session = reqSessions.get(req)!
       const body = z.object({
         id: z.string().trim().min(1).max(64).optional(),
         name: z.string().trim().min(1).max(64),
-        cronExpr: z.string().trim().min(9).max(64),
+        kind: z.enum(['cron', 'once']).optional(),
+        cronExpr: z.string().trim().max(64).optional(),
+        runAt: z.union([z.string().trim().min(1).max(64), z.number().int().positive()]).nullable().optional(),
+        timeZone: z.string().trim().max(64).nullable().optional(),
+        misfirePolicy: z.enum(['run_once', 'skip']).optional(),
         gateCommand: z.string().max(1000).nullable().optional(),
         prompt: z.string().trim().min(1).max(4000),
         enabled: z.boolean().optional(),
@@ -838,11 +870,26 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       }
     })
 
+    api.post('/schedules/:id/toggle', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      const body = z.object({ enabled: z.boolean() }).parse(req.body)
+      try {
+        const entry = scheduler.toggle(id, body.enabled, session.deviceName)
+        if (!entry) throw new RequestError(404, '定时任务不存在')
+        return { ok: true, schedule: entry }
+      } catch (err) {
+        if (err instanceof RequestError) throw err
+        throw new RequestError(400, err instanceof Error ? err.message : '状态切换失败')
+      }
+    })
+
     api.post('/schedules/:id/run', async req => {
       const session = reqSessions.get(req)!
       const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      const body = z.object({ bypassGate: z.boolean().optional() }).parse(req.body ?? {})
       try {
-        const outcome = await scheduler.runSchedule(id, session.deviceName)
+        const outcome = await scheduler.runSchedule(id, session.deviceName, { bypassGate: body.bypassGate })
         return { ok: true, ...outcome }
       } catch (err) {
         throw new RequestError(404, err instanceof Error ? err.message : '定时任务执行失败')
@@ -1118,6 +1165,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         model: p.model,
         baseUrl: p.baseUrl,
         api: p.api,
+        userTimeZone: scheduler.getUserTimeZone(),
         configured: p.configured,
         providerLocked: p.locked,
         executionMode: p.executionMode,

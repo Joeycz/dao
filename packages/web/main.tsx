@@ -19,7 +19,7 @@ const VIEW_TITLES: Record<ActiveView, string> = {
   chat: '对话',
   memory: '长期记忆',
   connectors: '连接与金库',
-  schedules: '定时巡检',
+  schedules: '定时任务',
   settings: '设置',
 }
 

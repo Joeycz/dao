@@ -17,6 +17,8 @@ export interface NotificationSink {
   onTakeoverRequested?(req: BrowserTakeoverRequest): void | Promise<void>
   onBlindInputRequested?(req: BlindInputRequest): void | Promise<void>
   onScheduleTriggered?(info: { scheduleId: string; name: string; jobId: string }): void | Promise<void>
+  onScheduleFailed?(info: { scheduleId: string; name: string; jobId?: string | null; consecutiveFailures: number; autoPaused: boolean; reason?: string }): void | Promise<void>
+  onScheduleMissed?(info: { scheduleId: string; name: string; scheduledFor: number }): void | Promise<void>
   onSecurityEvent?(info: { title: string; body: string; dedupeKey: string; jobId?: string | null }): void | Promise<void>
 }
 
@@ -135,9 +137,42 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
       dispatch({
         dedupeKey: `schedule:${info.scheduleId}:${info.jobId}`,
         category: 'schedule.triggered',
-        title: `定时监控发现变化 · ${info.name}`,
-        body: '已自动启动分析任务，请留意后续结果',
+        title: `定时任务已触发 · ${info.name}`,
+        body: '已自动开始执行，请留意后续结果',
         jobId: info.jobId,
+        requiresAction: false,
+      })
+    },
+    onScheduleFailed(info) {
+      recordAudit(db, 'system', 'notify.schedule_failed', {
+        scheduleId: info.scheduleId,
+        name: info.name,
+        consecutiveFailures: info.consecutiveFailures,
+        autoPaused: info.autoPaused,
+      }, { jobId: info.jobId ?? undefined })
+      dispatch({
+        dedupeKey: `schedule:failed:${info.scheduleId}:${info.jobId || info.consecutiveFailures}`,
+        category: 'schedule.failed',
+        title: info.autoPaused ? `定时任务已自动暂停 · ${info.name}` : `定时任务执行失败 · ${info.name}`,
+        body: info.autoPaused
+          ? `已连续失败 ${info.consecutiveFailures} 次，为避免无效重试已自动暂停，请打开定时任务列表检查后重新开启`
+          : '本次定时执行失败，请打开 Dao 查看失败原因（如登录状态过期或网络异常）',
+        jobId: info.jobId ?? null,
+        requiresAction: true,
+      })
+    },
+    onScheduleMissed(info) {
+      recordAudit(db, 'system', 'notify.schedule_missed', {
+        scheduleId: info.scheduleId,
+        name: info.name,
+        scheduledFor: info.scheduledFor,
+      })
+      dispatch({
+        dedupeKey: `schedule:missed:${info.scheduleId}:${info.scheduledFor}`,
+        category: 'schedule.missed',
+        title: `定时任务已跳过过期计划 · ${info.name}`,
+        body: '服务恢复时已超过计划窗口，已自动顺延至下一次计划时间',
+        jobId: null,
         requiresAction: false,
       })
     },

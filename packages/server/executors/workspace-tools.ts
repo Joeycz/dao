@@ -109,13 +109,14 @@ export function createWorkspaceTools(options: {
   jobId: string
   mode: ExecutionMode
   sandboxSocket?: string
+  tz?: string
   hooks: ExecutorHooks
   orgPolicy?: OrgPolicy
   getSecrets: () => string[]
   onSideEffect: () => void
   readOnly?: boolean
 }): ToolDefinition[] {
-  const { root, dataDir, jobId, mode, sandboxSocket, hooks, orgPolicy, getSecrets, onSideEffect, readOnly } = options
+  const { root, dataDir, jobId, mode, sandboxSocket, tz, hooks, orgPolicy, getSecrets, onSideEffect, readOnly } = options
   const maxFileBytes = orgPolicy?.maxFileBytes ?? 2 * 1024 * 1024
   const blockedPrefixes = (orgPolicy?.blockedPathPrefixes ?? []).map(p => p.replace(/^\/+|\/+$/g, ''))
   const deniedKinds = new Set(orgPolicy?.denyActionKinds ?? [])
@@ -311,8 +312,8 @@ export function createWorkspaceTools(options: {
   })
 
   const baseBashOps: BashOperations = sandboxSocket
-    ? createRemoteSandboxBashOperations({ socketPath: sandboxSocket, jobId, getSecrets })
-    : createLocalSandboxedBashOperations({ workspaceRoot: root, jobId, getSecrets })
+    ? createRemoteSandboxBashOperations({ socketPath: sandboxSocket, jobId, tz, getSecrets })
+    : createLocalSandboxedBashOperations({ workspaceRoot: root, jobId, tz, getSecrets })
 
   const gatedBashOps: BashOperations = {
     async exec(command, logicalCwd, execOpts) {

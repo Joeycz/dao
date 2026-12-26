@@ -74,17 +74,49 @@ export type McpServerEntry = {
   updatedAt: number
 }
 
+export type ScheduleKind = 'cron' | 'once'
+export type ScheduleMisfirePolicy = 'run_once' | 'skip'
+export type ScheduleRunStatus =
+  | 'triggered'
+  | 'gate_skipped'
+  | 'skipped_overlap'
+  | 'missed'
+  | 'completed'
+  | 'failed'
+
+export type ScheduleRunEntry = {
+  id: number
+  scheduleId: string
+  scheduledFor: number
+  startedAt: number
+  finishedAt: number | null
+  trigger: 'scheduled' | 'manual'
+  status: ScheduleRunStatus
+  jobId: string | null
+  error: string | null
+}
+
 export type ScheduleEntry = {
   id: string
   name: string
+  kind: ScheduleKind
   cronExpr: string
+  runAt: number | null
+  timeZone: string | null
+  effectiveTimeZone: string
+  misfirePolicy: ScheduleMisfirePolicy
   gateCommand: string | null
   prompt: string
   enabled: boolean
+  consecutiveFailures: number
+  pausedReason: string | null
+  runningJobId: string | null
   lastRunAt: number | null
   lastStatus: string | null
   lastGateSkipped: boolean
   nextRunAt: number | null
+  nextRuns: number[]
+  recentRuns: ScheduleRunEntry[]
   updatedAt: number
 }
 
@@ -232,6 +264,7 @@ export type JobsPage = {
   model: string
   baseUrl: string
   api: ProviderApi
+  userTimeZone?: string | null
   configured: boolean
   providerLocked: boolean
   executionMode: ExecutionMode
@@ -362,6 +395,8 @@ export type NotificationCategory =
   | 'browser.takeover'
   | 'browser.blind_input'
   | 'schedule.triggered'
+  | 'schedule.failed'
+  | 'schedule.missed'
   | 'device.grant_expiring'
   | 'security.alert'
 

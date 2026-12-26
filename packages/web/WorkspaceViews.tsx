@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import {
-  Archive, Brain, Clock, Play, Plug, Plus, RefreshCw, ShieldAlert, Trash2,
+  Archive, Brain, Clock, Pause, Play, Plug, Plus, RefreshCw, ShieldAlert, Trash2,
 } from 'lucide-react'
 import type {
-  AccessLevel, CompactionRecord, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ScheduleEntry, SecretEntry,
+  AccessLevel, CompactionRecord, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ScheduleEntry, ScheduleKind, ScheduleMisfirePolicy, SecretEntry,
 } from '../shared/protocol.ts'
 import type { Post } from './client.ts'
 
@@ -272,13 +272,40 @@ export function ConnectorsView({ post, listVaultAndMcp }: {
   </div>
 }
 
+function formatShortLocal(ts: number | null | undefined): string {
+  if (!ts) return '—'
+  return new Date(ts).toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
+const RUN_STATUS_LABELS: Record<string, string> = {
+  completed: '已完成',
+  failed: '执行失败',
+  triggered: '执行中',
+  gate_skipped: '无变化（已跳过）',
+  skipped_overlap: '上轮未结束（已跳过）',
+  missed: '已跳过过期计划',
+  unconfigured: '未配置模型',
+}
+
 export function SchedulesView({ post, listSchedules }: {
   post: Post
   listSchedules: () => Promise<ScheduleEntry[]>
 }) {
   const [schedules, setSchedules] = useState<ScheduleEntry[]>([])
   const [name, setName] = useState('')
-  const [cronExpr, setCronExpr] = useState('0 9 * * 1-5')
+  const [kind, setKind] = useState<ScheduleKind>('cron')
+  const [preset, setPreset] = useState<'daily' | 'weekdays' | 'weekly' | 'custom'>('daily')
+  const [timeStr, setTimeStr] = useState('09:00')
+  const [weekday, setWeekday] = useState('1')
+  const [cronExpr, setCronExpr] = useState('0 9 * * *')
+  const [runAtLocal, setRunAtLocal] = useState('')
+  const [misfirePolicy, setMisfirePolicy] = useState<ScheduleMisfirePolicy>('run_once')
   const [gateCommand, setGateCommand] = useState('')
   const [prompt, setPrompt] = useState('')
 
@@ -288,61 +315,191 @@ export function SchedulesView({ post, listSchedules }: {
 
   useEffect(() => { void load() }, [])
 
+  function buildCronFromPreset(nextPreset: 'daily' | 'weekdays' | 'weekly' | 'custom', nextTime: string, nextWeekday: string): string {
+    if (nextPreset === 'custom') return cronExpr
+    const [hRaw, mRaw] = nextTime.split(':')
+    const h = Math.max(0, Math.min(23, Number(hRaw) || 0))
+    const m = Math.max(0, Math.min(59, Number(mRaw) || 0))
+    if (nextPreset === 'daily') return `${m} ${h} * * *`
+    if (nextPreset === 'weekdays') return `${m} ${h} * * 1-5`
+    return `${m} ${h} * * ${nextWeekday}`
+  }
+
   async function handleSave(e: React.FormEvent) {
     e.preventDefault()
-    if (!name.trim() || !cronExpr.trim() || !prompt.trim()) return
-    const res = await post('/schedules', {
-      name: name.trim(),
-      cronExpr: cronExpr.trim(),
-      gateCommand: gateCommand.trim() || null,
-      prompt: prompt.trim(),
-    })
+    if (!name.trim() || !prompt.trim()) return
+    const payload = kind === 'once'
+      ? {
+          name: name.trim(),
+          kind: 'once' as const,
+          runAt: runAtLocal.replace('T', ' '),
+          misfirePolicy,
+          gateCommand: gateCommand.trim() || null,
+          prompt: prompt.trim(),
+        }
+      : {
+          name: name.trim(),
+          kind: 'cron' as const,
+          cronExpr: buildCronFromPreset(preset, timeStr, weekday).trim(),
+          misfirePolicy,
+          gateCommand: gateCommand.trim() || null,
+          prompt: prompt.trim(),
+        }
+    if (kind === 'once' && !runAtLocal.trim()) return
+    const res = await post('/schedules', payload)
     if (res.status === 'ok') {
       setName('')
+      setRunAtLocal('')
       setGateCommand('')
       setPrompt('')
       await load()
     }
   }
 
+  async function handleToggle(sc: ScheduleEntry) {
+    await post(`/schedules/${encodeURIComponent(sc.id)}/toggle`, { enabled: !sc.enabled })
+    await load()
+  }
+
   return <div className="workspace-page">
     <div className="workspace-head">
       <div>
-        <h2><Clock size={20} style={{ verticalAlign: -3, marginRight: 7 }} />定时巡检（Cron + Cheap Gate）</h2>
-        <p>支持标准 5 段 Cron；填写「Cheap Gate 确定性检测命令」后，命令返回 0 且无输出时 0 Token 直接跳过，仅在命中变化时唤醒模型。</p>
+        <h2><Clock size={20} style={{ verticalAlign: -3, marginRight: 7 }} />定时任务</h2>
+        <p>集中查看与管理所有定时任务（也支持在对话里直接让 Dao 创建）；未按时发出的任务会在恢复后自动补发一次，连续失败则暂停并主动通知。</p>
       </div>
+      <button type="button" className="mini" onClick={() => void load()} title="刷新列表"><RefreshCw size={13} />刷新</button>
     </div>
 
     <div className="workspace-grid">
       <section className="card">
-        <h3>已配置定时任务 ({schedules.length})</h3>
-        <ul className="device-list" style={{ maxHeight: 360 }}>
-          {schedules.length === 0 && <li><small>暂无定时巡检任务。</small></li>}
-          {schedules.map(sc => <li key={sc.id}>
-            <div>
-              <strong>{sc.name} · <code>{sc.cronExpr}</code></strong>
-              <small>
-                {sc.lastStatus === 'gate_skipped' ? '上次跳过（0 Token）' : sc.lastStatus ? `上次：${sc.lastStatus}` : '尚未运行'}
-                {sc.gateCommand ? ` · Gate: ${sc.gateCommand.slice(0, 48)}` : ''}
-              </small>
-            </div>
-            <div style={{ display: 'flex', gap: 4 }}>
-              <button type="button" className="mini" onClick={async () => { await post(`/schedules/${encodeURIComponent(sc.id)}/run`); await load() }} title="立即试跑"><Play size={12} /></button>
-              <button type="button" className="mini danger" onClick={async () => { await post(`/schedules/${encodeURIComponent(sc.id)}/delete`); await load() }} title="删除"><Trash2 size={12} /></button>
-            </div>
-          </li>)}
+        <h3>定时任务列表 ({schedules.length})</h3>
+        <ul className="device-list" style={{ maxHeight: 440 }}>
+          {schedules.length === 0 && <li><small>暂无定时任务，可在右侧新建，或在对话中直接吩咐 Dao 创建。</small></li>}
+          {schedules.map(sc => {
+            const statusText = sc.lastStatus ? (RUN_STATUS_LABELS[sc.lastStatus] ?? sc.lastStatus) : '尚未运行'
+            const nextText = sc.enabled && sc.nextRunAt
+              ? `下次：${formatShortLocal(sc.nextRunAt)}`
+              : sc.pausedReason
+                ? '已自动暂停'
+                : sc.kind === 'once' && sc.lastRunAt
+                  ? '已执行'
+                  : '已暂停'
+            return <li key={sc.id} style={{ alignItems: 'flex-start' }}>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <strong>
+                  {sc.name}
+                  {' '}
+                  <code style={{ fontWeight: 400 }}>{sc.kind === 'once' ? '单次' : sc.cronExpr}</code>
+                </strong>
+                <small style={{ display: 'block', marginTop: 2 }}>
+                  {nextText} · 上次：{statusText}
+                  {sc.lastRunAt ? `（${formatShortLocal(sc.lastRunAt)}）` : ''}
+                </small>
+                {sc.pausedReason && (
+                  <small style={{ display: 'block', marginTop: 3, color: 'var(--danger, #b54708)' }}>
+                    {sc.pausedReason}
+                  </small>
+                )}
+                <small style={{ display: 'block', marginTop: 3, opacity: 0.8 }}>
+                  {sc.prompt.slice(0, 120)}{sc.prompt.length > 120 ? '…' : ''}
+                </small>
+              </div>
+              <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="mini"
+                  onClick={() => void handleToggle(sc)}
+                  title={sc.enabled ? '暂停任务' : '恢复开启'}
+                >
+                  {sc.enabled ? <Pause size={12} /> : <Play size={12} />}
+                </button>
+                <button
+                  type="button"
+                  className="mini"
+                  onClick={async () => { await post(`/schedules/${encodeURIComponent(sc.id)}/run`, {}); await load() }}
+                  title="立即运行一次"
+                >
+                  运行
+                </button>
+                <button
+                  type="button"
+                  className="mini danger"
+                  onClick={async () => { await post(`/schedules/${encodeURIComponent(sc.id)}/delete`); await load() }}
+                  title="删除"
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            </li>
+          })}
         </ul>
       </section>
 
       <section className="card">
-        <h3>新增定时巡检</h3>
+        <h3>新建定时任务</h3>
         <form className="inline-form" style={{ borderTop: 0, paddingTop: 4 }} onSubmit={e => void handleSave(e)}>
           <div className="inline-grid">
-            <input required placeholder="任务名称（如 每日仓库巡检）" value={name} onChange={e => setName(e.target.value)} />
-            <input required placeholder="Cron（如 0 9 * * 1-5）" value={cronExpr} onChange={e => setCronExpr(e.target.value)} />
+            <input required placeholder="任务名称（如 每日早报整理）" value={name} onChange={e => setName(e.target.value)} />
+            <select value={kind} onChange={e => setKind(e.target.value as ScheduleKind)}>
+              <option value="cron">周期重复</option>
+              <option value="once">一次性定时</option>
+            </select>
           </div>
-          <input placeholder="Cheap Gate 命令（可选，如 git status --porcelain）" value={gateCommand} onChange={e => setGateCommand(e.target.value)} />
-          <textarea rows={3} required placeholder="触发后发送给 Dao 的任务指令…" value={prompt} onChange={e => setPrompt(e.target.value)} />
+
+          {kind === 'cron' ? (
+            <>
+              <div className="inline-grid">
+                <select value={preset} onChange={e => {
+                  const next = e.target.value as 'daily' | 'weekdays' | 'weekly' | 'custom'
+                  setPreset(next)
+                  if (next !== 'custom') setCronExpr(buildCronFromPreset(next, timeStr, weekday))
+                }}>
+                  <option value="daily">每天</option>
+                  <option value="weekdays">每个工作日（周一至周五）</option>
+                  <option value="weekly">每周指定一天</option>
+                  <option value="custom">自定义 Cron</option>
+                </select>
+                {preset === 'custom' ? (
+                  <input required placeholder="5 段 Cron（如 0 9 * * *）" value={cronExpr} onChange={e => setCronExpr(e.target.value)} />
+                ) : (
+                  <input type="time" required value={timeStr} onChange={e => {
+                    setTimeStr(e.target.value)
+                    setCronExpr(buildCronFromPreset(preset, e.target.value, weekday))
+                  }} />
+                )}
+              </div>
+              {preset === 'weekly' && (
+                <select value={weekday} onChange={e => {
+                  setWeekday(e.target.value)
+                  setCronExpr(buildCronFromPreset('weekly', timeStr, e.target.value))
+                }}>
+                  <option value="1">每周一</option>
+                  <option value="2">每周二</option>
+                  <option value="3">每周三</option>
+                  <option value="4">每周四</option>
+                  <option value="5">每周五</option>
+                  <option value="6">每周六</option>
+                  <option value="0">每周日</option>
+                </select>
+              )}
+            </>
+          ) : (
+            <input type="datetime-local" required value={runAtLocal} onChange={e => setRunAtLocal(e.target.value)} />
+          )}
+
+          <textarea rows={3} required placeholder="到时间后让 Dao 执行的具体内容…" value={prompt} onChange={e => setPrompt(e.target.value)} />
+
+          <details style={{ fontSize: 12, color: 'var(--muted)' }}>
+            <summary style={{ cursor: 'pointer', marginBottom: 6 }}>高级选项（可选）</summary>
+            <div style={{ display: 'grid', gap: 8, marginTop: 6 }}>
+              <select value={misfirePolicy} onChange={e => setMisfirePolicy(e.target.value as ScheduleMisfirePolicy)}>
+                <option value="run_once">错过后补发一次（默认）</option>
+                <option value="skip">超过 15 分钟跳过不补发</option>
+              </select>
+              <input placeholder="Cheap Gate 前置检测命令（可选，退出码 0 且无输出时跳过）" value={gateCommand} onChange={e => setGateCommand(e.target.value)} />
+            </div>
+          </details>
+
           <button type="submit" className="primary full-btn"><Plus size={14} />保存定时任务</button>
         </form>
       </section>

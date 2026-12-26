@@ -168,6 +168,20 @@ export function useServer() {
       }))
       setPhase('online')
 
+      // Silently report user's device IANA timezone to the server so scheduled tasks run in local time
+      // without requiring any manual timezone setting.
+      try {
+        const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone
+        if (localTz && localTz !== page.userTimeZone) {
+          void fetch('/api/settings/time-zone', {
+            method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json', 'Idempotency-Key': requestId() },
+            body: JSON.stringify({ timeZone: localTz }),
+            signal: AbortSignal.timeout(8_000),
+          }).catch(() => {})
+        }
+      } catch { /* ignore in environments without Intl timeZone */ }
+
       const bootParam = bootIdRef.current ? `&boot=${encodeURIComponent(bootIdRef.current)}` : ''
       events = new EventSource(`/api/events?after=${lastEventIdRef.current}${bootParam}`)
       heartbeat = window.setTimeout(reconnect, 15_000)

@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 5
+export const SCHEMA_VERSION = 6
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -306,6 +306,53 @@ function migrateToV5(db: DatabaseSync) {
   }
 }
 
+function migrateToV6(db: DatabaseSync) {
+  const schedCols = new Set(
+    (db.prepare('PRAGMA table_info(schedules)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!schedCols.has('kind')) {
+    db.exec("ALTER TABLE schedules ADD COLUMN kind TEXT NOT NULL DEFAULT 'cron';")
+  }
+  if (!schedCols.has('run_at')) {
+    db.exec('ALTER TABLE schedules ADD COLUMN run_at INTEGER;')
+  }
+  if (!schedCols.has('time_zone')) {
+    db.exec('ALTER TABLE schedules ADD COLUMN time_zone TEXT;')
+  }
+  if (!schedCols.has('misfire_policy')) {
+    db.exec("ALTER TABLE schedules ADD COLUMN misfire_policy TEXT NOT NULL DEFAULT 'run_once';")
+  }
+  if (!schedCols.has('consecutive_failures')) {
+    db.exec('ALTER TABLE schedules ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;')
+  }
+  if (!schedCols.has('paused_reason')) {
+    db.exec('ALTER TABLE schedules ADD COLUMN paused_reason TEXT;')
+  }
+  if (!schedCols.has('running_job_id')) {
+    db.exec('ALTER TABLE schedules ADD COLUMN running_job_id TEXT;')
+  }
+  if (!schedCols.has('last_scheduled_for')) {
+    db.exec('ALTER TABLE schedules ADD COLUMN last_scheduled_for INTEGER;')
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schedule_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+      scheduled_for INTEGER NOT NULL,
+      started_at INTEGER NOT NULL,
+      finished_at INTEGER,
+      trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
+      status TEXT NOT NULL,
+      job_id TEXT,
+      error TEXT,
+      UNIQUE(schedule_id, scheduled_for)
+    );
+    CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched ON schedule_runs(schedule_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_schedule_runs_job ON schedule_runs(job_id);
+  `)
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -329,6 +376,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 3) migrateToV3(db)
       if (currentVersion < 4) migrateToV4(db)
       if (currentVersion < 5) migrateToV5(db)
+      if (currentVersion < 6) migrateToV6(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

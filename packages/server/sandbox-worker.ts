@@ -8,8 +8,15 @@ import { scrubSecrets } from './memory.ts'
 
 const DEFAULT_PATH = '/home/node/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 const MAX_CMD_TIMEOUT_MS = 600_000
+const SAFE_TZ_RE = /^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+)*$/
 
-export function buildCleanBashEnv(workspaceRoot: string, jobId: string): NodeJS.ProcessEnv {
+function sanitizeTz(tz: string | null | undefined): string | undefined {
+  if (typeof tz !== 'string') return undefined
+  const clean = tz.trim()
+  return clean.length > 0 && clean.length <= 64 && SAFE_TZ_RE.test(clean) ? clean : undefined
+}
+
+export function buildCleanBashEnv(workspaceRoot: string, jobId: string, tz?: string): NodeJS.ProcessEnv {
   const homeDir = process.env.DAO_SANDBOX_HOME ? resolve(process.env.DAO_SANDBOX_HOME) : workspaceRoot
   const localBin = resolve(homeDir, '.local', 'bin')
   const tmpDir = resolve(workspaceRoot, '.dao-tmp')
@@ -18,6 +25,7 @@ export function buildCleanBashEnv(workspaceRoot: string, jobId: string): NodeJS.
   mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
   // Strictly construct minimal allowlisted environment; never inherit host secrets or DAO_* keys.
   const basePath = process.env.PATH || DEFAULT_PATH
+  const safeTz = sanitizeTz(tz)
   return {
     PATH: basePath.includes(localBin) ? basePath : `${localBin}:${basePath}`,
     HOME: homeDir,
@@ -27,6 +35,7 @@ export function buildCleanBashEnv(workspaceRoot: string, jobId: string): NodeJS.
     PYTHONUSERBASE: resolve(homeDir, '.local'),
     LANG: process.env.LANG || 'C.UTF-8',
     LC_ALL: process.env.LC_ALL || 'C.UTF-8',
+    ...(safeTz ? { TZ: safeTz } : {}),
     TERM: 'dumb',
     NO_COLOR: '1',
     DAO_AGENT_RUN: jobId,
@@ -48,12 +57,13 @@ export function runLocalShellCommand(input: {
   command: string
   workspaceRoot: string
   jobId: string
+  tz?: string
   timeoutMs?: number
   signal?: AbortSignal
   onData: (chunk: Buffer) => void
   scrub?: (text: string) => string
 }): Promise<{ exitCode: number | null }> {
-  const { command, workspaceRoot, jobId, signal, onData, scrub } = input
+  const { command, workspaceRoot, jobId, tz, signal, onData, scrub } = input
   const timeoutMs = Math.min(MAX_CMD_TIMEOUT_MS, Math.max(1000, input.timeoutMs ?? 120_000))
   mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 })
 
@@ -63,7 +73,7 @@ export function runLocalShellCommand(input: {
     }
     const child = spawn('/bin/bash', ['-lc', command], {
       cwd: workspaceRoot,
-      env: buildCleanBashEnv(workspaceRoot, jobId),
+      env: buildCleanBashEnv(workspaceRoot, jobId, tz),
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -121,6 +131,7 @@ export function runLocalShellCommand(input: {
 export function createLocalSandboxedBashOperations(options: {
   workspaceRoot: string
   jobId: string
+  tz?: string
   getSecrets?: () => string[]
 }): BashOperations {
   return {
@@ -129,6 +140,7 @@ export function createLocalSandboxedBashOperations(options: {
         command,
         workspaceRoot: options.workspaceRoot,
         jobId: options.jobId,
+        tz: options.tz,
         timeoutMs: execOpts.timeout ? execOpts.timeout * 1000 : undefined,
         signal: execOpts.signal,
         onData: execOpts.onData,
@@ -141,6 +153,7 @@ export function createLocalSandboxedBashOperations(options: {
 export function createRemoteSandboxBashOperations(options: {
   socketPath: string
   jobId: string
+  tz?: string
   getSecrets?: () => string[]
 }): BashOperations {
   return {
@@ -167,9 +180,11 @@ export function createRemoteSandboxBashOperations(options: {
         execOpts.signal?.addEventListener('abort', onAbort, { once: true })
 
         socket.on('connect', () => {
+          const safeTz = sanitizeTz(options.tz)
           const req = JSON.stringify({
             command,
             jobId: options.jobId,
+            ...(safeTz ? { tz: safeTz } : {}),
             timeoutMs: execOpts.timeout ? execOpts.timeout * 1000 : 120_000,
           })
           socket.write(req + '\n')
@@ -267,7 +282,7 @@ export async function startSandboxWorker(options: {
       const line = raw.slice(0, nl).trim()
       void (async () => {
         try {
-          const req = JSON.parse(line) as { type?: string; command?: string; jobId?: string; timeoutMs?: number }
+          const req = JSON.parse(line) as { type?: string; command?: string; jobId?: string; tz?: string; timeoutMs?: number }
           if (req.type === 'ping') {
             if (!socket.destroyed) {
               socket.end(JSON.stringify({ type: 'pong', workspace: workspaceRoot, pid: process.pid }) + '\n')
@@ -282,6 +297,7 @@ export async function startSandboxWorker(options: {
             command: req.command,
             workspaceRoot,
             jobId: typeof req.jobId === 'string' ? req.jobId : 'sandbox',
+            tz: sanitizeTz(req.tz),
             timeoutMs: typeof req.timeoutMs === 'number' ? req.timeoutMs : 120_000,
             signal: controller.signal,
             onData(buf) {

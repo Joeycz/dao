@@ -14,6 +14,7 @@ import {
 import { Type } from 'typebox'
 import type { ExecutionMode, ProviderApi, ProviderRole } from '../../shared/protocol.ts'
 import type { OrgPolicy } from '../config.ts'
+import { formatLocalClock } from '../cron-tz.ts'
 import type { LlmProxy } from '../llm-proxy.ts'
 import { scrubSecrets, type MemoryStore } from '../memory.ts'
 import type { ResolvedProvider } from '../provider.ts'
@@ -45,6 +46,7 @@ export interface PiAdapterConfig {
   getProvider?: () => { id?: string; apiKey: string; baseUrl: string; model: string; api?: ProviderApi; executionMode?: ExecutionMode }
   resolveProviders?: (role: ProviderRole, overrideId?: string, opts?: { allowFailover?: boolean; restrictToPrivate?: boolean }) => ResolvedProvider[]
   getExecutionMode?: () => ExecutionMode
+  getTimeZone?: () => string | null
   getAllSecrets?: () => string[]
   extraTools?: (ctx: PiExtraToolContext) => ToolDefinition[] | Promise<ToolDefinition[]>
   compactThresholdBytes?: number
@@ -55,18 +57,22 @@ export interface PiAdapterConfig {
 }
 
 // No local Pi extensions, instructions, MCP configuration or prompt templates.
-function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false, hasBrowser = false): ResourceLoader {
+function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false, hasBrowser = false, hasScheduler = false, localTimeLabel?: string): ResourceLoader {
   const runtime = createExtensionRuntime()
+  const timePrefix = localTimeLabel ? `当前本地时间：${localTimeLabel}。` : ''
   const browserGuide = hasBrowser
     ? '你已接入云端远程浏览器（browser_open / snapshot / click / fill / press / scroll / wait / tabs / extract / screenshot / browser_request_secret_input / browser_request_takeover）。浏览网页请先 browser_open 再 browser_snapshot 获取 @eN 元素引用操作；遇到登录账号密码/短信验证码时严禁让用户在聊天框发密码，必须调用 browser_request_secret_input 弹出隐私盲填框（输入内容绝不进入上下文）；遇到扫码登录、滑块验证码或复杂人工校验时调用 browser_request_takeover 让用户直接接管远程浏览器。'
     : ''
+  const scheduleGuide = hasScheduler
+    ? '你已接入定时任务工具（schedule_list / schedule_upsert / schedule_toggle / schedule_delete），当用户要求定时或预约执行某项任务时，可直接按用户本地时间创建周期或一次性定时任务并告知可在「定时任务」页面查看管理；除非用户主动询问或指定其他时区，无需刻意强调时区概念。'
+    : ''
   const systemPrompt = isSubRun
-    ? '你是道（Dao）派生的子任务研究代理（独立临时上下文）。请高效检索、分析并返回结构化精简结论（不超过 800 字），避免冗余过程输出。'
-    : `你是道（Dao），用户的自部署个人与企业自主助理。默认中文回复。${
+    ? `${timePrefix}你是道（Dao）派生的子任务研究代理（独立临时上下文）。请高效检索、分析并返回结构化精简结论（不超过 800 字），避免冗余过程输出。`
+    : `${timePrefix}你是道（Dao），用户的自部署个人与企业自主助理。默认中文回复。${
       mode === 'autonomous'
         ? '你在工作区 /workspace 与隔离开发沙箱内拥有充分自主执行权限，可直接使用 ls、find、grep、read、write、edit、deliver_file、bash（可自由安装用户态依赖、编译、测试、运行脚本）、memory_*、web_search/web_fetch 与 sub_run 完成任务；仅涉及不可逆高危/资金/越权操作时才需用户审批。生成正式报告或文档后可调用 deliver_file 交付给用户预览下载。'
         : '你可以在工作区 /workspace 内自由使用 ls、find、grep、read、memory_* 与 sub_run；文件修改和 bash 命令需经用户审批后执行。生成正式文档后可调用 deliver_file 交付。'
-    }${browserGuide}遇到值得跨轮次记住的用户偏好、项目约定或关键决策时，主动使用 memory_save 持久化。尊重用户的拒绝决定，如实报告执行结果。`
+    }${browserGuide}${scheduleGuide}遇到值得跨轮次记住的用户偏好、项目约定或关键决策时，主动使用 memory_save 持久化。尊重用户的拒绝决定，如实报告执行结果。`
   return {
     getExtensions: () => ({ runtime, extensions: [], errors: [] }),
     getSkills: () => ({ skills: [], diagnostics: [] }),
@@ -207,6 +213,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         })
         let outputText = ''
         try {
+          const activeTz = config.getTimeZone?.() ?? undefined
           const subTools: ToolDefinition[] = [
             ...createWorkspaceTools({
               root: options.workspaceRoot,
@@ -214,6 +221,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               jobId: options.jobId,
               mode: options.mode,
               sandboxSocket: config.sandboxSocket,
+              tz: activeTz,
               hooks: options.hooks,
               orgPolicy: config.orgPolicy,
               getSecrets: () => collectSecrets([candidate.apiKey]),
@@ -230,7 +238,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
             model: await configure(subRuntime, runtimeCfg),
             sessionManager: SessionManager.inMemory(WORKSPACE_CWD),
             settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false } }),
-            resourceLoader: resources([], options.mode, true),
+            resourceLoader: resources([], options.mode, true, false, false, formatLocalClock(Date.now(), activeTz)),
             customTools: subTools,
             tools: subToolNames,
           })
@@ -335,6 +343,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       rmSync(pending, { force: true })
       if (existsSync(main)) copyFileSync(main, pending)
       const getSecrets = () => collectSecrets([candidate.apiKey])
+      const activeTz = config.getTimeZone?.() ?? undefined
       const customTools: ToolDefinition[] = [
         ...createWorkspaceTools({
           root: workspaceRoot,
@@ -342,6 +351,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           jobId: input.jobId,
           mode,
           sandboxSocket: config.sandboxSocket,
+          tz: activeTz,
           hooks,
           orgPolicy: config.orgPolicy,
           getSecrets,
@@ -363,6 +373,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       }
       const tools = customTools.map(tool => tool.name)
       const hasBrowser = tools.includes('browser_open')
+      const hasScheduler = tools.includes('schedule_upsert')
       const appendPrompt = config.memory?.buildPromptAppendix() ?? []
 
       const { session } = await createAgentSession({
@@ -372,7 +383,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         model: await configure(modelRuntime, runtimeModelCfg),
         sessionManager: SessionManager.open(pending, dir, WORKSPACE_CWD),
         settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false } }),
-        resourceLoader: resources(appendPrompt, mode, false, hasBrowser),
+        resourceLoader: resources(appendPrompt, mode, false, hasBrowser, hasScheduler, formatLocalClock(Date.now(), activeTz)),
         customTools,
         tools,
       })
