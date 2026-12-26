@@ -290,3 +290,44 @@ test('Pre-Compaction Memory Flush archives large main.jsonl, scrubs secrets, and
   // Flushed core memory is injected into the new turn's prompt context.
   assert.match(requests.at(-1)!.body, /项目代号青松/)
 })
+
+test('PiAdapter routes pre-tool narration directly into thinking without flashing into visible output', async t => {
+  const { adapter, hooks, workspace } = await setup(t, (res, index) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    const send = (delta: object, finish_reason: string | null = null) => {
+      res.write(`data: ${JSON.stringify({ id: `m-${index}`, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason }] })}\n\n`)
+    }
+    if (index === 0) {
+      send({ role: 'assistant', reasoning_content: 'Step 1 internal thought.' })
+      send({ content: '我先查看一下工作区目录结构。' })
+      send({
+        tool_calls: [{ index: 0, id: 'call-ls', type: 'function', function: { name: 'ls', arguments: '{}' } }],
+      })
+      send({}, 'tool_calls')
+    } else {
+      send({ role: 'assistant', reasoning_content: 'Step 2 ready to summarize.' })
+      send({ content: '最终结论：' })
+      send({ content: '目录已检查完毕。' })
+      send({}, 'stop')
+    }
+    res.end('data: [DONE]\n\n')
+  })
+  writeFileSync(join(workspace, 'demo.txt'), 'ok')
+
+  const visibleChunks: string[] = []
+  const thinkingChunks: string[] = []
+  let promoteCalls = 0
+  await adapter.run({ jobId: 'j-no-flash', prompt: '检查目录' }, {
+    ...hooks,
+    onText: d => visibleChunks.push(d),
+    onThinking: d => thinkingChunks.push(d),
+    onPromoteOutputToThinking: () => { promoteCalls++ },
+  })
+
+  assert.equal(promoteCalls, 0, 'pre-tool narration must never flash into output and require promote/wipe')
+  assert.deepEqual(visibleChunks, ['最终结论：', '目录已检查完毕。'])
+  const allThinking = thinkingChunks.join('')
+  assert.match(allThinking, /Step 1 internal thought\./)
+  assert.match(allThinking, /我先查看一下工作区目录结构。/)
+  assert.match(allThinking, /Step 2 ready to summarize\./)
+})

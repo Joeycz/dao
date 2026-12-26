@@ -426,17 +426,35 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       })
       const toolSummaries = new Map<string, string>()
       const beforeMsgCount = session.state.messages.length
+      let pendingTextChunks: string[] = []
       let textInCurrentMsg = ''
       let hasToolCallInMsg = false
+      let msgTextFlushedToOutput = false
       let hasAnyThinking = false
+      let pendingThinkingSep = false
       let lastPromotedText = ''
-      const promoteNarrationToThinking = () => {
-        const trimmed = textInCurrentMsg.trim()
-        if (!trimmed) return
-        lastPromotedText = trimmed
+      const flushPendingAsThinking = () => {
+        if (pendingTextChunks.length === 0) return
+        const joined = pendingTextChunks.join('').trim()
+        pendingTextChunks = []
         textInCurrentMsg = ''
+        if (!joined) return
+        lastPromotedText = joined
+        if (hasAnyThinking) {
+          hooks.onThinking?.('\n\n')
+          pendingThinkingSep = false
+        }
         hasAnyThinking = true
-        hooks.onPromoteOutputToThinking?.()
+        hooks.onThinking?.(joined)
+      }
+      const flushPendingAsOutput = () => {
+        if (msgTextFlushedToOutput || hasToolCallInMsg) return
+        msgTextFlushedToOutput = true
+        const chunks = pendingTextChunks
+        pendingTextChunks = []
+        for (const chunk of chunks) {
+          hooks.onText(chunk)
+        }
       }
       try {
         signal.throwIfAborted()
@@ -444,33 +462,64 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           hooks.onActivity()
           if (event.type === 'message_start' && !signal.aborted) {
             if (event.message.role === 'assistant') {
+              pendingTextChunks = []
               textInCurrentMsg = ''
               hasToolCallInMsg = false
+              msgTextFlushedToOutput = false
             }
           } else if (event.type === 'message_update' && !signal.aborted) {
             const ev = event.assistantMessageEvent
             if (ev.type === 'thinking_start') {
-              if (hasAnyThinking) hooks.onThinking?.('\n\n')
+              if (hasAnyThinking) pendingThinkingSep = true
             } else if (ev.type === 'thinking_delta' && ev.delta) {
               onTextEmitted()
+              if (pendingThinkingSep) {
+                hooks.onThinking?.('\n\n')
+                pendingThinkingSep = false
+              }
               hasAnyThinking = true
               hooks.onThinking?.(ev.delta)
             } else if (ev.type === 'toolcall_start') {
               hasToolCallInMsg = true
-              promoteNarrationToThinking()
+              flushPendingAsThinking()
             } else if (ev.type === 'text_delta' && ev.delta) {
               if (hasToolCallInMsg) {
+                if (pendingThinkingSep) {
+                  hooks.onThinking?.('\n\n')
+                  pendingThinkingSep = false
+                }
                 hasAnyThinking = true
                 hooks.onThinking?.(ev.delta)
               } else {
+                // Hold text chunks until message completion confirms no tool call follows,
+                // preventing intermediate process narration from flashing in the main reply and vanishing.
                 onTextEmitted()
                 textInCurrentMsg += ev.delta
-                hooks.onText(ev.delta)
+                pendingTextChunks.push(ev.delta)
+              }
+            } else if (ev.type === 'done') {
+              if (ev.reason === 'toolUse') {
+                hasToolCallInMsg = true
+                flushPendingAsThinking()
+              } else {
+                flushPendingAsOutput()
+              }
+            } else if (ev.type === 'error') {
+              pendingTextChunks = []
+            }
+          } else if (event.type === 'message_end' && !signal.aborted) {
+            if (event.message.role === 'assistant') {
+              const stopReason = 'stopReason' in event.message ? event.message.stopReason : undefined
+              if (stopReason === 'toolUse' || hasToolCallInMsg) {
+                hasToolCallInMsg = true
+                flushPendingAsThinking()
+              } else if (stopReason === 'stop' || stopReason === 'length') {
+                flushPendingAsOutput()
               }
             }
           } else if (event.type === 'tool_execution_start' && !signal.aborted) {
             hasToolCallInMsg = true
-            promoteNarrationToThinking()
+            flushPendingAsThinking()
             const summary = formatToolSummary(event.toolName, event.args)
             toolSummaries.set(event.toolCallId, summary)
             hooks.onToolEvent?.({
