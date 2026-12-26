@@ -1,6 +1,6 @@
 import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
-  Archive, ArrowDown, Check, CircleStop, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, ShieldQuestion, X,
+  Archive, ArrowDown, Check, ChevronDown, ChevronRight, CircleStop, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, ShieldQuestion, X,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -316,6 +316,37 @@ function DeliverableCard({ item, getArtifact }: { item: JobMediaArtifact; getArt
   </div>
 }
 
+function ThinkingPanel({ thinking, active }: { thinking: string; active: boolean }) {
+  const [expanded, setExpanded] = useState(false)
+  const paragraphs = thinking
+    .split(/\n{2,}/)
+    .map(p => p.trim())
+    .filter(Boolean)
+  if (paragraphs.length === 0) return null
+  const latestLine = (paragraphs.at(-1) ?? '').replace(/\s+/g, ' ').trim()
+  const preview = latestLine.length > 52 ? `${latestLine.slice(0, 52)}…` : latestLine
+
+  return <div className={`thinking-panel ${expanded ? 'open' : ''}`}>
+    <button
+      type="button"
+      className="thinking-toggle"
+      aria-expanded={expanded}
+      onClick={() => setExpanded(v => !v)}
+    >
+      {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+      <span className="thinking-label">
+        {active ? '思考与执行过程' : `思考过程（${paragraphs.length} 步）`}
+      </span>
+      {!expanded && preview && <span className="thinking-preview">{preview}</span>}
+    </button>
+    {expanded && (
+      <div className="thinking-body">
+        {paragraphs.map((p, idx) => <p key={idx}>{p}</p>)}
+      </div>
+    )}
+  </div>
+}
+
 const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard }: {
   job: Job
   activities: ToolActivity[]
@@ -360,6 +391,7 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
       <span className={job.status}>{statusText}</span>
       {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
     </div>
+    {job.thinking && <ThinkingPanel thinking={job.thinking} active={active} />}
     {job.output && <Reply text={job.output} />}
     {showBrowserCard && <div className="browser-card-grid">
       <BrowserPreviewCard

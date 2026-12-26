@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 6
+export const SCHEMA_VERSION = 7
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -353,6 +353,15 @@ function migrateToV6(db: DatabaseSync) {
   `)
 }
 
+function migrateToV7(db: DatabaseSync) {
+  const jobCols = new Set(
+    (db.prepare('PRAGMA table_info(jobs)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!jobCols.has('thinking')) {
+    db.exec("ALTER TABLE jobs ADD COLUMN thinking TEXT NOT NULL DEFAULT '';")
+  }
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -377,6 +386,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 4) migrateToV4(db)
       if (currentVersion < 5) migrateToV5(db)
       if (currentVersion < 6) migrateToV6(db)
+      if (currentVersion < 7) migrateToV7(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

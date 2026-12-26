@@ -197,3 +197,58 @@ test('P1-05: SSE bootId mismatch forces resync, concurrent runIdempotentAsync de
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('Collapsible thinking: multi-step narration promotes into persisted job.thinking while keeping job.output clean', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dao-thinking-'))
+  const app = createApp(configuration({ DAO_HOME: home, DAO_LOCAL_CALLERS: '0', DEEPSEEK_API_KEY: 'sk-test-key' }), {
+    executor: {
+      id: 'mock',
+      displayName: 'Mock',
+      async run(_input, hooks) {
+        hooks.onThinking?.('先分析一下页面结构')
+        hooks.onText('让我先打开首页看看。')
+        hooks.onPromoteOutputToThinking?.()
+        hooks.onText('再点一下创作者中心。')
+        hooks.onPromoteOutputToThinking?.()
+        hooks.onText('## 最终诊断报告\n\n账号定位清晰，建议保持每日更新。')
+      },
+    },
+  })
+  try {
+    const host = '127.0.0.1:5370'
+    const pair = await app.inject({
+      method: 'POST',
+      url: '/api/pair',
+      headers: { host, 'x-dao-client': 'test', 'idempotency-key': randomUUID() },
+      payload: { token: app.dao.auth.bootstrapCode!, mode: 'bearer' },
+    })
+    const authHdr = { host, authorization: `Bearer ${pair.json().accessToken}`, 'x-dao-client': 'test' }
+    app.dao.timeline.start()
+
+    await app.inject({
+      method: 'POST',
+      url: '/api/jobs',
+      headers: { ...authHdr, 'idempotency-key': randomUUID() },
+      payload: { prompt: '诊断账号' },
+    })
+
+    let doneJob: { status: string; output: string; thinking?: string } | undefined
+    for (let i = 0; i < 40; i++) {
+      const page = (await app.inject({ method: 'GET', url: '/api/jobs', headers: authHdr })).json()
+      if (page.jobs[0]?.status === 'completed') {
+        doneJob = page.jobs[0]
+        break
+      }
+      await new Promise(r => setTimeout(r, 25))
+    }
+    assert.ok(doneJob)
+    assert.equal(doneJob!.output, '## 最终诊断报告\n\n账号定位清晰，建议保持每日更新。')
+    assert.match(doneJob!.thinking ?? '', /先分析一下页面结构/)
+    assert.match(doneJob!.thinking ?? '', /让我先打开首页看看/)
+    assert.match(doneJob!.thinking ?? '', /再点一下创作者中心/)
+    assert.doesNotMatch(doneJob!.output, /让我先打开首页看看|再点一下创作者中心/)
+  } finally {
+    await app.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})

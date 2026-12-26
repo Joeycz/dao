@@ -14,6 +14,8 @@ export interface ActionRequest {
 export interface ExecutorHooks {
   signal: AbortSignal
   onText: (delta: string) => void
+  onThinking?: (delta: string) => void
+  onPromoteOutputToThinking?: () => void
   onOutputReset?: () => void
   onActivity: () => void
   onToolEvent?: (activity: ToolActivity) => void

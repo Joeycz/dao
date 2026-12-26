@@ -72,7 +72,7 @@ function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false
       mode === 'autonomous'
         ? '你在工作区 /workspace 与隔离开发沙箱内拥有充分自主执行权限，可直接使用 ls、find、grep、read、write、edit、deliver_file、bash（可自由安装用户态依赖、编译、测试、运行脚本）、memory_*、web_search/web_fetch 与 sub_run 完成任务；仅涉及不可逆高危/资金/越权操作时才需用户审批。生成正式报告或文档后可调用 deliver_file 交付给用户预览下载。'
         : '你可以在工作区 /workspace 内自由使用 ls、find、grep、read、memory_* 与 sub_run；文件修改和 bash 命令需经用户审批后执行。生成正式文档后可调用 deliver_file 交付。'
-    }${browserGuide}${scheduleGuide}遇到值得跨轮次记住的用户偏好、项目约定或关键决策时，主动使用 memory_save 持久化。尊重用户的拒绝决定，如实报告执行结果。`
+    }${browserGuide}${scheduleGuide}执行多步骤工具调用期间保持简洁，无需逐句播报中间过程；所有步骤完成后直接给出结构清晰、排版整洁的中文最终结论。遇到值得跨轮次记住的用户偏好、项目约定或关键决策时，主动使用 memory_save 持久化。尊重用户的拒绝决定，如实报告执行结果。`
   return {
     getExtensions: () => ({ runtime, extensions: [], errors: [] }),
     getSkills: () => ({ skills: [], diagnostics: [] }),
@@ -411,14 +411,51 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       })
       const toolSummaries = new Map<string, string>()
       const beforeMsgCount = session.state.messages.length
+      let textInCurrentMsg = ''
+      let hasToolCallInMsg = false
+      let hasAnyThinking = false
+      let lastPromotedText = ''
+      const promoteNarrationToThinking = () => {
+        const trimmed = textInCurrentMsg.trim()
+        if (!trimmed) return
+        lastPromotedText = trimmed
+        textInCurrentMsg = ''
+        hasAnyThinking = true
+        hooks.onPromoteOutputToThinking?.()
+      }
       try {
         signal.throwIfAborted()
         session.subscribe(event => {
           hooks.onActivity()
-          if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta' && !signal.aborted) {
-            onTextEmitted()
-            hooks.onText(event.assistantMessageEvent.delta)
+          if (event.type === 'message_start' && !signal.aborted) {
+            if (event.message.role === 'assistant') {
+              textInCurrentMsg = ''
+              hasToolCallInMsg = false
+            }
+          } else if (event.type === 'message_update' && !signal.aborted) {
+            const ev = event.assistantMessageEvent
+            if (ev.type === 'thinking_start') {
+              if (hasAnyThinking) hooks.onThinking?.('\n\n')
+            } else if (ev.type === 'thinking_delta' && ev.delta) {
+              onTextEmitted()
+              hasAnyThinking = true
+              hooks.onThinking?.(ev.delta)
+            } else if (ev.type === 'toolcall_start') {
+              hasToolCallInMsg = true
+              promoteNarrationToThinking()
+            } else if (ev.type === 'text_delta' && ev.delta) {
+              if (hasToolCallInMsg) {
+                hasAnyThinking = true
+                hooks.onThinking?.(ev.delta)
+              } else {
+                onTextEmitted()
+                textInCurrentMsg += ev.delta
+                hooks.onText(ev.delta)
+              }
+            }
           } else if (event.type === 'tool_execution_start' && !signal.aborted) {
+            hasToolCallInMsg = true
+            promoteNarrationToThinking()
             const summary = formatToolSummary(event.toolName, event.args)
             toolSummaries.set(event.toolCallId, summary)
             hooks.onToolEvent?.({
@@ -441,6 +478,13 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         })
         await session.prompt(input.prompt, { expandPromptTemplates: false })
         signal.throwIfAborted()
+
+        // If the final assistant turn produced no visible text after folding earlier narration (e.g. ended right
+        // after a trailing tool call), restore the last substantive text so the reply bubble is never blank.
+        if (!textInCurrentMsg.trim() && lastPromotedText) {
+          onTextEmitted()
+          hooks.onText(lastPromotedText)
+        }
 
         const newMessages = session.state.messages.slice(beforeMsgCount)
         let inputTokens = 0

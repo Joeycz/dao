@@ -188,6 +188,7 @@ export type Job = {
   prompt: string
   status: JobStatus
   waitingReason?: WaitingReason | null
+  thinking?: string
   output: string
   error: string | null
   executor: string
@@ -416,6 +417,8 @@ export type StreamEventPayload =
   | { type: 'resync'; data: { lastEventId: number; bootId?: string } }
   | { type: 'job.created'; data: Job }
   | { type: 'job.delta'; data: { jobId: string; delta: string; updatedAt: number } }
+  | { type: 'job.thinking'; data: { jobId: string; delta: string; updatedAt: number } }
+  | { type: 'job.thinking.sync'; data: { jobId: string; thinking: string; output: string; updatedAt: number } }
   | { type: 'job.output.reset'; data: { jobId: string; updatedAt: number } }
   | { type: 'job.tool'; data: { jobId: string; activity: ToolActivity } }
   | { type: 'job.steered'; data: { jobId: string; note: string; at: number } }

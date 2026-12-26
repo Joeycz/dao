@@ -225,6 +225,40 @@ export function useServer() {
         })
       })
 
+      events.addEventListener('job.thinking', event => {
+        alive(event)
+        const { jobId, delta, updatedAt } = JSON.parse((event as MessageEvent).data) as {
+          jobId: string; delta: string; updatedAt: number
+        }
+        setState(current => {
+          if (!current) return current
+          const index = current.jobs.findIndex(item => item.id === jobId)
+          if (index < 0) return current
+          const target = current.jobs[index]!
+          return {
+            ...current,
+            jobs: current.jobs.with(index, { ...target, thinking: (target.thinking ?? '') + delta, updatedAt }),
+          }
+        })
+      })
+
+      events.addEventListener('job.thinking.sync', event => {
+        alive(event)
+        const { jobId, thinking, output, updatedAt } = JSON.parse((event as MessageEvent).data) as {
+          jobId: string; thinking: string; output: string; updatedAt: number
+        }
+        setState(current => {
+          if (!current) return current
+          const index = current.jobs.findIndex(item => item.id === jobId)
+          if (index < 0) return current
+          const target = current.jobs[index]!
+          return {
+            ...current,
+            jobs: current.jobs.with(index, { ...target, thinking, output, updatedAt }),
+          }
+        })
+      })
+
       events.addEventListener('job.output.reset', event => {
         alive(event)
         const { jobId, updatedAt } = JSON.parse((event as MessageEvent).data) as { jobId: string; updatedAt: number }
@@ -235,7 +269,7 @@ export function useServer() {
           const target = current.jobs[index]!
           return {
             ...current,
-            jobs: current.jobs.with(index, { ...target, output: '', updatedAt }),
+            jobs: current.jobs.with(index, { ...target, output: '', thinking: '', updatedAt }),
           }
         })
       })

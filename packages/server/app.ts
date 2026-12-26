@@ -307,7 +307,9 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     if (client.draining || client.stream.writableNeedDrain) {
       const prev = client.backlog.at(-1)
       if (
-        prev && prev.type === 'job.delta' && event.type === 'job.delta'
+        prev
+        && (prev.type === 'job.delta' || prev.type === 'job.thinking')
+        && prev.type === event.type
         && (prev.data as { jobId: string }).jobId === (event.data as { jobId: string }).jobId
       ) {
         const prevData = prev.data as { jobId: string; delta: string; updatedAt: number }
@@ -315,7 +317,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         // Clone rather than mutating prev in place so the shared timeline ring buffer is never corrupted for other clients.
         client.backlog[client.backlog.length - 1] = {
           id: event.id,
-          type: 'job.delta',
+          type: event.type,
           data: { jobId: prevData.jobId, delta: prevData.delta + nextData.delta, updatedAt: nextData.updatedAt },
         }
       } else {

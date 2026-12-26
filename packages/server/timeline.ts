@@ -44,6 +44,7 @@ interface JobRow {
   id: string
   prompt: string
   status: JobStatus
+  thinking?: string
   output: string
   error: string | null
   executor: string
@@ -132,8 +133,8 @@ export function createTimeline(options: {
   `)
   const selectJobById = db.prepare('SELECT * FROM jobs WHERE id = ?')
   const selectNextQueued = db.prepare("SELECT * FROM jobs WHERE status = 'queued' ORDER BY seq LIMIT 1")
-  const updateJobState = db.prepare('UPDATE jobs SET status = ?, output = ?, error = ?, updated_at = ? WHERE id = ?')
-  const updateJobOutput = db.prepare('UPDATE jobs SET output = ?, updated_at = ? WHERE id = ?')
+  const updateJobState = db.prepare('UPDATE jobs SET status = ?, output = ?, thinking = ?, error = ?, updated_at = ? WHERE id = ?')
+  const updateJobOutput = db.prepare('UPDATE jobs SET output = ?, thinking = ?, updated_at = ? WHERE id = ?')
   const selectApprovalsByJob = db.prepare('SELECT * FROM approvals WHERE job_id = ? ORDER BY created_at ASC')
   const selectImageArtifactsByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, created_at FROM artifacts WHERE job_id = ? AND mime_type LIKE 'image/%' AND kind != 'deliverable' ORDER BY created_at ASC")
   const selectDeliverablesByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, created_at FROM artifacts WHERE job_id = ? AND kind = 'deliverable' ORDER BY created_at ASC")
@@ -171,6 +172,7 @@ export function createTimeline(options: {
   let active: {
     job: Job
     emittedOutput: string
+    emittedThinking: string
     controller: AbortController
     lastActivityAt: number
     watchdog: NodeJS.Timeout
@@ -261,6 +263,7 @@ export function createTimeline(options: {
       prompt: row.prompt,
       status: row.status,
       waitingReason: active?.job.id === row.id ? (active.job.waitingReason ?? null) : null,
+      thinking: active?.job.id === row.id ? active.emittedThinking : (row.thinking ?? ''),
       output: active?.job.id === row.id ? active.emittedOutput : row.output,
       error: row.error,
       executor: row.executor,
@@ -306,7 +309,7 @@ export function createTimeline(options: {
     if (status === 'completed' || status === 'failed' || status === 'cancelled') {
       failOpenPendingApprovals(job, 'deny')
     }
-    updateJobState.run(job.status, job.output, job.error, now, job.id)
+    updateJobState.run(job.status, job.output, job.thinking ?? '', job.error, now, job.id)
     emit({
       type: 'job.status',
       data: { jobId: job.id, status: job.status, waitingReason: job.waitingReason ?? null, error: job.error, updatedAt: now },
@@ -412,6 +415,7 @@ export function createTimeline(options: {
         const state: NonNullable<typeof active> = {
           job,
           emittedOutput: job.output,
+          emittedThinking: job.thinking ?? '',
           controller,
           lastActivityAt: Date.now(),
           steerFn: null,
@@ -430,6 +434,7 @@ export function createTimeline(options: {
         transition(job, 'running', null)
 
         let deltaBuf = ''
+        let thinkingBuf = ''
         let deltaTimer: NodeJS.Timeout | undefined
         let lastPersistAt = Date.now()
 
@@ -439,6 +444,13 @@ export function createTimeline(options: {
             deltaTimer = undefined
           }
           const now = Date.now()
+          if (thinkingBuf && !signal.aborted) {
+            const chunk = thinkingBuf
+            thinkingBuf = ''
+            state.emittedThinking += chunk
+            job.updatedAt = now
+            emit({ type: 'job.thinking', data: { jobId: job.id, delta: chunk, updatedAt: now } })
+          }
           if (deltaBuf && !signal.aborted) {
             const chunk = deltaBuf
             deltaBuf = ''
@@ -447,7 +459,7 @@ export function createTimeline(options: {
             emit({ type: 'job.delta', data: { jobId: job.id, delta: chunk, updatedAt: now } })
           }
           if (forcePersist || now - lastPersistAt >= OUTPUT_PERSIST_MS) {
-            updateJobOutput.run(job.output, now, job.id)
+            updateJobOutput.run(job.output, job.thinking ?? '', now, job.id)
             lastPersistAt = now
           }
         }
@@ -458,6 +470,41 @@ export function createTimeline(options: {
             onActivity() {
               state.lastActivityAt = Date.now()
             },
+            onThinking(delta) {
+              if (signal.aborted || !delta) return
+              state.lastActivityAt = Date.now()
+              job.thinking = (job.thinking ?? '') + delta
+              thinkingBuf += delta
+              if (!deltaTimer) {
+                deltaTimer = setTimeout(() => flushDelta(false), DELTA_FLUSH_MS)
+              }
+            },
+            onPromoteOutputToThinking() {
+              if (signal.aborted) return
+              state.lastActivityAt = Date.now()
+              if (deltaTimer) {
+                clearTimeout(deltaTimer)
+                deltaTimer = undefined
+              }
+              const moved = job.output.trim()
+              deltaBuf = ''
+              thinkingBuf = ''
+              job.output = ''
+              if (moved) {
+                const prev = (job.thinking ?? '').trim()
+                job.thinking = prev ? `${prev}\n\n${moved}` : moved
+              }
+              state.emittedOutput = ''
+              state.emittedThinking = job.thinking ?? ''
+              const now = Date.now()
+              job.updatedAt = now
+              updateJobOutput.run(job.output, job.thinking ?? '', now, job.id)
+              lastPersistAt = now
+              emit({
+                type: 'job.thinking.sync',
+                data: { jobId: job.id, thinking: job.thinking ?? '', output: job.output, updatedAt: now },
+              })
+            },
             onOutputReset() {
               if (signal.aborted) return
               if (deltaTimer) {
@@ -465,11 +512,14 @@ export function createTimeline(options: {
                 deltaTimer = undefined
               }
               deltaBuf = ''
+              thinkingBuf = ''
               job.output = ''
+              job.thinking = ''
               state.emittedOutput = ''
+              state.emittedThinking = ''
               const now = Date.now()
               job.updatedAt = now
-              updateJobOutput.run('', now, job.id)
+              updateJobOutput.run('', '', now, job.id)
               emit({ type: 'job.output.reset', data: { jobId: job.id, updatedAt: now } })
             },
             onToolEvent(activity) {
