@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")"
-umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+cd "$SCRIPT_DIR"
 
 die() { echo "$*" >&2; exit 1; }
 action=${1:-up}
-domain=
-if [[ $action == up || $action == join ]]; then domain=${2:-}; fi
+domain=${2:-}
 if [[ -z $domain && -f .env.mesh ]]; then
   domain=$(sed -n 's/^DAO_MESH_HOST=//p' .env.mesh)
 fi
-
-if [[ $action != down && $action != migrate-legacy ]]; then
-  [[ $domain =~ ^([a-z0-9][a-z0-9-]*\.)+[a-z]{2,}$ ]] || die '请指定自建协调服务域名，如 mesh.sh up mesh.example.com。'
+if [[ $action =~ ^(up|invite|join)$ ]]; then
+  [[ $domain =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
+    || die '请提供用于私网的完整域名，如 mesh.sh up mesh.example.com。'
 fi
 
 if [[ $action == join ]]; then
@@ -36,24 +37,35 @@ if [[ -z $tls_mode && -f .env.mesh ]]; then
 fi
 tls_mode=${tls_mode:-acme}
 
-# Unified Compose project (`name: dao`): overlay mesh services onto root compose.yaml
-# so switching between single-node Docker and Private Mesh preserves all business volumes.
-compose=(docker compose -f ../../compose.yaml -f compose.yaml)
-if [[ $tls_mode == proxy ]]; then compose+=(-f compose.proxy.yaml); fi
-if [[ -f ../../.env ]]; then compose+=(--env-file ../../.env); fi
+# Unified Compose project (`name: dao`) anchored to REPO_ROOT so all relative bind mounts
+# (`./deploy/mesh/headscale`, `./deploy/org-policy.default.json`) resolve reliably.
+compose=(docker compose --project-directory "$REPO_ROOT" -f "$REPO_ROOT/compose.yaml" -f "$SCRIPT_DIR/compose.yaml")
+if [[ $tls_mode == proxy ]]; then compose+=(-f "$SCRIPT_DIR/compose.proxy.yaml"); fi
+if [[ -f "$REPO_ROOT/.env" ]]; then compose+=(--env-file "$REPO_ROOT/.env"); fi
 dc() { "${compose[@]}" "$@"; }
 hs() { dc exec -T headscale headscale "$@"; }
 ts() { dc exec -T gateway tailscale "$@"; }
 
 check_legacy_volumes() {
   if docker volume inspect dao-mesh_data >/dev/null 2>&1 && ! docker volume inspect dao_data >/dev/null 2>&1; then
-    echo '提示：检测到旧版私网数据卷 dao-mesh_data，尚未迁移至统一卷 dao_data。' >&2
-    echo '如需保留旧私网历史数据，请先执行：./deploy/mesh/mesh.sh migrate-legacy' >&2
+    die '检测到旧版私网数据卷 dao-mesh_data 尚未迁移至统一卷 dao_data。为防止数据分裂，请先执行：./deploy/mesh/mesh.sh migrate-legacy'
   fi
 }
 
 migrate_legacy_volumes() {
   docker volume inspect dao-mesh_data >/dev/null 2>&1 || die '未检测到旧版数据卷 dao-mesh_data，无需迁移。'
+  # Stop any running services first to guarantee clean filesystem & SQLite consistency.
+  dc stop 2>/dev/null || true
+  docker compose -p dao-mesh -f "$SCRIPT_DIR/compose.yaml" stop 2>/dev/null || true
+
+  if docker volume inspect dao_data >/dev/null 2>&1; then
+    local existing_files
+    existing_files=$(docker run --rm -v dao_data:/check:ro alpine:3.20 sh -c 'ls -A /check | head -n 1')
+    if [[ -n $existing_files ]]; then
+      die '目标卷 dao_data 已包含现有数据，拒绝覆盖写入。请先备份确认后再手动合并。'
+    fi
+  fi
+
   for vol in data workspace sandbox-home browser-profile control node; do
     if docker volume inspect "dao-mesh_${vol}" >/dev/null 2>&1; then
       docker volume create "dao_${vol}" >/dev/null
@@ -64,7 +76,7 @@ migrate_legacy_volumes() {
         alpine:3.20 sh -c 'cp -a /from/. /to/'
     fi
   done
-  echo '迁移完成（旧 dao-mesh_* 卷已保留为只读备份）。现在可运行 mesh.sh up <域名>。'
+  echo '迁移完成（原 dao-mesh_* 数据卷已保留未删除）。现在可运行 ./deploy/mesh/mesh.sh up <域名>。'
 }
 
 issue_key() {

@@ -10,11 +10,15 @@ import { classifySensitiveUrl } from './sensitive-sites.ts'
 
 interface PendingTakeover {
   request: BrowserTakeoverRequest
+  submitting: boolean
+  cancelTimer: () => void
   resolve: (result: { completed: boolean; note?: string; url: string; title: string }) => void
 }
 
 interface PendingBlindInput {
   request: BlindInputRequest
+  submitting: boolean
+  cancelTimer: () => void
   resolve: (result: { cancelled: boolean; fillResult?: BlindFillResult; savedSecretNames?: string[] }) => void
 }
 
@@ -39,8 +43,14 @@ export function createBrowserInteractions(options: {
     reason: string
     hooks: ExecutorHooks
   }): Promise<{ completed: boolean; note?: string; url: string; title: string }> {
+    if (input.hooks.signal.aborted) {
+      return { completed: false, note: '任务已中止', url: '', title: '' }
+    }
     if (activeTakeover) throw new Error('已有进行中的远程浏览器接管请求')
     const meta = await browser.getPageMeta()
+    if (input.hooks.signal.aborted) {
+      return { completed: false, note: '任务已中止', url: meta.url, title: meta.title }
+    }
     const check = /^https?:\/\//i.test(meta.url)
       ? classifySensitiveUrl(meta.url, sensitiveSites)
       : { sensitive: false, origin: meta.origin }
@@ -75,17 +85,24 @@ export function createBrowserInteractions(options: {
         resolve(res)
       }
       const timeoutTimer = setTimeout(() => {
+        if (settled || activeTakeover?.submitting) return
         recordAudit(db, 'system', 'browser.takeover_timeout', { id: req.id, origin: req.origin }, { jobId: req.jobId })
         emit({ type: 'browser.takeover.resolved', data: { id: req.id, jobId: req.jobId, status: 'timeout' } })
         finish({ completed: false, note: '等待人工接管超时，已自动释放任务队列', url: req.url, title: req.title })
       }, takeoverTimeoutMs)
       timeoutTimer.unref?.()
       const onAbort = () => {
+        if (settled) return
         emit({ type: 'browser.takeover.resolved', data: { id: req.id, jobId: req.jobId, status: 'cancelled' } })
         finish({ completed: false, note: '任务已中止', url: req.url, title: req.title })
       }
       input.hooks.signal.addEventListener('abort', onAbort, { once: true })
-      activeTakeover = { request: req, resolve: finish }
+      activeTakeover = {
+        request: req,
+        submitting: false,
+        cancelTimer: () => clearTimeout(timeoutTimer),
+        resolve: finish,
+      }
     })
   }
 
@@ -94,9 +111,11 @@ export function createBrowserInteractions(options: {
     input: { completed: boolean; retainLoginMinutes?: number; note?: string },
     actor = 'owner',
   ): Promise<boolean> {
-    if (!activeTakeover || activeTakeover.request.id !== id) return false
+    if (!activeTakeover || activeTakeover.request.id !== id || activeTakeover.submitting) return false
     const current = activeTakeover
-    activeTakeover = null
+    // Keep exclusive control lock held & stop timeout timer BEFORE async CDP page-meta check.
+    current.submitting = true
+    current.cancelTimer()
 
     if (input.completed && input.retainLoginMinutes && input.retainLoginMinutes > 0) {
       browser.setSensitiveRetention(input.retainLoginMinutes * 60 * 1000)
@@ -109,6 +128,9 @@ export function createBrowserInteractions(options: {
       url = meta.url
       title = meta.title
     } catch { /* keep previous */ }
+
+    // If aborted while awaiting metadata, do NOT emit a duplicate terminal event.
+    if (activeTakeover !== current) return false
 
     const status = input.completed ? 'completed' : 'cancelled'
     recordAudit(db, actor, 'browser.takeover_resolved', {
@@ -131,8 +153,14 @@ export function createBrowserInteractions(options: {
     allowSaveToVault?: boolean
     hooks: ExecutorHooks
   }): Promise<{ cancelled: boolean; fillResult?: BlindFillResult; savedSecretNames?: string[] }> {
+    if (input.hooks.signal.aborted) {
+      return { cancelled: true }
+    }
     if (activeBlindInput) throw new Error('已有等待中的隐私盲填弹框')
     const meta = await browser.getPageMeta()
+    if (input.hooks.signal.aborted) {
+      return { cancelled: true }
+    }
     const check = /^https?:\/\//i.test(meta.url)
       ? classifySensitiveUrl(meta.url, sensitiveSites)
       : { sensitive: false, origin: meta.origin }
@@ -176,17 +204,24 @@ export function createBrowserInteractions(options: {
         resolve(res)
       }
       const timeoutTimer = setTimeout(() => {
+        if (settled || activeBlindInput?.submitting) return
         recordAudit(db, 'system', 'browser.blind_input_timeout', { id: req.id, origin: req.origin }, { jobId: req.jobId })
         emit({ type: 'browser.blind_input.resolved', data: { id: req.id, jobId: req.jobId, status: 'timeout' } })
         finish({ cancelled: true })
       }, blindInputTimeoutMs)
       timeoutTimer.unref?.()
       const onAbort = () => {
+        if (settled) return
         emit({ type: 'browser.blind_input.resolved', data: { id: req.id, jobId: req.jobId, status: 'cancelled' } })
         finish({ cancelled: true })
       }
       input.hooks.signal.addEventListener('abort', onAbort, { once: true })
-      activeBlindInput = { request: req, resolve: finish }
+      activeBlindInput = {
+        request: req,
+        submitting: false,
+        cancelTimer: () => clearTimeout(timeoutTimer),
+        resolve: finish,
+      }
     })
   }
 
@@ -201,9 +236,11 @@ export function createBrowserInteractions(options: {
     },
     actor = 'owner',
   ): Promise<{ ok: boolean; result?: BlindFillResult }> {
-    if (!activeBlindInput || activeBlindInput.request.id !== id) return { ok: false }
+    if (!activeBlindInput || activeBlindInput.request.id !== id || activeBlindInput.submitting) return { ok: false }
     const current = activeBlindInput
-    activeBlindInput = null
+    // Hold exclusive human control lock & stop timeout BEFORE awaiting CDP!
+    current.submitting = true
+    current.cancelTimer()
 
     if (input.cancelled) {
       recordAudit(db, actor, 'browser.blind_input_cancelled', { id, origin: current.request.origin }, { jobId: current.request.jobId })
@@ -213,8 +250,8 @@ export function createBrowserInteractions(options: {
     }
 
     const values = input.values ?? {}
-    // Register EVERY submitted field value in turn-scoped ephemeral scrubSecrets BEFORE filling,
-    // so even if the webpage echoes the value into DOM / ARIA / extract, it is scrubbed to [REDACTED]!
+    // Register EVERY submitted sensitive/OTP value (>=4 chars) in turn-scoped ephemeral scrubSecrets BEFORE filling,
+    // so even 4-digit SMS/TOTP codes echoed into DOM / ARIA / extract / title are scrubbed to [REDACTED]!
     const savedSecretNames: string[] = []
     for (const field of current.request.fields) {
       const v = values[field.id]
@@ -260,6 +297,11 @@ export function createBrowserInteractions(options: {
         submitted: false,
         error: err instanceof Error ? err.message : '盲填执行异常，请重试或切换人工接管',
       }
+    }
+
+    // If job was aborted while CDP was in flight, do NOT emit a second terminal event!
+    if (activeBlindInput !== current) {
+      return { ok: false }
     }
 
     // Never log plaintext values; record only field names, authoritative origin, and sanitized failure reason.

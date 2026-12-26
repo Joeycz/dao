@@ -90,6 +90,7 @@ services:
       - DAO_LOCAL_CALLERS
       - DAO_ALLOW_STDIO_MCP
       - DAO_DEPLOY_PROFILE=${DAO_DEPLOY_PROFILE:-docker-local}
+      - DAO_ORIGIN=${DAO_ORIGIN:-http://127.0.0.1:${DAO_PORT:-5370}}
       - DAO_CONTAINER=1
       - DAO_ORG_POLICY_PATH=/etc/dao/org-policy.json
       - DAO_SANDBOX_SOCKET=/run/sandbox/exec.sock

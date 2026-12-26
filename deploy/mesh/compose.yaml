@@ -19,7 +19,7 @@ services:
       mesh-net:
         aliases: [ "${DAO_MESH_HOST}" ]
     volumes:
-      - ./headscale:/etc/headscale:ro
+      - ./deploy/mesh/headscale:/etc/headscale:ro
       - control:/var/lib/headscale
     tmpfs: [/var/run/headscale]
     ports:

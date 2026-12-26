@@ -17,7 +17,7 @@ const SECRET_PATTERNS: RegExp[] = [
 export function scrubSecrets(text: string, extraSecrets: string[] = []): string {
   let clean = text
   for (const secret of extraSecrets) {
-    if (secret && secret.length >= 6) {
+    if (secret && secret.length >= 4) {
       clean = clean.split(secret).join('[REDACTED]')
     }
   }

@@ -42,7 +42,7 @@ export interface PiAdapterConfig {
   sandboxSocket?: string
   llmProxy?: LlmProxy
   getProvider?: () => { id?: string; apiKey: string; baseUrl: string; model: string; executionMode?: ExecutionMode }
-  resolveProviders?: (role: ProviderRole, overrideId?: string, opts?: { allowFailover?: boolean }) => ResolvedProvider[]
+  resolveProviders?: (role: ProviderRole, overrideId?: string, opts?: { allowFailover?: boolean; restrictToPrivate?: boolean }) => ResolvedProvider[]
   getExecutionMode?: () => ExecutionMode
   getAllSecrets?: () => string[]
   extraTools?: (ctx: PiExtraToolContext) => ToolDefinition[] | Promise<ToolDefinition[]>
@@ -113,7 +113,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     return legacy?.executionMode ?? config.executionMode ?? 'autonomous'
   }
 
-  function resolveCandidates(role: ProviderRole, overrideId?: string, opts?: { allowFailover?: boolean }): ResolvedProvider[] {
+  function resolveCandidates(role: ProviderRole, overrideId?: string, opts?: { allowFailover?: boolean; restrictToPrivate?: boolean }): ResolvedProvider[] {
     if (config.resolveProviders) {
       return config.resolveProviders(role, overrideId, opts)
     }
@@ -152,6 +152,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     sessionsDir: string
     jobId: string
     mode: ExecutionMode
+    parentCandidate: ResolvedProvider
     hooks: ExecutorHooks
     onSideEffect: () => void
   }): ToolDefinition {
@@ -167,7 +168,10 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       async execute(_toolCallId, params) {
         options.hooks.onActivity()
         const role: ProviderRole = params.role ?? 'fast'
-        const candidate = resolveCandidates(role)[0] ?? resolveCandidates('primary')[0]
+        const restrictToPrivate = options.parentCandidate.locality === 'private'
+        const candidate = resolveCandidates(role, undefined, { restrictToPrivate })[0]
+          ?? resolveCandidates('primary', undefined, { restrictToPrivate })[0]
+          ?? options.parentCandidate
         if (!candidate) throw new Error('未找到可用的子任务模型')
 
         const lease = config.llmProxy
@@ -271,10 +275,11 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     const pending = join(dir, 'pending.jsonl')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
 
-    // Pre-compaction flush: summarize & rotate long single-session transcript using fast provider via llmProxy
-    // so raw provider API keys never leave the control-plane egress proxy.
+    // Pre-compaction flush: inherit parent candidate's private locality boundary so private transcripts
+    // NEVER leak to an external public fast model!
     if (config.memory) {
-      const fastTarget = resolveCandidates('fast')[0] ?? candidate
+      const restrictToPrivate = candidate.locality === 'private'
+      const fastTarget = resolveCandidates('fast', undefined, { restrictToPrivate })[0] ?? candidate
       const compactLease = fastTarget && config.llmProxy
         ? await config.llmProxy.issueLease({ baseUrl: fastTarget.baseUrl, apiKey: fastTarget.apiKey })
         : null
@@ -320,8 +325,8 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           getSecrets,
           onSideEffect,
         }),
-        ...(config.memory ? createMemoryTools(config.memory, hooks, false) : []),
-        createSubRunTool({ workspaceRoot, sessionsDir: dir, jobId: input.jobId, mode, hooks, onSideEffect }),
+        ...(config.memory ? createMemoryTools(config.memory, hooks, false, onSideEffect) : []),
+        createSubRunTool({ workspaceRoot, sessionsDir: dir, jobId: input.jobId, mode, parentCandidate: candidate, hooks, onSideEffect }),
       ]
       if (config.extraTools) {
         const extras = await config.extraTools({

@@ -4,8 +4,15 @@ import { isIP } from 'node:net'
 function normalizeIp(raw: string): string {
   const clean = raw.trim().toLowerCase().replace(/^\[|\]$/g, '')
   if (clean.startsWith('::ffff:')) {
-    const mapped = clean.slice(7)
-    if (isIP(mapped) === 4) return mapped
+    const tail = clean.slice(7)
+    if (isIP(tail) === 4) return tail
+    // Node's URL parser normalizes [::ffff:127.0.0.1] into hex form "::ffff:7f00:1".
+    const hexMatch = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1]!, 16)
+      const lo = parseInt(hexMatch[2]!, 16)
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+    }
   }
   return clean
 }
@@ -73,11 +80,11 @@ export async function assertSafeOutboundUrl(
     try {
       records = await doLookup(hostname, { all: true })
     } catch {
-      // Allow real fetch to report DNS error unless hostname looked like a single-label internal service name.
-      if (!hostname.includes('.')) {
-        throw new Error('出于 SSRF 防护策略，禁止访问内部主机名')
-      }
-      return parsed
+      // Fail closed on DNS resolution errors so unverified hosts cannot slip past SSRF checks.
+      throw new Error(`出于 SSRF 防护策略，无法解析目标域名 ${hostname}，已拒绝访问`)
+    }
+    if (!records.length) {
+      throw new Error(`出于 SSRF 防护策略，目标域名 ${hostname} 无有效解析记录，已拒绝访问`)
     }
     for (const rec of records) {
       if (isPrivateIp(rec.address)) {
@@ -88,6 +95,24 @@ export async function assertSafeOutboundUrl(
   return parsed
 }
 
+function stripSensitiveHeaders(headers: HeadersInit | undefined): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!headers) return out
+  const entries = headers instanceof Headers
+    ? Array.from(headers.entries())
+    : Array.isArray(headers)
+      ? headers
+      : Object.entries(headers)
+  for (const [k, v] of entries) {
+    const lower = k.toLowerCase()
+    if (lower === 'authorization' || lower === 'cookie' || lower === 'proxy-authorization' || lower === 'x-api-key') {
+      continue
+    }
+    out[k] = v
+  }
+  return out
+}
+
 export async function safeFetchWithRedirects(
   rawUrl: string,
   init: RequestInit,
@@ -95,6 +120,7 @@ export async function safeFetchWithRedirects(
     allowPrivate?: boolean
     resolveDns?: boolean
     maxRedirects?: number
+    blockCrossOriginWithCredentials?: boolean
     lookupFn?: typeof lookup
     fetchFn?: typeof fetch
   } = {},
@@ -104,6 +130,7 @@ export async function safeFetchWithRedirects(
   let currentUrl = rawUrl
   let currentMethod = (init.method || 'GET').toUpperCase()
   let currentBody = init.body
+  let currentHeaders: HeadersInit | undefined = init.headers
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const safeUrl = await assertSafeOutboundUrl(currentUrl, {
@@ -114,6 +141,7 @@ export async function safeFetchWithRedirects(
     const res = await doFetch(safeUrl.href, {
       ...init,
       method: currentMethod,
+      headers: currentHeaders,
       body: currentMethod === 'GET' || currentMethod === 'HEAD' ? undefined : currentBody,
       redirect: 'manual',
     })
@@ -123,7 +151,14 @@ export async function safeFetchWithRedirects(
       if (hop === maxRedirects) {
         throw new Error('HTTP 重定向次数过多，已中止请求')
       }
-      currentUrl = new URL(loc, safeUrl).href
+      const nextUrl = new URL(loc, safeUrl)
+      if (nextUrl.origin !== safeUrl.origin) {
+        if (options.blockCrossOriginWithCredentials) {
+          throw new Error(`携带凭证的请求发生跨源重定向（${safeUrl.origin} → ${nextUrl.origin}），已中止以防凭证泄漏`)
+        }
+        currentHeaders = stripSensitiveHeaders(currentHeaders)
+      }
+      currentUrl = nextUrl.href
       if (res.status === 301 || res.status === 302 || res.status === 303) {
         currentMethod = 'GET'
         currentBody = undefined

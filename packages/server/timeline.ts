@@ -170,11 +170,13 @@ export function createTimeline(options: {
   const inFlightAsync = new Map<string, { requestHash: string; promise: Promise<{ statusCode: number; body: unknown }> }>()
   let active: {
     job: Job
+    emittedOutput: string
     controller: AbortController
     lastActivityAt: number
     watchdog: NodeJS.Timeout
     steerFn: ((note: string) => Promise<void>) | null
   } | undefined
+  let pumping = false
   let closing = false
   let running: Promise<void> | undefined
 
@@ -259,7 +261,7 @@ export function createTimeline(options: {
       prompt: row.prompt,
       status: row.status,
       waitingReason: active?.job.id === row.id ? (active.job.waitingReason ?? null) : null,
-      output: active?.job.id === row.id ? active.job.output : row.output,
+      output: active?.job.id === row.id ? active.emittedOutput : row.output,
       error: row.error,
       executor: row.executor,
       requestedProviderId: row.requested_provider_id ?? null,
@@ -393,167 +395,180 @@ export function createTimeline(options: {
   }
 
   async function processQueue() {
-    while (!closing && isConfigured()) {
-      const row = selectNextQueued.get() as unknown as JobRow | undefined
-      if (!row) return
-      const job = hydrateJob(row)
-      const providerId = row.requested_provider_id ?? undefined
-      const allowFailover = row.allow_failover !== 0
-      const controller = new AbortController()
-      const { signal } = controller
-      const checkIntervalMs = Math.min(1000, Math.max(25, Math.floor(config.silenceTimeoutMs / 4)))
+    if (pumping) return
+    pumping = true
+    try {
+      while (!closing && isConfigured()) {
+        const row = selectNextQueued.get() as unknown as JobRow | undefined
+        if (!row) return
+        const job = hydrateJob(row)
+        const providerId = row.requested_provider_id ?? undefined
+        const allowFailover = row.allow_failover !== 0
+        const controller = new AbortController()
+        const { signal } = controller
+        const checkIntervalMs = Math.min(1000, Math.max(25, Math.floor(config.silenceTimeoutMs / 4)))
 
-      let timedOut = false
-      const state: NonNullable<typeof active> = {
-        job,
-        controller,
-        lastActivityAt: Date.now(),
-        steerFn: null,
-        watchdog: setInterval(() => {
-          if (signal.aborted || job.status === 'waiting') return
-          if (Date.now() - state.lastActivityAt >= config.silenceTimeoutMs) {
-            timedOut = true
-            recordAudit(db, 'system', 'job.silence_timeout', { silenceTimeoutMs: config.silenceTimeoutMs }, { jobId: job.id })
-            controller.abort(new Error('silence-timeout'))
-            transition(job, 'failed', '任务响应超时（静默看门狗已中止），请检查网络或模型状态后重试。')
+        let timedOut = false
+        const state: NonNullable<typeof active> = {
+          job,
+          emittedOutput: job.output,
+          controller,
+          lastActivityAt: Date.now(),
+          steerFn: null,
+          watchdog: setInterval(() => {
+            if (signal.aborted || job.status === 'waiting') return
+            if (Date.now() - state.lastActivityAt >= config.silenceTimeoutMs) {
+              timedOut = true
+              recordAudit(db, 'system', 'job.silence_timeout', { silenceTimeoutMs: config.silenceTimeoutMs }, { jobId: job.id })
+              controller.abort(new Error('silence-timeout'))
+              transition(job, 'failed', '任务响应超时（静默看门狗已中止），请检查网络或模型状态后重试。')
+            }
+          }, checkIntervalMs),
+        }
+        state.watchdog.unref?.()
+        active = state
+        transition(job, 'running', null)
+
+        let deltaBuf = ''
+        let deltaTimer: NodeJS.Timeout | undefined
+        let lastPersistAt = Date.now()
+
+        const flushDelta = (forcePersist = false) => {
+          if (deltaTimer) {
+            clearTimeout(deltaTimer)
+            deltaTimer = undefined
           }
-        }, checkIntervalMs),
-      }
-      state.watchdog.unref?.()
-      active = state
-      transition(job, 'running', null)
-
-      let deltaBuf = ''
-      let deltaTimer: NodeJS.Timeout | undefined
-      let lastPersistAt = Date.now()
-
-      const flushDelta = (forcePersist = false) => {
-        if (deltaTimer) {
-          clearTimeout(deltaTimer)
-          deltaTimer = undefined
-        }
-        const now = Date.now()
-        if (deltaBuf && !signal.aborted) {
-          const chunk = deltaBuf
-          deltaBuf = ''
-          job.updatedAt = now
-          emit({ type: 'job.delta', data: { jobId: job.id, delta: chunk, updatedAt: now } })
-        }
-        if (forcePersist || now - lastPersistAt >= OUTPUT_PERSIST_MS) {
-          updateJobOutput.run(job.output, now, job.id)
-          lastPersistAt = now
-        }
-      }
-
-      try {
-        await executor.run({ jobId: job.id, prompt: job.prompt, providerId, allowFailover }, {
-          signal,
-          onActivity() {
-            state.lastActivityAt = Date.now()
-          },
-          onOutputReset() {
-            if (signal.aborted) return
-            if (deltaTimer) {
-              clearTimeout(deltaTimer)
-              deltaTimer = undefined
-            }
+          const now = Date.now()
+          if (deltaBuf && !signal.aborted) {
+            const chunk = deltaBuf
             deltaBuf = ''
-            job.output = ''
-            const now = Date.now()
+            state.emittedOutput += chunk
             job.updatedAt = now
-            updateJobOutput.run('', now, job.id)
-            emit({ type: 'job.output.reset', data: { jobId: job.id, updatedAt: now } })
-          },
-          onToolEvent(activity) {
-            if (signal.aborted) return
-            state.lastActivityAt = Date.now()
-            emit({ type: 'job.tool', data: { jobId: job.id, activity } })
-          },
-          onUsage(usage) {
-            job.usage = usage
-            upsertUsage.run(job.id, usage.providerId, usage.model, usage.inputTokens, usage.outputTokens, usage.durationMs)
-            emit({ type: 'job.usage', data: { jobId: job.id, usage } })
-          },
-          onAttempt(attempt) {
-            insertAttempt.run(
-              job.id,
-              attempt.attempt,
-              attempt.providerId,
-              attempt.model,
-              attempt.status,
-              attempt.errorCategory,
-              attempt.errorDetail,
-              attempt.inputTokens,
-              attempt.outputTokens,
-              attempt.durationMs,
-              attempt.createdAt,
-            )
-            job.attempts = [...(job.attempts ?? []), attempt]
-          },
-          onCompaction(record) {
-            emit({ type: 'compaction.created', data: record })
-          },
-          onSaveArtifact(artifact) {
-            return saveArtifact(job.id, artifact.content, artifact.mimeType, {
-              filename: artifact.filename,
-              title: artifact.title,
-              kind: artifact.kind,
-            })
-          },
-          onSteerReady(steerFn) {
-            state.steerFn = steerFn
-          },
-          onWaitStateChange(waiting, reason) {
-            if (signal.aborted) return
-            state.lastActivityAt = Date.now()
-            if (waiting) {
+            emit({ type: 'job.delta', data: { jobId: job.id, delta: chunk, updatedAt: now } })
+          }
+          if (forcePersist || now - lastPersistAt >= OUTPUT_PERSIST_MS) {
+            updateJobOutput.run(job.output, now, job.id)
+            lastPersistAt = now
+          }
+        }
+
+        try {
+          await executor.run({ jobId: job.id, prompt: job.prompt, providerId, allowFailover }, {
+            signal,
+            onActivity() {
+              state.lastActivityAt = Date.now()
+            },
+            onOutputReset() {
+              if (signal.aborted) return
+              if (deltaTimer) {
+                clearTimeout(deltaTimer)
+                deltaTimer = undefined
+              }
+              deltaBuf = ''
+              job.output = ''
+              state.emittedOutput = ''
+              const now = Date.now()
+              job.updatedAt = now
+              updateJobOutput.run('', now, job.id)
+              emit({ type: 'job.output.reset', data: { jobId: job.id, updatedAt: now } })
+            },
+            onToolEvent(activity) {
+              if (signal.aborted) return
+              state.lastActivityAt = Date.now()
+              emit({ type: 'job.tool', data: { jobId: job.id, activity } })
+            },
+            onUsage(usage) {
+              job.usage = usage
+              upsertUsage.run(job.id, usage.providerId, usage.model, usage.inputTokens, usage.outputTokens, usage.durationMs)
+              emit({ type: 'job.usage', data: { jobId: job.id, usage } })
+            },
+            onAttempt(attempt) {
+              insertAttempt.run(
+                job.id,
+                attempt.attempt,
+                attempt.providerId,
+                attempt.model,
+                attempt.status,
+                attempt.errorCategory,
+                attempt.errorDetail,
+                attempt.inputTokens,
+                attempt.outputTokens,
+                attempt.durationMs,
+                attempt.createdAt,
+              )
+              job.attempts = [...(job.attempts ?? []), attempt]
+            },
+            onCompaction(record) {
+              emit({ type: 'compaction.created', data: record })
+            },
+            onSaveArtifact(artifact) {
+              return saveArtifact(job.id, artifact.content, artifact.mimeType, {
+                filename: artifact.filename,
+                title: artifact.title,
+                kind: artifact.kind,
+              })
+            },
+            onSteerReady(steerFn) {
+              state.steerFn = steerFn
+            },
+            onWaitStateChange(waiting, reason) {
+              if (signal.aborted) return
+              state.lastActivityAt = Date.now()
+              if (waiting) {
+                flushDelta(true)
+                transition(job, 'waiting', null, reason ?? 'approval')
+              } else if (pending.size === 0 && job.status === 'waiting') {
+                transition(job, 'running', null, null)
+              }
+            },
+            onText(delta) {
+              if (signal.aborted) return
+              state.lastActivityAt = Date.now()
+              job.output += delta
+              deltaBuf += delta
+              if (!deltaTimer) {
+                deltaTimer = setTimeout(() => flushDelta(false), DELTA_FLUSH_MS)
+              }
+            },
+            approve(request) {
+              if (signal.aborted) return Promise.resolve(false)
               flushDelta(true)
-              transition(job, 'waiting', null, reason ?? 'approval')
-            } else if (pending.size === 0 && job.status === 'waiting') {
-              transition(job, 'running', null, null)
-            }
-          },
-          onText(delta) {
-            if (signal.aborted) return
-            state.lastActivityAt = Date.now()
-            job.output += delta
-            deltaBuf += delta
-            if (!deltaTimer) {
-              deltaTimer = setTimeout(() => flushDelta(false), DELTA_FLUSH_MS)
-            }
-          },
-          approve(request) {
-            if (signal.aborted) return Promise.resolve(false)
-            flushDelta(true)
-            return createApproval(job, request)
-          },
-          onCheckpoint(note) {
-            memory.recordWorkspaceCheckpoint(note)
-            recordAudit(db, 'executor', 'workspace.checkpoint', { note }, { jobId: job.id })
-          },
-        })
-        flushDelta(true)
-        if (!signal.aborted && !timedOut) {
-          transition(job, 'completed', null)
+              return createApproval(job, request)
+            },
+            onCheckpoint(note) {
+              memory.recordWorkspaceCheckpoint(note)
+              recordAudit(db, 'executor', 'workspace.checkpoint', { note }, { jobId: job.id })
+            },
+          })
+          flushDelta(true)
+          if (!signal.aborted && !timedOut) {
+            transition(job, 'completed', null)
+          }
+        } catch (error) {
+          flushDelta(true)
+          if (!signal.aborted && !timedOut) {
+            transition(job, 'failed', error instanceof Error ? error.message : '执行器运行失败')
+          }
+        } finally {
+          if (deltaTimer) clearTimeout(deltaTimer)
+          clearInterval(state.watchdog)
+          active = undefined
+          if (onJobDone) {
+            await Promise.resolve(onJobDone(job)).catch(() => {})
+          }
         }
-      } catch (error) {
-        flushDelta(true)
-        if (!signal.aborted && !timedOut) {
-          transition(job, 'failed', error instanceof Error ? error.message : '执行器运行失败')
-        }
-      } finally {
-        if (deltaTimer) clearTimeout(deltaTimer)
-        clearInterval(state.watchdog)
-        active = undefined
-        if (onJobDone) {
-          await Promise.resolve(onJobDone(job)).catch(() => {})
-        }
+      }
+    } finally {
+      pumping = false
+      // If a job arrived right as we exited the while loop, kick off a fresh single consumer cleanly.
+      if (!closing && isConfigured() && selectNextQueued.get()) {
+        start()
       }
     }
   }
 
   function start() {
-    if (!active && !closing) running = processQueue()
+    if (!pumping && !closing) running = processQueue()
   }
 
   function runIdempotent<T>(scope: string, key: string, payload: unknown, execute: () => T): { statusCode: number; body: T } {

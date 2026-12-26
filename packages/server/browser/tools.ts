@@ -54,10 +54,21 @@ export function createBrowserTools(options: {
         }
         ctx.onSideEffect()
         const result = await options.browser.open(parsed.href)
+        // Re-check final landed URL in case the page redirected to an internal/private address.
+        if (!options.allowPrivateUrls && /^https?:\/\//i.test(result.url)) {
+          try {
+            await assertSafeOutboundUrl(result.url, { allowPrivate: false })
+          } catch (ssrfErr) {
+            await options.browser.open('about:blank').catch(() => {})
+            throw ssrfErr
+          }
+        }
+        const safeTitle = scrubSecrets(result.title || '(无标题)', allSecrets())
+        const safeUrl = scrubSecrets(result.url, allSecrets())
         return {
           content: [{
             type: 'text',
-            text: `已打开页面：${result.title || '(无标题)'}\nURL: ${result.url}${result.sensitive ? '\n[提示：当前为高敏站点，如需账号密码请使用 browser_request_secret_input，如需扫码/验证码请使用 browser_request_takeover]' : ''}`,
+            text: `已打开页面：${safeTitle}\nURL: ${safeUrl}${result.sensitive ? '\n[提示：当前为高敏站点，如需账号密码请使用 browser_request_secret_input，如需扫码/验证码请使用 browser_request_takeover]' : ''}`,
           }],
           details: undefined,
         }
@@ -72,11 +83,12 @@ export function createBrowserTools(options: {
       async execute() {
         ctx.hooks.onActivity()
         const snap = await options.browser.snapshot()
-        const cleanTree = scrubSecrets(snap.treeText, allSecrets())
+        const secretsNow = allSecrets()
+        const cleanTree = scrubSecrets(snap.treeText, secretsNow)
         return {
           content: [{
             type: 'text',
-            text: `页面：${snap.title || '(无标题)'} (${snap.url})\n\n${cleanTree}`,
+            text: `页面：${scrubSecrets(snap.title || '(无标题)', secretsNow)} (${scrubSecrets(snap.url, secretsNow)})\n\n${cleanTree}`,
           }],
           details: undefined,
         }
@@ -134,16 +146,26 @@ export function createBrowserTools(options: {
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
-        const currentUrl = options.browser.status().currentUrl
-        const onSensitive = currentUrl ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive : false
-        const currentOrigin = currentUrl && /^https?:\/\//i.test(currentUrl) ? new URL(currentUrl).origin : ''
+        const metaBefore = await options.browser.getPageMeta().catch(() => ({ url: options.browser.status().currentUrl || '', origin: '' }))
+        const currentUrl = metaBefore.url || options.browser.status().currentUrl
+        const onSensitive = currentUrl && /^https?:\/\//i.test(currentUrl)
+          ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive
+          : false
+        const currentOrigin = metaBefore.origin || (currentUrl && /^https?:\/\//i.test(currentUrl) ? new URL(currentUrl).origin : '')
         const resolvedValue = await options.secrets.resolveString(params.value, {
           purpose: `浏览器输入 ${params.target} (${currentUrl || 'unknown'})`,
           scope: currentOrigin || undefined,
           actionKind: 'browser.action',
           approve: ctx.hooks.approve,
         })
-        if (onSensitive && strictConfirm() && resolvedValue === params.value) {
+        const usedVault = resolvedValue !== params.value
+        if (usedVault && currentOrigin) {
+          const metaAfter = await options.browser.getPageMeta().catch(() => null)
+          if (metaAfter?.origin && metaAfter.origin !== currentOrigin) {
+            throw new Error(`页面已跳转至 ${metaAfter.origin}，与获批凭证目标 ${currentOrigin} 不一致，已中止填写`)
+          }
+        }
+        if (onSensitive && strictConfirm() && !usedVault) {
           const approved = await ctx.hooks.approve({
             kind: 'browser.action',
             title: '敏感站点表单输入',
@@ -155,7 +177,6 @@ export function createBrowserTools(options: {
           if (!approved) throw new Error('用户拒绝在敏感站点填写表单')
         }
         ctx.onSideEffect()
-        const usedVault = resolvedValue !== params.value
         const res = await options.browser.fill(params.target, resolvedValue, usedVault)
         return { content: [{ type: 'text', text: `已填写：${res.filled}` }], details: undefined }
       },
@@ -204,8 +225,9 @@ export function createBrowserTools(options: {
       async execute(_id, params) {
         ctx.hooks.onActivity()
         const res = await options.browser.waitFor(params)
+        const secretsNow = allSecrets()
         return {
-          content: [{ type: 'text', text: `${res.matched ? '等待条件已满足' : '等待超时'} · ${res.title || '(无标题)'} (${res.url})` }],
+          content: [{ type: 'text', text: `${res.matched ? '等待条件已满足' : '等待超时'} · ${scrubSecrets(res.title || '(无标题)', secretsNow)} (${scrubSecrets(res.url, secretsNow)})` }],
           details: undefined,
         }
       },
@@ -221,6 +243,9 @@ export function createBrowserTools(options: {
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
+        if (params.action === 'new' && params.target && params.target !== 'about:blank') {
+          await assertSafeOutboundUrl(params.target, { allowPrivate: options.allowPrivateUrls })
+        }
         const res = await options.browser.tabs(params.action, params.target)
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], details: undefined }
       },
@@ -238,9 +263,10 @@ export function createBrowserTools(options: {
         ctx.hooks.onActivity()
         const extracted = await options.browser.extract(params.selector)
         const maxChars = Math.max(500, Math.min(20_000, params.maxChars ?? 8000))
-        const clean = scrubSecrets(extracted.text, allSecrets()).slice(0, maxChars)
+        const secretsNow = allSecrets()
+        const clean = scrubSecrets(extracted.text, secretsNow).slice(0, maxChars)
         return {
-          content: [{ type: 'text', text: `页面：${extracted.title} (${extracted.url})\n\n${clean || '（未提取到文本）'}` }],
+          content: [{ type: 'text', text: `页面：${scrubSecrets(extracted.title, secretsNow)} (${scrubSecrets(extracted.url, secretsNow)})\n\n${clean || '（未提取到文本）'}` }],
           details: undefined,
         }
       },
@@ -362,10 +388,11 @@ export function createBrowserTools(options: {
           return { content: [{ type: 'text', text: `用户取消了远程浏览器接管（${outcome.note || '未完成'}）。` }], details: undefined }
         }
         ctx.onSideEffect()
+        const secretsNow = allSecrets()
         return {
           content: [{
             type: 'text',
-            text: `用户已完成远程浏览器人工接管并交还控制权。当前页面：${outcome.title || '(无标题)'} (${outcome.url})${outcome.note ? `\n用户备注：${outcome.note}` : ''}\n请先调用 browser_snapshot 获取最新页面状态后继续执行。`,
+            text: `用户已完成远程浏览器人工接管并交还控制权。当前页面：${scrubSecrets(outcome.title || '(无标题)', secretsNow)} (${scrubSecrets(outcome.url, secretsNow)})${outcome.note ? `\n用户备注：${outcome.note}` : ''}\n请先调用 browser_snapshot 获取最新页面状态后继续执行。`,
           }],
           details: undefined,
         }

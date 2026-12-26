@@ -51,8 +51,8 @@ test('P0-03 & P0-05: base compose.yaml and mesh overlay unify project name, volu
   assert.doesNotMatch(browserBlock[0], /sandbox-net/)
   assert.doesNotMatch(browserBlock[0], /host-net/)
 
-  // mesh.sh must layer root compose.yaml + deploy/mesh/compose.yaml and pass bash -n
-  assert.match(meshSh, /-f \.\.\/\.\.\/compose\.yaml -f compose\.yaml/)
+  // mesh.sh must anchor to REPO_ROOT and layer root compose.yaml + deploy/mesh/compose.yaml, and pass bash -n
+  assert.match(meshSh, /--project-directory "\$REPO_ROOT" -f "\$REPO_ROOT\/compose\.yaml" -f "\$SCRIPT_DIR\/compose\.yaml"/)
   execFileSync('bash', ['-n', resolve(ROOT, 'deploy/mesh/mesh.sh')], { stdio: 'pipe' })
 })
 

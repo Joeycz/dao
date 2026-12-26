@@ -12,3 +12,5 @@ coverage/
 .certs/
 logs/
 tmp/
+backups/
+*.tar.gz

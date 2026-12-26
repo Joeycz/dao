@@ -73,16 +73,22 @@ function startDesktop() {
   let channelReconnectTimer = null
   let channelOnline = false
   let pairedOnline = false
+  let killSwitchHotkeyRegistered = false
   let driverState = { installed: false, ready: false, detail: '尚未检测 cua-driver 驱动' }
 
   function syncKillSwitchHotkey(granted) {
     try { globalShortcut.unregister('CommandOrControl+Shift+K') } catch { /* ignore */ }
+    killSwitchHotkeyRegistered = false
     if (granted) {
       try {
-        globalShortcut.register('CommandOrControl+Shift+K', () => {
-          computerGuard.revoke('global-hotkey-kill-switch')
-        })
-      } catch { /* ignore if OS blocks global hotkey */ }
+        killSwitchHotkeyRegistered = Boolean(
+          globalShortcut.register('CommandOrControl+Shift+K', () => {
+            computerGuard.revoke('global-hotkey-kill-switch')
+          }),
+        )
+      } catch {
+        killSwitchHotkeyRegistered = false
+      }
     }
   }
 
@@ -118,12 +124,13 @@ function startDesktop() {
     }
   }
 
-  async function syncGuardStatus(st) {
-    if (!activeOrigin) return
-    const cookie = await getSessionCookieHeader(activeOrigin)
-    if (!cookie) return
+  async function syncGuardStatus(st, targetOrigin = activeOrigin) {
+    if (!targetOrigin) return
+    const cookie = await getSessionCookieHeader(targetOrigin)
+    // Drop stale async sync if user switched servers while reading cookie!
+    if (!cookie || activeOrigin !== targetOrigin) return
     try {
-      await fetch(`${activeOrigin}/api/device/status`, {
+      await fetch(`${targetOrigin}/api/device/status`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -234,6 +241,9 @@ function startDesktop() {
         const reader = res.body.getReader()
         const decoder = new TextDecoder()
         let buf = ''
+        // Execute computer commands sequentially on a background promise chain so the SSE reader loop
+        // NEVER blocks and can immediately process `computer.revoke` to kill an in-flight cua-driver child!
+        let cmdQueue = Promise.resolve()
         while (!controller.signal.aborted) {
           const { done, value } = await reader.read()
           if (done) break
@@ -256,24 +266,29 @@ function startDesktop() {
               continue
             }
             if (evType === 'computer.command' && dataStr) {
-              const cmd = JSON.parse(dataStr)
-              let payload
-              try {
-                payload = await computerGuard.execute(cmd.tool, cmd.args)
-              } catch (err) {
-                payload = { ok: false, error: err instanceof Error ? err.message : String(err) }
-              }
-              await fetch(`${origin}/api/device/results/${encodeURIComponent(cmd.commandId)}`, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'X-Dao-Client': 'desktop',
-                  'Idempotency-Key': randomUUID(),
-                  Cookie: cookie,
-                },
-                body: JSON.stringify(payload),
-                signal: AbortSignal.timeout(10_000),
-              }).catch(() => {})
+              let cmd
+              try { cmd = JSON.parse(dataStr) } catch { continue }
+              cmdQueue = cmdQueue.then(async () => {
+                if (controller.signal.aborted || activeOrigin !== origin) return
+                let payload
+                try {
+                  payload = await computerGuard.execute(cmd.tool, cmd.args)
+                } catch (err) {
+                  payload = { ok: false, error: err instanceof Error ? err.message : String(err) }
+                }
+                if (controller.signal.aborted || activeOrigin !== origin) return
+                await fetch(`${origin}/api/device/results/${encodeURIComponent(cmd.commandId)}`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-Dao-Client': 'desktop',
+                    'Idempotency-Key': randomUUID(),
+                    Cookie: cookie,
+                  },
+                  body: JSON.stringify(payload),
+                  signal: AbortSignal.timeout(10_000),
+                }).catch(() => {})
+              })
             }
           }
         }
@@ -392,7 +407,9 @@ function startDesktop() {
           { label: '开启限时授权（2 小时）…', click: () => void confirmAndGrantLocal(120) },
           { type: 'separator' },
           {
-            label: '立即急停并撤销本机控制（全局快捷键）',
+            label: computerGuard.isGranted() && !killSwitchHotkeyRegistered
+              ? '立即急停并撤销本机控制（注意：全局快捷键被系统占用，请用菜单急停）'
+              : '立即急停并撤销本机控制（全局快捷键）',
             accelerator: 'CmdOrCtrl+Shift+K',
             enabled: computerGuard.isGranted(),
             click: () => computerGuard.revoke('menu-kill-switch'),

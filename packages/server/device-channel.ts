@@ -25,7 +25,7 @@ export interface ConnectedComputerDevice {
   platform: string
   granted: boolean
   expiresAt: number | null
-  driverReady: boolean
+  driverReady: boolean | null
   driverDetail: string | null
   connectedAt: number
 }
@@ -63,9 +63,11 @@ export function createDeviceChannel(db: DatabaseSync, options: {
     } catch { /* ignore closed pipe */ }
   }
 
-  function disconnectDevice(sessionId: string, reason = '桌面设备控制通道已断开') {
+  function disconnectDevice(sessionId: string, reason = '桌面设备控制通道已断开', expectedDev?: InternalDevice) {
     const dev = devices.get(sessionId)
     if (!dev || dev.closed) return
+    // Guard against a stale closed stream disconnecting a newly reconnected device instance for the same session!
+    if (expectedDev && dev !== expectedDev) return
     dev.closed = true
     clearInterval(dev.heartbeat)
     devices.delete(sessionId)
@@ -120,7 +122,7 @@ export function createDeviceChannel(db: DatabaseSync, options: {
       platform: input.platform,
       granted: false, // ALWAYS starts disabled (fail-closed) until Desktop explicitly reports human local grant!
       expiresAt: null,
-      driverReady: false,
+      driverReady: null,
       driverDetail: null,
       connectedAt: Date.now(),
       sessionExpiresAt: input.sessionExpiresAt ?? 0,
@@ -138,7 +140,7 @@ export function createDeviceChannel(db: DatabaseSync, options: {
     }
     dev.heartbeat.unref?.()
     devices.set(input.sessionId, dev)
-    input.stream.on('close', () => disconnectDevice(input.sessionId))
+    input.stream.on('close', () => disconnectDevice(input.sessionId, '桌面设备控制通道已断开', dev))
     writeSse(input.stream, 'ready', { deviceId: dev.id, granted: false })
     recordAudit(db, input.deviceName, 'computer.device_connected', { deviceId: dev.id, platform: input.platform })
     return {
@@ -220,14 +222,21 @@ export function createDeviceChannel(db: DatabaseSync, options: {
 
   function getGrantedDevice(): InternalDevice | null {
     const now = Date.now()
-    for (const dev of devices.values()) {
+    for (const dev of Array.from(devices.values())) {
       if (dev.closed) continue
-      if (dev.granted && dev.expiresAt && dev.expiresAt > now) {
-        return dev
+      // Verify live session validity at dispatch time (catches out-of-process CLI revocations immediately).
+      if ((dev.sessionExpiresAt > 0 && dev.sessionExpiresAt <= now) || (options.isSessionActive && !options.isSessionActive(dev.sessionId))) {
+        terminateSession(dev.sessionId, 'session-invalid-at-dispatch')
+        continue
       }
       if (dev.granted && dev.expiresAt && dev.expiresAt <= now) {
         dev.granted = false
         dev.expiresAt = null
+        continue
+      }
+      // Do not dispatch commands when Desktop explicitly reported local driverReady === false.
+      if (dev.granted && dev.expiresAt && dev.expiresAt > now && dev.driverReady !== false) {
+        return dev
       }
     }
     return null

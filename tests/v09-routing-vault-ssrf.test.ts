@@ -140,7 +140,8 @@ test('P1-04: SQLite v3->v4 migration backfills provider locality, persists queue
       payload: { prompt: 'job 1' },
     })
     assert.equal(j1Res.statusCode, 200)
-    await new Promise(r => setTimeout(r, 40))
+    // Wait past the 120ms SSE delta flush interval so emittedOutput reflects 'clean-final'
+    await new Promise(r => setTimeout(r, 170))
 
     const j2Res = await app1.inject({
       method: 'POST',

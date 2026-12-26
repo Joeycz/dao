@@ -1,5 +1,5 @@
 import { constants, lstatSync, mkdirSync, readdirSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
+import { open, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import {
   createBashToolDefinition,
@@ -34,7 +34,17 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(`^${escaped}$`)
 }
 
-function walkWorkspaceFiles(root: string, baseRel = '', limit = 500, out: string[] = []): string[] {
+function isBlockedRelPath(posixRel: string, blockedPrefixes: string[]): boolean {
+  return blockedPrefixes.some(prefix => posixRel === prefix || posixRel.startsWith(prefix + '/'))
+}
+
+function walkWorkspaceFiles(
+  root: string,
+  baseRel = '',
+  limit = 500,
+  out: string[] = [],
+  blockedPrefixes: string[] = [],
+): string[] {
   if (out.length >= limit) return out
   const dir = baseRel ? join(root, baseRel) : root
   let entries: string[]
@@ -46,12 +56,13 @@ function walkWorkspaceFiles(root: string, baseRel = '', limit = 500, out: string
   for (const name of entries) {
     if (out.length >= limit) break
     if (name.startsWith('.')) continue
+    const rel = baseRel ? `${baseRel}/${name}` : name
+    if (isBlockedRelPath(rel, blockedPrefixes)) continue
     const full = join(dir, name)
     const stat = lstatSync(full, { throwIfNoEntry: false })
     if (!stat || stat.isSymbolicLink()) continue
-    const rel = baseRel ? `${baseRel}/${name}` : name
     if (stat.isDirectory()) {
-      walkWorkspaceFiles(root, rel, limit, out)
+      walkWorkspaceFiles(root, rel, limit, out, blockedPrefixes)
     } else if (stat.isFile() && stat.nlink === 1) {
       out.push(rel)
     }
@@ -211,7 +222,13 @@ export function createWorkspaceTools(options: {
       hooks.onActivity()
       const info = inspectPath(logicalPath, true)
       if (!info.isDir) throw new Error('目标不是目录')
-      return readdirSync(info.file).filter(name => !name.startsWith('.')).sort()
+      return readdirSync(info.file)
+        .filter(name => {
+          if (name.startsWith('.')) return false
+          const rel = info.name ? `${info.name}/${name}` : name
+          return !isBlockedRelPath(rel, blockedPrefixes)
+        })
+        .sort()
     },
   }
 
@@ -224,7 +241,12 @@ export function createWorkspaceTools(options: {
       const info = inspectPath(logicalSearchRoot, true)
       if (!info.isDir) return []
       const regex = globToRegExp(pattern)
-      const files = walkWorkspaceFiles(info.file, '', Math.max(opts.limit * 2, 500))
+      const subBlocked = info.name
+        ? blockedPrefixes
+            .filter(p => p.startsWith(info.name + '/'))
+            .map(p => p.slice(info.name.length + 1))
+        : blockedPrefixes
+      const files = walkWorkspaceFiles(info.file, '', Math.max(opts.limit * 2, 500), [], subBlocked)
       const matched: string[] = []
       for (const rel of files) {
         if (regex.test(rel) || regex.test(rel.split('/').at(-1) || '')) {
@@ -256,8 +278,13 @@ export function createWorkspaceTools(options: {
         ? new RegExp(params.pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags)
         : new RegExp(params.pattern, flags)
 
+      const subBlocked = searchTarget.name
+        ? blockedPrefixes
+            .filter(p => p.startsWith(searchTarget.name + '/'))
+            .map(p => p.slice(searchTarget.name.length + 1))
+        : blockedPrefixes
       const files = searchTarget.isDir
-        ? walkWorkspaceFiles(searchTarget.file, '', 500).map(rel => ({
+        ? walkWorkspaceFiles(searchTarget.file, '', 500, [], subBlocked).map(rel => ({
           rel: searchTarget.name ? `${searchTarget.name}/${rel}` : rel,
           abs: join(searchTarget.file, rel),
         }))
@@ -328,17 +355,27 @@ export function createWorkspaceTools(options: {
     async execute(_id, params) {
       hooks.onActivity()
       const target = inspectPath(params.path)
-      const stat = lstatSync(target.file, { throwIfNoEntry: false })
-      if (!stat || !stat.isFile()) throw new Error('待交付的文件不存在')
       const maxDeliverBytes = 15 * 1024 * 1024
-      if (stat.size > maxDeliverBytes) throw new Error('单个交付物不能超过 15 MB')
-      const rawBuf = await readFile(target.file)
+      // Open with O_NOFOLLOW and validate the opened file descriptor directly to prevent TOCTOU swaps.
+      const fh = await open(target.file, constants.O_RDONLY | constants.O_NOFOLLOW)
+      let rawBuf: Buffer
+      let size: number
+      try {
+        const stat = await fh.stat()
+        if (!stat.isFile() || stat.nlink !== 1) throw new Error('待交付目标不是安全的常规文件')
+        if (stat.size > maxDeliverBytes) throw new Error('单个交付物不能超过 15 MB')
+        size = stat.size
+        rawBuf = await fh.readFile()
+      } finally {
+        await fh.close()
+      }
       const filename = target.name.split(sep).at(-1) || 'deliverable.txt'
       const mimeType = mimeFromFilename(filename)
       const isText = mimeType.startsWith('text/') || mimeType.startsWith('application/json')
       const content = isText
         ? scrubSecrets(rawBuf.toString('utf8'), getSecrets())
         : `data:${mimeType};base64,${rawBuf.toString('base64')}`
+      onSideEffect()
       const artifactId = hooks.onSaveArtifact?.({
         content,
         mimeType,
@@ -350,7 +387,7 @@ export function createWorkspaceTools(options: {
       return {
         content: [{
           type: 'text',
-          text: `已将 ${target.name} 打包为正式交付物（${filename}，${(stat.size / 1024).toFixed(1)} KB，[deliverable: ${artifactId}]），用户可直接在对话中预览或下载。`,
+          text: `已将 ${target.name} 打包为正式交付物（${filename}，${(size / 1024).toFixed(1)} KB，[deliverable: ${artifactId}]），用户可直接在对话中预览或下载。`,
         }],
         details: undefined,
       }

@@ -4,7 +4,12 @@ import type { MemoryCategory } from '../../shared/protocol.ts'
 import type { MemoryStore } from '../memory.ts'
 import type { ExecutorHooks } from './types.ts'
 
-export function createMemoryTools(memory: MemoryStore, hooks: ExecutorHooks, readOnly = false): ToolDefinition[] {
+export function createMemoryTools(
+  memory: MemoryStore,
+  hooks: ExecutorHooks,
+  readOnly = false,
+  onSideEffect?: () => void,
+): ToolDefinition[] {
   const searchTool = defineTool({
     name: 'memory_search',
     label: 'memory_search',
@@ -42,6 +47,7 @@ export function createMemoryTools(memory: MemoryStore, hooks: ExecutorHooks, rea
     }),
     async execute(_id, params) {
       hooks.onActivity()
+      onSideEffect?.()
       const saved = memory.saveMemory({
         slug: params.slug,
         content: params.content,
@@ -86,6 +92,7 @@ export function createMemoryTools(memory: MemoryStore, hooks: ExecutorHooks, rea
     }),
     async execute(_id, params) {
       hooks.onActivity()
+      onSideEffect?.()
       const ok = memory.forgetMemory(params.slug)
       return {
         content: [{ type: 'text', text: ok ? `已遗忘长期记忆 ${params.slug}` : `未找到名为 ${params.slug} 的活跃记忆` }],

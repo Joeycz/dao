@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs'
-import { arch, platform, totalmem } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { arch, platform, tmpdir, totalmem } from 'node:os'
+import { basename, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Config } from './config.ts'
 import { listAuditEvents, SCHEMA_VERSION } from './db.ts'
@@ -205,8 +206,30 @@ export async function runDiagnostics(
   }
 }
 
+function computeTreeChecksums(rootDir: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isSymbolicLink()) continue
+      if (entry.isDirectory()) {
+        walk(full)
+      } else if (entry.isFile()) {
+        const rel = relative(rootDir, full).replace(/\\/g, '/')
+        if (rel === 'manifest.json') continue
+        out[rel] = createHash('sha256').update(readFileSync(full)).digest('hex')
+      }
+    }
+  }
+  walk(rootDir)
+  return out
+}
+
 /**
  * Online-safe atomic backup using SQLite VACUUM INTO + workspace/memory/sessions snapshot into a 0600 .tar.gz archive.
+ * Uses os.tmpdir() for staging so read-only Docker containers (`read_only: true`, `tmpfs: [/tmp]`) work reliably.
+ * Note: VACUUM INTO produces a consistent SQLite snapshot; workspace/memory/sessions are copied immediately after.
+ * For cross-volume exact point-in-time consistency, stop active jobs before backup.
  */
 export function backupDataDir(dataDir: string, outArchivePath: string): { archivePath: string; bytes: number; manifest: Record<string, unknown> } {
   const absData = resolve(dataDir)
@@ -216,7 +239,7 @@ export function backupDataDir(dataDir: string, outArchivePath: string): { archiv
     throw new Error(`未找到 Dao 数据库：${dbPath}`)
   }
 
-  const stageParent = mkdtempSync(join(resolve(absData, '..'), '.dao-backup-stage-'))
+  const stageParent = mkdtempSync(join(tmpdir(), 'dao-backup-stage-'))
   const stageDir = join(stageParent, 'dao-backup')
   mkdirSync(stageDir, { recursive: true, mode: 0o700 })
 
@@ -239,13 +262,16 @@ export function backupDataDir(dataDir: string, outArchivePath: string): { archiv
       }
     }
 
+    const checksums = computeTreeChecksums(stageDir)
     const manifest = {
       service: 'dao',
       version: '0.9.0',
       schemaVersion: SCHEMA_VERSION,
       createdAt: new Date().toISOString(),
       included: ['dao.db', ...copiedDirs],
-      encryptionNote: '模型密钥与凭证金库均在 dao.db 内以 AES-256-GCM 加密保存；请妥善以 0600 权限保管备份文件。',
+      checksums,
+      consistencyNote: 'dao.db 通过 SQLite VACUUM INTO 一致性快照导出；workspace/memory/sessions 随后复制。如需严格静默时间点，请先停止运行中任务。',
+      encryptionNote: '模型密钥与凭证金库均在 dao.db 内以 AES-256-GCM 加密保存（密钥材料同库）；请将备份归档视作高敏数据并妥善以 0600 权限保管。',
     }
     writeFileSync(join(stageDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 })
 
@@ -259,11 +285,17 @@ export function backupDataDir(dataDir: string, outArchivePath: string): { archiv
 }
 
 /**
- * Validated restore with automatic pre-restore rollback backup of existing dataDir.
+ * Validated restore with manifest/schema/SHA-256 verification, automatic session invalidation
+ * (prevents resurrected revoked sessions from older snapshots), and automatic pre-restore rollback backup.
  */
-export function restoreDataDir(archivePath: string, targetDataDir: string): {
+export function restoreDataDir(
+  archivePath: string,
+  targetDataDir: string,
+  options: { keepSessions?: boolean } = {},
+): {
   restoredDir: string
   previousBackupDir: string | null
+  revokedSessions: number
   manifest: Record<string, unknown>
 } {
   const absArchive = resolve(archivePath)
@@ -272,7 +304,7 @@ export function restoreDataDir(archivePath: string, targetDataDir: string): {
     throw new Error(`备份文件不存在：${absArchive}`)
   }
 
-  const unpackParent = mkdtempSync(join(resolve(absTarget, '..'), '.dao-restore-stage-'))
+  const unpackParent = mkdtempSync(join(tmpdir(), 'dao-restore-stage-'))
   try {
     execFileSync('tar', ['-xzf', absArchive, '-C', unpackParent], { stdio: 'pipe' })
     const unpackedRoot = join(unpackParent, 'dao-backup')
@@ -281,7 +313,29 @@ export function restoreDataDir(archivePath: string, targetDataDir: string): {
     if (!existsSync(manifestPath) || !existsSync(dbPath)) {
       throw new Error('备份包校验失败：缺少 manifest.json 或 dao.db')
     }
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      service?: string
+      schemaVersion?: number
+      checksums?: Record<string, string>
+    }
+    if (manifest.service !== 'dao') {
+      throw new Error('备份包校验失败：非 Dao 备份清单')
+    }
+    if (typeof manifest.schemaVersion === 'number' && manifest.schemaVersion > SCHEMA_VERSION) {
+      throw new Error(`备份包数据库版本 (v${manifest.schemaVersion}) 高于当前服务版本 (v${SCHEMA_VERSION})`)
+    }
+    if (manifest.checksums && typeof manifest.checksums === 'object') {
+      for (const [rel, expectedSha] of Object.entries(manifest.checksums)) {
+        const full = resolve(unpackedRoot, rel)
+        if (!full.startsWith(unpackedRoot + '/') || !existsSync(full)) {
+          throw new Error(`备份包文件缺失：${rel}`)
+        }
+        const actualSha = createHash('sha256').update(readFileSync(full)).digest('hex')
+        if (actualSha !== expectedSha) {
+          throw new Error(`备份包文件校验和不一致：${rel}`)
+        }
+      }
+    }
 
     // Verify SQLite integrity BEFORE touching existing target directory!
     const testDb = new DatabaseSync(dbPath, { readOnly: true })
@@ -292,6 +346,19 @@ export function restoreDataDir(archivePath: string, targetDataDir: string): {
       }
     } finally {
       testDb.close()
+    }
+
+    // Revoke previously issued sessions in the restored snapshot by default so restoring an older backup
+    // can never resurrect a device session that had been revoked after the backup was taken.
+    let revokedSessions = 0
+    if (!options.keepSessions) {
+      const rwDb = new DatabaseSync(dbPath)
+      try {
+        const res = rwDb.prepare('UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL').run(Date.now())
+        revokedSessions = Number(res.changes ?? 0)
+      } finally {
+        rwDb.close()
+      }
     }
 
     let previousBackupDir: string | null = null
@@ -309,7 +376,7 @@ export function restoreDataDir(archivePath: string, targetDataDir: string): {
           cpSync(src, join(absTarget, sub), { recursive: true })
         }
       }
-      return { restoredDir: absTarget, previousBackupDir, manifest }
+      return { restoredDir: absTarget, previousBackupDir, revokedSessions, manifest }
     } catch (err) {
       // Roll back automatically if anything failed mid-copy.
       rmSync(absTarget, { recursive: true, force: true })

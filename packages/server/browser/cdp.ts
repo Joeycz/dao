@@ -252,6 +252,17 @@ export function createCdpBrowserManager(options: {
   let snapshotInFlight: Promise<void> | null = null
   const refreshTimers = new Set<NodeJS.Timeout>()
 
+  function trackUrlOrigin(url: string | null | undefined) {
+    if (!url || !/^https?:\/\//i.test(url)) return
+    try {
+      const check = classifySensitiveUrl(url, sensitiveSites)
+      if (check.sensitive && check.origin) {
+        sensitiveOrigins.add(check.origin)
+        if (check.tier === 'critical') criticalOrigins.add(check.origin)
+      }
+    } catch { /* ignore malformed URL */ }
+  }
+
   const idleTimer = setInterval(() => {
     if (autoScrubMode === 'off' || !lastActivityAt || !ws) return
     if (retainUntil && Date.now() < retainUntil) return
@@ -375,12 +386,16 @@ export function createCdpBrowserManager(options: {
             const frame = msg.params.frame as { parentId?: string; url?: string } | undefined
             if (frame && !frame.parentId && frame.url) {
               currentUrl = frame.url
+              trackUrlOrigin(frame.url)
             }
             return
           }
           if (msg.method === 'Page.navigatedWithinDocument' && msg.params) {
             const navUrl = msg.params.url as string | undefined
-            if (navUrl) currentUrl = navUrl
+            if (navUrl) {
+              currentUrl = navUrl
+              trackUrlOrigin(navUrl)
+            }
             return
           }
           if (msg.method === 'Page.screencastFrame' && msg.params) {
@@ -462,6 +477,7 @@ export function createCdpBrowserManager(options: {
     }
     currentUrl = url
     currentTitle = title
+    trackUrlOrigin(url)
     return { url, origin, title, readyState, isHtml, textLen }
   }
 
@@ -766,6 +782,47 @@ export function createCdpBrowserManager(options: {
       }
     }
 
+    // Strictly establish & verify CDP Isolated World BEFORE touching any field (including @eN refs).
+    // Fail closed with zero writes and zero submit if an Isolated World cannot be established.
+    let executionContextId: number | undefined
+    let isolatedErr = ''
+    try {
+      const tree = await send('Page.getFrameTree')
+      const frameId = (tree.frameTree as { frame?: { id?: string } } | undefined)?.frame?.id
+      if (!frameId) {
+        isolatedErr = '未获取到主页面 Frame ID'
+      } else {
+        const world = await send('Page.createIsolatedWorld', {
+          frameId,
+          worldName: 'dao-blind-fill',
+          grantUniveralAccess: false,
+        })
+        if (typeof world.executionContextId === 'number') {
+          executionContextId = world.executionContextId
+        } else {
+          isolatedErr = '未返回有效的隔离执行上下文 ID'
+        }
+      }
+    } catch (err) {
+      isolatedErr = err instanceof Error ? err.message : String(err)
+    }
+
+    if (executionContextId === undefined) {
+      if (options.db) {
+        recordAudit(options.db, 'system', 'browser.blind_fill_isolated_world_failed', {
+          origin: meta.origin || input.expectedOrigin,
+          error: isolatedErr.slice(0, 200),
+        })
+      }
+      return {
+        ok: false,
+        origin: meta.origin || input.expectedOrigin,
+        filledFields: [],
+        submitted: false,
+        error: `无法建立可信的 CDP Isolated World 隔离环境（${isolatedErr || '未知错误'}），已中止盲填。请重试或切换人工接管。`,
+      }
+    }
+
     const filledViaRef: string[] = []
     const remainingEntries: Array<{ id: string; kind: string; selector?: string; value: string }> = []
 
@@ -773,13 +830,48 @@ export function createCdpBrowserManager(options: {
       const val = input.values[field.id]
       if (!val) continue
       const isSecret = field.kind === 'password' || field.kind === 'otp'
-      if (field.target && refMap.has(field.target)) {
+      const refEntry = field.target ? refMap.get(field.target) : undefined
+      if (refEntry?.backendDOMNodeId) {
         try {
-          await fill(field.target, val, isSecret)
-          filledViaRef.push(field.id)
-          continue
+          const resolved = await send('DOM.resolveNode', {
+            backendNodeId: refEntry.backendDOMNodeId,
+            executionContextId,
+          })
+          const objectId = (resolved.object as { objectId?: string } | undefined)?.objectId
+          if (objectId) {
+            const callRes = await send('Runtime.callFunctionOn', {
+              objectId,
+              arguments: [{ value: val }, { value: isSecret }, { value: input.expectedOrigin }],
+              functionDeclaration: `function(v, secret, expectedOrigin) {
+                if (expectedOrigin && location.origin && location.origin !== expectedOrigin) return "ORIGIN_MISMATCH";
+                this.focus && this.focus();
+                var proto = this.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                var setter = Object.getOwnPropertyDescriptor(proto, "value") && Object.getOwnPropertyDescriptor(proto, "value").set;
+                if (setter) setter.call(this, v); else this.value = v;
+                if (secret) this.setAttribute("data-dao-blind-filled", "1");
+                this.dispatchEvent(new Event("input", { bubbles: true }));
+                this.dispatchEvent(new Event("change", { bubbles: true }));
+                return "OK";
+              }`,
+              returnByValue: true,
+            })
+            const statusVal = (callRes.result as { value?: string } | undefined)?.value
+            if (statusVal === 'ORIGIN_MISMATCH') {
+              return {
+                ok: false,
+                origin: meta.origin || input.expectedOrigin,
+                filledFields: [...filledViaRef],
+                submitted: false,
+                error: '页面域名已变更，出于防钓鱼保护已中止盲填',
+              }
+            }
+            if (statusVal === 'OK') {
+              filledViaRef.push(field.id)
+              continue
+            }
+          }
         } catch {
-          // Fall through to isolated-world semantic fallback
+          // Fall through to semantic matching still inside the SAME Isolated World.
         }
       }
       remainingEntries.push({
@@ -797,54 +889,14 @@ export function createCdpBrowserManager(options: {
       submitted: false,
     }
 
-    if (remainingEntries.length > 0 || (input.submit && !input.submitTarget)) {
+    const submitRefEntry = input.submitTarget ? refMap.get(input.submitTarget) : undefined
+    if (remainingEntries.length > 0 || (input.submit && !submitRefEntry)) {
       const payload = {
         expectedOrigin: input.expectedOrigin,
         entries: remainingEntries,
-        submit: !!input.submit && !(input.submitTarget && refMap.has(input.submitTarget)),
+        submit: !!input.submit && !submitRefEntry,
         submitSelector: input.submitTarget && !input.submitTarget.startsWith('@e') ? input.submitTarget : undefined,
       }
-      // Strictly require a CDP Isolated World so page scripts cannot inspect or hook the blind-fill code.
-      // Fail closed if an Isolated World cannot be established; NEVER downgrade to the page main world.
-      let executionContextId: number | undefined
-      let isolatedErr = ''
-      try {
-        const tree = await send('Page.getFrameTree')
-        const frameId = (tree.frameTree as { frame?: { id?: string } } | undefined)?.frame?.id
-        if (!frameId) {
-          isolatedErr = '未获取到主页面 Frame ID'
-        } else {
-          const world = await send('Page.createIsolatedWorld', {
-            frameId,
-            worldName: 'dao-blind-fill',
-            grantUniveralAccess: false,
-          })
-          if (typeof world.executionContextId === 'number') {
-            executionContextId = world.executionContextId
-          } else {
-            isolatedErr = '未返回有效的隔离执行上下文 ID'
-          }
-        }
-      } catch (err) {
-        isolatedErr = err instanceof Error ? err.message : String(err)
-      }
-
-      if (executionContextId === undefined) {
-        if (options.db) {
-          recordAudit(options.db, 'system', 'browser.blind_fill_isolated_world_failed', {
-            origin: meta.origin || input.expectedOrigin,
-            error: isolatedErr.slice(0, 200),
-          })
-        }
-        return {
-          ok: false,
-          origin: meta.origin || input.expectedOrigin,
-          filledFields: [...filledViaRef],
-          submitted: false,
-          error: `无法建立可信的 CDP Isolated World 隔离环境（${isolatedErr || '未知错误'}），已中止盲填。请重试或切换人工接管。`,
-        }
-      }
-
       const evalRes = await send('Runtime.evaluate', {
         expression: `(${ISOLATED_BLIND_FILL_SCRIPT})(${JSON.stringify(payload)})`,
         contextId: executionContextId,
@@ -862,9 +914,28 @@ export function createCdpBrowserManager(options: {
       }
     }
 
-    if (input.submit && input.submitTarget && refMap.has(input.submitTarget) && isolatedResult.ok) {
-      await click(input.submitTarget)
-      isolatedResult.submitted = true
+    if (input.submit && submitRefEntry?.backendDOMNodeId && isolatedResult.ok) {
+      const resolved = await send('DOM.resolveNode', {
+        backendNodeId: submitRefEntry.backendDOMNodeId,
+        executionContextId,
+      })
+      const objectId = (resolved.object as { objectId?: string } | undefined)?.objectId
+      if (objectId) {
+        const subRes = await send('Runtime.callFunctionOn', {
+          objectId,
+          arguments: [{ value: input.expectedOrigin }],
+          functionDeclaration: `function(expectedOrigin) {
+            if (expectedOrigin && location.origin && location.origin !== expectedOrigin) return "ORIGIN_MISMATCH";
+            this.scrollIntoView && this.scrollIntoView({ block: "center" });
+            this.click();
+            return "OK";
+          }`,
+          returnByValue: true,
+        })
+        if ((subRes.result as { value?: string } | undefined)?.value === 'OK') {
+          isolatedResult.submitted = true
+        }
+      }
     }
 
     return isolatedResult
@@ -1042,11 +1113,23 @@ export function createCdpBrowserManager(options: {
     reason = 'turn-end',
     scope: 'all' | 'critical' = 'all',
   ): Promise<{ ok: boolean; scrubbedOrigins: string[]; failedOrigins: string[]; error?: string }> {
+    const isManual = reason.startsWith('manual:')
     const targetOrigins = Array.from(scope === 'critical' ? criticalOrigins : sensitiveOrigins)
     retainUntil = null
     ephemeralSecrets.clear()
+
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      if (targetOrigins.length === 0) {
+      if (isManual && endpoint) {
+        try {
+          await ensureConnected()
+        } catch {
+          // Handled below as disconnected failure.
+        }
+      }
+    }
+
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      if (!isManual && targetOrigins.length === 0) {
         return { ok: true, scrubbedOrigins: [], failedOrigins: [] }
       }
       const errMsg = '浏览器 CDP 未连接，无法确认敏感登录态已清理'
@@ -1060,16 +1143,20 @@ export function createCdpBrowserManager(options: {
     const scrubbedOrigins: string[] = []
     const failedOrigins: string[] = []
 
-    // Clear cookies: full wipe for manual/all scope, origin-scoped cookie deletion for critical-only tier
-    // so cleaning a bank/cloud console never logs the user out of normal websites.
+    // Clear cookies strictly by scope:
+    // - `critical` non-manual mode MUST NEVER fall back to global Network.clearBrowserCookies() (preserves normal site logins!).
+    // - `all` or manual wipe clears all browser cookies + all tracked origins (plus current page origin if any).
     let cookiesCleared = false
-    if (scope === 'critical' && targetOrigins.length > 0 && !reason.startsWith('manual:')) {
-      try {
-        const res = await send('Network.getCookies', { urls: targetOrigins })
-        const cookies = Array.isArray(res.cookies)
-          ? res.cookies as Array<{ name?: string; domain?: string; path?: string }>
-          : null
-        if (cookies) {
+    if (scope === 'critical' && !isManual) {
+      if (targetOrigins.length === 0) {
+        cookiesCleared = true
+      } else {
+        try {
+          const res = await send('Network.getCookies', { urls: targetOrigins })
+          if (!Array.isArray(res.cookies)) {
+            throw new Error('CDP 未返回有效的按源 Cookie 列表')
+          }
+          const cookies = res.cookies as Array<{ name?: string; domain?: string; path?: string }>
           for (const c of cookies) {
             if (!c.name) continue
             await send('Network.deleteCookies', {
@@ -1079,13 +1166,11 @@ export function createCdpBrowserManager(options: {
             })
           }
           cookiesCleared = true
+        } catch (err) {
+          errors.push(`scoped-cookies: ${err instanceof Error ? err.message : String(err)}`)
         }
-      } catch {
-        // Fallback to full cookie clear if Network.getCookies isn't supported by target CDP.
       }
-    }
-
-    if (!cookiesCleared) {
+    } else {
       try {
         await send('Network.clearBrowserCookies')
         cookiesCleared = true
@@ -1094,15 +1179,21 @@ export function createCdpBrowserManager(options: {
       }
     }
 
-    for (const origin of targetOrigins) {
+    const originsToClear = new Set(targetOrigins)
+    if (isManual && currentUrl && /^https?:\/\//i.test(currentUrl)) {
+      try { originsToClear.add(new URL(currentUrl).origin) } catch { /* ignore */ }
+    }
+
+    for (const origin of originsToClear) {
       try {
         await send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' })
-        scrubbedOrigins.push(origin)
-        criticalOrigins.delete(origin)
-        if (scope === 'all' || !sensitiveOrigins.has(origin) || reason.startsWith('manual:')) {
+        // Only remove origin from pending scrub sets when BOTH cookies and storage succeeded!
+        if (cookiesCleared) {
+          scrubbedOrigins.push(origin)
+          criticalOrigins.delete(origin)
           sensitiveOrigins.delete(origin)
         } else {
-          sensitiveOrigins.delete(origin)
+          failedOrigins.push(origin)
         }
       } catch (err) {
         failedOrigins.push(origin)

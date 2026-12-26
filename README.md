@@ -63,9 +63,9 @@ DAO_MESH_TLS=proxy ./deploy/mesh/mesh.sh up mesh.example.com
 ```bash
 ./install.sh status               # 查看运行状态
 ./install.sh doctor               # 检查 SQLite / 沙箱 / 浏览器 / 模型 / 磁盘
-./install.sh backup               # SQLite VACUUM INTO 在线一致性备份（含工作区与记忆）
-./install.sh restore <备份.tar.gz> # 校验完整性并恢复（自动保留原数据以支持回滚）
-./install.sh update               # 自动备份并零丢失升级
+./install.sh backup               # SQLite VACUUM INTO 一致性快照 + SHA-256 校验（默认写入 ~/.dao-backups）
+./install.sh restore <备份.tar.gz> # 停服校验完整性并恢复（默认吊销快照中旧设备会话，并保留原数据目录）
+./install.sh update               # 先自动备份（失败即中止升级），再更新代码/镜像并重启
 ./install.sh pair [设备名]         # 签发新设备连接串
 ```
 

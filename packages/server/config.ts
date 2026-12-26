@@ -70,9 +70,13 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
 
   const port = Number(env.DAO_PORT || 5370)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('DAO_PORT 无效')
-  const origin = new URL(socket ? env.DAO_ORIGIN || '' : `http://127.0.0.1:${port}`)
-  if (socket && (!isAbsolute(socket) || !['http:', 'https:'].includes(origin.protocol) || origin.origin !== env.DAO_ORIGIN)) {
+  const rawOrigin = env.DAO_ORIGIN?.trim()
+  const origin = new URL(socket ? (rawOrigin || '') : (rawOrigin || `http://127.0.0.1:${port}`))
+  if (socket && (!isAbsolute(socket) || !['http:', 'https:'].includes(origin.protocol) || origin.origin !== rawOrigin)) {
     throw new Error('私网模式需要绝对路径 DAO_SOCKET 和完整来源 DAO_ORIGIN')
+  }
+  if (!socket && rawOrigin && (!['http:', 'https:'].includes(origin.protocol) || origin.origin !== rawOrigin)) {
+    throw new Error('DAO_ORIGIN 必须为完整的 http:// 或 https:// 来源地址')
   }
   const dataDir = resolve(env.DAO_HOME || '.dao')
   mkdirSync(dataDir, { recursive: true, mode: 0o700 })

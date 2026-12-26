@@ -43,21 +43,34 @@ export function createWebTools(options: {
         const resolvedHeaders: Record<string, string> = {
           'User-Agent': 'DaoAgent/0.9',
         }
+        let carriedCredentials = false
         for (const [k, v] of Object.entries(params.headers ?? {})) {
-          resolvedHeaders[k] = await options.secrets.resolveString(v, {
+          const resolved = await options.secrets.resolveString(v, {
             purpose: `${params.method ?? 'GET'} ${parsed.origin}${parsed.pathname}`,
             scope: parsed.origin,
             actionKind: 'http.request',
             approve: ctx.hooks.approve,
           })
+          if (resolved !== v || /^(authorization|cookie|proxy-authorization|x-api-key)$/i.test(k)) {
+            carriedCredentials = true
+          }
+          resolvedHeaders[k] = resolved
+        }
+
+        const method = (params.method ?? 'GET').toUpperCase()
+        if (method !== 'GET') {
+          ctx.onSideEffect()
         }
 
         const res = await safeFetchWithRedirects(parsed.href, {
-          method: params.method ?? 'GET',
+          method,
           headers: resolvedHeaders,
-          body: params.method === 'POST' ? params.body : undefined,
+          body: method === 'POST' ? params.body : undefined,
           signal: AbortSignal.any([ctx.hooks.signal, AbortSignal.timeout(15_000)]),
-        }, { allowPrivate: options.allowPrivateUrls })
+        }, {
+          allowPrivate: options.allowPrivateUrls,
+          blockCrossOriginWithCredentials: carriedCredentials,
+        })
         const contentType = res.headers.get('content-type') || ''
         const rawText = await res.text()
         const cleaned = /text\/html/i.test(contentType) ? stripHtml(rawText) : rawText

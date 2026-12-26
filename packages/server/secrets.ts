@@ -240,7 +240,7 @@ export function createSecretsVault(
       throw new Error(`凭证 ${name} 为 never 级别，禁止智能体调用`)
     }
 
-    const cleanScope = opts.scope?.trim().slice(0, 120) || null
+    const cleanScope = opts.scope?.trim() || null
     const grantTarget = cleanScope ? `${name}@${cleanScope}` : name
     const kind: ActionKind = opts.actionKind ?? 'http.request'
 
@@ -248,7 +248,7 @@ export function createSecretsVault(
       if (!opts.approve) {
         throw new Error(`凭证 ${name} 需要人工审批授权（ask 级别）`)
       }
-      const scopeHint = cleanScope ? `（仅限目标 ${cleanScope}）` : ''
+      const scopeHint = cleanScope ? `（仅限目标 ${cleanScope.slice(0, 120)}）` : ''
       const approved = await opts.approve({
         kind,
         title: `授权使用凭证 ${name}`,
@@ -260,10 +260,19 @@ export function createSecretsVault(
         recordAudit(db, 'owner', 'secret.denied', { name, scope: cleanScope, purpose: opts.purpose })
         throw new Error(`用户拒绝授权使用凭证 ${name}`)
       }
+      // Re-read row after approval in case the secret was deleted or downgraded to `never` while waiting.
+      const freshRow = db.prepare('SELECT * FROM secrets WHERE name = ?').get(name) as SecretRow | undefined
+      if (!freshRow) throw new Error(`凭证 ${name} 已被删除`)
+      if (freshRow.level === 'never') {
+        recordAudit(db, 'agent', 'secret.blocked_never', { name, purpose: opts.purpose })
+        throw new Error(`凭证 ${name} 已调整为 never 级别，禁止智能体调用`)
+      }
       grant({ kind: 'secret', target: name, scope: cleanScope, ttlMs: DEFAULT_GRANT_TTL_MS, grantedBy: 'approval' })
+      recordAudit(db, 'agent', 'secret.used', { name, scope: cleanScope, level: freshRow.level, purpose: opts.purpose.slice(0, 120) })
+      return decrypt(freshRow.value_enc)
     }
 
-    recordAudit(db, 'agent', 'secret.used', { name, scope: cleanScope || null, level: row.level, purpose: opts.purpose.slice(0, 120) })
+    recordAudit(db, 'agent', 'secret.used', { name, scope: cleanScope, level: row.level, purpose: opts.purpose.slice(0, 120) })
     return decrypt(row.value_enc)
   }
 

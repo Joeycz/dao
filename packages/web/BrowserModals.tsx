@@ -61,7 +61,7 @@ export function BlindInputModal({ request, post }: {
 
       <p className="privacy-banner">
         <ShieldAlert size={15} />
-        <span>安全盲填承诺：你输入的内容仅经控制面直接写入远程浏览器隔离环境（Isolated World），<strong>绝不写入聊天记录、数据库或模型上下文</strong>，且对本回合页面回显自动脱敏。</span>
+        <span>安全盲填说明：你输入的内容仅经控制面通过 CDP Isolated World 直接写入当前确认域名的目标输入框（页面本身会接收登录输入），<strong>绝不写入聊天记录、数据库或模型上下文</strong>，且页面回显（含短验证码）会自动脱敏。</span>
       </p>
 
       {request.reason && <p className="tab-hint">{request.reason}</p>}

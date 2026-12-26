@@ -102,8 +102,8 @@ async function probeProviderConnection(baseUrl: string, apiKey: string) {
     if (probe.status === 401 || probe.status === 403) {
       throw new RequestError(400, '模型密钥校验失败（401/403），请检查 API Key')
     }
-    if (probe.status >= 500) {
-      throw new RequestError(400, `模型上游服务返回 ${probe.status}，请稍后再试`)
+    if (!probe.ok) {
+      throw new RequestError(400, `模型接口探测返回 HTTP ${probe.status}，请检查 Base URL 是否正确`)
     }
   } catch (err) {
     if (err instanceof RequestError) throw err
@@ -144,32 +144,51 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   }
   const blockedInternalPeers = new Set<string>()
   let browserPeerLastResolveAt = 0
+  let browserPeerLastFailedAt = 0
+  let browserPeerResolvePromise: Promise<void> | null = null
   function normalizeRemoteIp(addr: string | undefined): string {
     if (!addr) return ''
     return addr.startsWith('::ffff:') ? addr.slice(7) : addr
   }
   async function refreshBlockedInternalPeers(): Promise<void> {
     if (config.deployProfile !== 'docker-local' || !config.browserWsEndpoint) return
-    if (Date.now() - browserPeerLastResolveAt < 30_000) return
-    browserPeerLastResolveAt = Date.now()
-    try {
-      const host = new URL(config.browserWsEndpoint).hostname.replace(/^\[|\]$/g, '')
-      if (!host || host === 'localhost' || host === '127.0.0.1' || host === '::1') return
-      if (isIP(host)) {
-        blockedInternalPeers.clear()
-        blockedInternalPeers.add(host)
-        return
-      }
-      const resolved = await lookup(host, { all: true })
-      blockedInternalPeers.clear()
-      for (const r of resolved) {
-        if (r.address && r.address !== '127.0.0.1' && r.address !== '::1') {
-          blockedInternalPeers.add(normalizeRemoteIp(r.address))
+    const now = Date.now()
+    if (browserPeerLastResolveAt > 0 && now - browserPeerLastResolveAt < 30_000) return
+    if (browserPeerLastResolveAt === 0 && now - browserPeerLastFailedAt < 2_000) return
+    if (!browserPeerResolvePromise) {
+      browserPeerResolvePromise = (async () => {
+        try {
+          const host = new URL(config.browserWsEndpoint!).hostname.replace(/^\[|\]$/g, '')
+          if (!host || host === 'localhost' || host === '127.0.0.1' || host === '::1') {
+            browserPeerLastResolveAt = Date.now()
+            return
+          }
+          if (isIP(host)) {
+            blockedInternalPeers.clear()
+            blockedInternalPeers.add(host)
+            browserPeerLastResolveAt = Date.now()
+            return
+          }
+          const resolved = await lookup(host, { all: true })
+          blockedInternalPeers.clear()
+          for (const r of resolved) {
+            if (r.address && r.address !== '127.0.0.1' && r.address !== '::1') {
+              blockedInternalPeers.add(normalizeRemoteIp(r.address))
+            }
+          }
+          if (blockedInternalPeers.size > 0) {
+            browserPeerLastResolveAt = Date.now()
+          } else {
+            browserPeerLastFailedAt = Date.now()
+          }
+        } catch {
+          browserPeerLastFailedAt = Date.now()
+        } finally {
+          browserPeerResolvePromise = null
         }
-      }
-    } catch {
-      // Browser hostname may not be resolvable yet during startup.
+      })()
     }
+    await browserPeerResolvePromise
   }
   const provider = createProviderStore(db, config, auth.sessionSecret, {
     isSandboxHealthy: () => sandboxHealthy,
@@ -592,7 +611,14 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         throw new RequestError(403, '服务端已锁定模型配置，请联系管理员通过环境变量调整')
       }
 
-      const effectiveKey = body.apiKey && body.apiKey.trim() !== '' ? body.apiKey.trim() : provider.get().apiKey
+      const currentProv = provider.get()
+      const nextOrigin = new URL(body.baseUrl).origin
+      const prevOrigin = currentProv.configured ? (() => { try { return new URL(currentProv.baseUrl).origin } catch { return '' } })() : ''
+      const suppliedKey = body.apiKey?.trim() || ''
+      if (!suppliedKey && currentProv.configured && prevOrigin && nextOrigin !== prevOrigin) {
+        throw new RequestError(400, '变更模型服务地址后请重新填写对应服务的 API Key，禁止将旧密钥发送至新域名')
+      }
+      const effectiveKey = suppliedKey || currentProv.apiKey
       if (!effectiveKey) throw new RequestError(400, '请填写有效的 API Key')
       if (body.testConnection) await probeProviderConnection(body.baseUrl, effectiveKey)
 
@@ -634,9 +660,16 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       if (provider.get().locked) throw new RequestError(403, '服务端已锁定模型配置')
 
       const existingMatch = body.id ? provider.resolveRole('primary', body.id).find(p => p.id === body.id) : undefined
-      const effectiveKey = body.apiKey && body.apiKey.trim() !== ''
-        ? body.apiKey.trim()
-        : (existingMatch?.apiKey || provider.get().apiKey)
+      const nextOrigin = new URL(body.baseUrl).origin
+      const suppliedKey = body.apiKey?.trim() || ''
+      if (!suppliedKey) {
+        const reuseSource = existingMatch
+        const sourceOrigin = reuseSource ? (() => { try { return new URL(reuseSource.baseUrl).origin } catch { return '' } })() : ''
+        if (!reuseSource || (sourceOrigin && nextOrigin !== sourceOrigin)) {
+          throw new RequestError(400, '新增模型源或变更接口域名时必须显式填写 API Key，禁止复用其他服务商密钥')
+        }
+      }
+      const effectiveKey = suppliedKey || existingMatch!.apiKey
       if (!effectiveKey) throw new RequestError(400, '请填写有效的 API Key')
       if (body.testConnection) await probeProviderConnection(body.baseUrl, effectiveKey)
 

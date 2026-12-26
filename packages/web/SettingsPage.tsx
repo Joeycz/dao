@@ -57,6 +57,7 @@ export function SettingsPage({
   const [computerDevices, setComputerDevices] = useState<Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>>([])
   const [newCode, setNewCode] = useState<{ code: string; connectUrl: string; expiresAt: number } | null>(null)
   const [copied, setCopied] = useState<'idle' | 'ok' | 'fail'>('idle')
+  const [scrubNotice, setScrubNotice] = useState('')
   const [notifyPerm, setNotifyPerm] = useState<string>(() => (
     typeof window !== 'undefined' && 'Notification' in window ? window.Notification.permission : 'unsupported'
   ))
@@ -128,8 +129,16 @@ export function SettingsPage({
   }
 
   async function handleScrubBrowser() {
-    const res = await post('/browser/scrub')
-    if (res.status === 'ok') await refreshAll()
+    setScrubNotice('')
+    const res = await post<{ ok: boolean; scrubbedOrigins?: string[]; error?: string }>('/browser/scrub')
+    if (res.status === 'ok') {
+      if (!res.data.ok) {
+        setScrubNotice(`清理未完成：${res.data.error || '浏览器未连接或部分站点清理失败'}`)
+      } else {
+        setScrubNotice('已清空云端浏览器登录态与敏感存储。')
+      }
+      await refreshAll()
+    }
   }
 
   async function handleRevokeComputer(deviceId: string) {
@@ -363,6 +372,7 @@ export function SettingsPage({
                 </div>
               )}
             </div>
+            {scrubNotice && <p className="tab-hint" role="status" style={{ marginTop: 8 }}>{scrubNotice}</p>}
           </section>
 
           <section className="card">

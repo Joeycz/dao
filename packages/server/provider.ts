@@ -202,10 +202,12 @@ export function createProviderStore(
   function resolveRole(
     role: ProviderRole,
     overrideId?: string,
-    options: { allowFailover?: boolean } = {},
+    options: { allowFailover?: boolean; restrictToPrivate?: boolean } = {},
   ): ResolvedProvider[] {
     if (config.providerLocked) {
       if (!config.apiKey) return []
+      const lockedLocality = inferProviderLocality(config.baseUrl)
+      if (options.restrictToPrivate && lockedLocality !== 'private') return []
       return [{
         id: 'env-locked',
         name: '环境变量锁定配置',
@@ -213,13 +215,14 @@ export function createProviderStore(
         baseUrl: config.baseUrl,
         model: config.model,
         roles: ['primary', 'fast', 'vision'],
-        locality: inferProviderLocality(config.baseUrl),
+        locality: lockedLocality,
         priority: 0,
       }]
     }
 
+    const dbRows = loadDbRows()
     const allEnabled: ResolvedProvider[] = []
-    for (const row of loadDbRows()) {
+    for (const row of dbRows) {
       if (row.enabled !== 1) continue
       try {
         const apiKey = decrypt(row.api_key_enc)
@@ -237,7 +240,7 @@ export function createProviderStore(
       } catch { /* skip unreadable entry */ }
     }
 
-    if (allEnabled.length === 0 && config.apiKey) {
+    if (allEnabled.length === 0 && dbRows.length === 0 && config.apiKey) {
       allEnabled.push({
         id: 'env-default',
         name: '默认环境变量',
@@ -255,34 +258,45 @@ export function createProviderStore(
       if (item && !ordered.some(x => x.id === item.id)) ordered.push(item)
     }
 
-    const explicitMatch = overrideId ? allEnabled.find(p => p.id === overrideId) : undefined
-    if (explicitMatch) {
-      pushUnique(explicitMatch)
-      if (options.allowFailover === false) {
-        return ordered
+    let forcedPrivate = options.restrictToPrivate === true
+    if (overrideId) {
+      const explicitMatch = allEnabled.find(p => p.id === overrideId)
+      if (!explicitMatch) {
+        // Explicit provider was disabled, deleted, or unreadable:
+        // - If allowFailover === false, fail closed (NEVER reroute to a different provider).
+        // - If the disabled row was marked private, NEVER silently fail over to an external provider!
+        if (options.allowFailover === false) return []
+        const disabledRow = dbRows.find(r => r.id === overrideId)
+        if (!disabledRow) return []
+        const disabledLocality = disabledRow.locality === 'private' ? 'private' : inferProviderLocality(disabledRow.base_url)
+        if (disabledLocality === 'private') forcedPrivate = true
+      } else {
+        if (forcedPrivate && explicitMatch.locality !== 'private') return []
+        pushUnique(explicitMatch)
+        if (options.allowFailover === false) return ordered
+        if (explicitMatch.locality === 'private') forcedPrivate = true
       }
     }
 
-    // Strict data-boundary rule: if the chosen/highest-priority provider is `private` (local/intranet),
-    // NEVER silently fail over to an `external` public cloud model without explicit user authorization!
-    const anchor = explicitMatch
+    // Strict data-boundary rule: if the chosen/highest-priority provider is `private`,
+    // NEVER silently fail over to an `external` public cloud model!
+    const anchor = ordered[0]
       ?? allEnabled.find(p => p.roles.includes(role))
       ?? allEnabled.find(p => p.roles.includes('primary'))
       ?? allEnabled[0]
-    const restrictToPrivate = anchor?.locality === 'private'
-    const eligible = restrictToPrivate ? allEnabled.filter(p => p.locality === 'private') : allEnabled
+    if (anchor?.locality === 'private') forcedPrivate = true
+    const eligible = forcedPrivate ? allEnabled.filter(p => p.locality === 'private') : allEnabled
 
     for (const p of eligible) {
       if (p.roles.includes(role)) pushUnique(p)
     }
-    // Fallback to primary providers if requested role has no dedicated match (e.g. fast falls back to primary).
     for (const p of eligible) {
       if (p.roles.includes('primary')) pushUnique(p)
     }
     for (const p of eligible) {
       pushUnique(p)
     }
-    return ordered
+    return options.allowFailover === false ? ordered.slice(0, 1) : ordered
   }
 
   function get(): RuntimeProvider {
@@ -367,7 +381,8 @@ export function createProviderStore(
 
     const nextName = (input.name?.trim() || existing?.name || nextModel).slice(0, 64)
     const nextRoles = normalizeRoles(input.roles ?? (existing ? JSON.parse(existing.roles_json) as ProviderRole[] : ['primary', 'fast']))
-    const nextLocality: ProviderLocality = input.locality ?? inferProviderLocality(nextBaseUrl)
+    const nextLocality: ProviderLocality = input.locality
+      ?? (existing && existing.base_url === nextBaseUrl && existing.locality === 'private' ? 'private' : inferProviderLocality(nextBaseUrl))
     const nextPriority = Number.isInteger(input.priority) ? input.priority! : (existing?.priority ?? 0)
     const nextEnabled = input.enabled === undefined ? (existing ? existing.enabled : 1) : (input.enabled ? 1 : 0)
     const now = Date.now()
