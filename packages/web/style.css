@@ -397,10 +397,11 @@ header { padding: 20px clamp(16px, 3vw, 42px) }
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-  margin-top: 12px;
+  margin: 10px 0 12px;
 }
 .browser-card {
-  width: min(350px, 100%);
+  width: min(320px, 100%);
+  flex: 0 1 320px;
   padding: 12px;
   border-radius: 16px;
   background: var(--surface);
@@ -426,8 +427,16 @@ header { padding: 20px clamp(16px, 3vw, 42px) }
   justify-content: center;
   flex: none;
 }
-.browser-card-meta { min-width: 0 }
-.browser-card-meta strong { display: block; font-size: 13.5px; font-weight: 600; line-height: 1.3 }
+.browser-card-meta { flex: 1; min-width: 0 }
+.browser-card-meta strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .browser-card-meta span {
   display: block;
   font-size: 12px;
@@ -790,6 +799,76 @@ dd { text-align: right; overflow-wrap: anywhere }
 .live-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 500 }
 .takeover-banner { background: var(--tint); border-left: 3px solid var(--primary); border-radius: 8px; padding: 9px 12px; font-size: 13px; line-height: 1.55 }
 .takeover-banner small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px }
+.browser-tabstrip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 3px 2px;
+  scrollbar-width: thin;
+}
+.browser-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 190px;
+  min-width: 86px;
+  height: 30px;
+  padding: 0 6px 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  flex: 0 0 auto;
+  user-select: none;
+  transition: background .15s, border-color .15s, color .15s;
+}
+.browser-tab:hover { color: var(--ink); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)) }
+.browser-tab.active {
+  background: var(--tint);
+  border-color: var(--accent);
+  color: var(--ink);
+  font-weight: 600;
+}
+.browser-tab-ico { flex: none; opacity: .75 }
+.browser-tab.active .browser-tab-ico { color: var(--accent); opacity: 1 }
+.browser-tab-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.browser-tab-close {
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  padding: 0;
+  border-radius: 5px;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.browser-tab-close:hover { background: color-mix(in srgb, var(--warning) 18%, transparent); color: var(--warning) }
+.browser-tab-new {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px dashed var(--line);
+  background: var(--paper);
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.browser-tab-new:hover { color: var(--accent); border-color: var(--accent); background: var(--tint) }
 .browser-nav { display: flex; gap: 5px; align-items: center; flex-wrap: nowrap }
 .browser-nav input, .browser-ime input { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; height: 32px; background: var(--paper) }
 .browser-stage { position: relative; background: #141716; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; outline: none; min-height: 240px }

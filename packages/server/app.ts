@@ -23,10 +23,12 @@ import { createLlmProxy } from './llm-proxy.ts'
 import { createLocalCallerInspector, type LocalCallerInspector } from './localcaller.ts'
 import { createMcpHost } from './mcp.ts'
 import { createMemoryStore } from './memory.ts'
+import { assertSafeOutboundUrl } from './net-guard.ts'
 import { createAuditNotificationSink, type NotificationSink } from './notify.ts'
 import { runDiagnostics } from './ops.ts'
 import { createProviderStore, inferProviderApi, normalizeProviderBaseUrl, resolveProviderEndpointUrl } from './provider.ts'
 import { probeSandboxHealth } from './sandbox-worker.ts'
+import { scrubSecrets } from './scrub.ts'
 import { createScheduleTools } from './schedule-tools.ts'
 import { createScheduler, type Scheduler } from './scheduler.ts'
 import { createSecretsVault } from './secrets.ts'
@@ -304,7 +306,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     notify,
     emit: ev => emitStreamEvent?.(ev),
   })
-  const browserTouchedJobs = new Set<string>()
+  const browserTouchedTabs = new Map<string, Set<string>>()
   const browserToolsFactory = createBrowserTools({
     browser,
     interactions: browserInteractions,
@@ -314,7 +316,15 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     blockedPathPrefixes: config.orgPolicy.blockedPathPrefixes,
     sensitiveSites: config.sensitiveSites,
     allowPrivateUrls: options.allowPrivateWebFetch,
-    onBrowserTouched: jobId => browserTouchedJobs.add(jobId),
+    onBrowserTouched: (jobId, tabId) => {
+      let set = browserTouchedTabs.get(jobId)
+      if (!set) {
+        set = new Set<string>()
+        browserTouchedTabs.set(jobId, set)
+      }
+      if (tabId) set.add(tabId)
+      else set.add('__active__')
+    },
   })
   const computerToolsFactory = createComputerTools({ deviceChannel, secrets })
   let schedulerRef: Scheduler | null = null
@@ -482,11 +492,32 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       }
     },
     async onJobDone(job) {
-      if (browserTouchedJobs.delete(job.id) && browser.configured()) {
-        try {
-          const shot = await browser.screenshot()
-          timeline.saveMediaArtifact(job.id, `data:image/png;base64,${shot.base64Png}`, 'image/png')
-        } catch { /* best-effort final card snapshot */ }
+      const touched = browserTouchedTabs.get(job.id)
+      browserTouchedTabs.delete(job.id)
+      if (touched && touched.size > 0 && browser.configured()) {
+        const prevActiveId = browser.status().activeTabId
+        const explicitTabIds = Array.from(touched).filter(id => id !== '__active__')
+        const targetIds: Array<string | undefined> = explicitTabIds.length > 0
+          ? explicitTabIds.slice(0, 6)
+          : [prevActiveId ?? undefined]
+        const secretsNow = allSecrets()
+        for (const tid of targetIds) {
+          try {
+            const info = tid ? browser.getTabInfo(tid) : null
+            if (tid && !info) continue
+            if (info && (!info.url || info.url === 'about:blank')) continue
+            const shot = await browser.screenshot(tid)
+            if (!shot.url || shot.url === 'about:blank') continue
+            timeline.saveMediaArtifact(job.id, `data:image/png;base64,${shot.base64Png}`, 'image/png', {
+              title: scrubSecrets(shot.title || '', secretsNow) || undefined,
+              tabId: shot.tabId,
+              pageUrl: scrubSecrets(shot.url, secretsNow),
+            })
+          } catch { /* best-effort final per-tab card snapshot */ }
+        }
+        if (prevActiveId && browser.getTabInfo(prevActiveId) && browser.status().activeTabId !== prevActiveId) {
+          await browser.activateTab(prevActiveId).catch(() => {})
+        }
       }
       await browser.onTurnFinished()
       try { schedulerRef?.onJobCompleted(job) } catch { /* non-fatal */ }
@@ -1045,9 +1076,15 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       browserStreams.add(entry)
       stream.on('close', cleanup)
       try {
-        unsubscribe = await browser.subscribeScreencast(frame => {
-          if (closed || stream.writableNeedDrain) return
-          stream.write(`event: frame\ndata: ${JSON.stringify(frame)}\n\n`)
+        unsubscribe = await browser.subscribeScreencast({
+          onFrame: frame => {
+            if (closed || stream.writableNeedDrain) return
+            stream.write(`event: frame\ndata: ${JSON.stringify(frame)}\n\n`)
+          },
+          onTabs: (tabs, activeTabId) => {
+            if (closed || stream.writableNeedDrain) return
+            stream.write(`event: tabs\ndata: ${JSON.stringify({ tabs, activeTabId })}\n\n`)
+          },
         })
         if (!closed) {
           stream.write(`event: ready\ndata: ${JSON.stringify(browser.status())}\n\n`)
@@ -1088,7 +1125,20 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
           action: z.enum(['goto', 'back', 'forward', 'reload']),
           url: z.string().url().optional(),
         }),
+        z.object({
+          kind: z.literal('tab'),
+          action: z.enum(['activate', 'new', 'close']),
+          tabId: z.string().min(1).max(128).optional(),
+          url: z.string().url().optional(),
+        }),
       ]).parse(req.body)
+      if ((body.kind === 'nav' || body.kind === 'tab') && body.url && body.url !== 'about:blank') {
+        try {
+          await assertSafeOutboundUrl(body.url, { allowPrivate: options.allowPrivateWebFetch })
+        } catch (err) {
+          throw new RequestError(400, err instanceof Error ? err.message : '不允许访问该目标地址')
+        }
+      }
       const state = await browser.dispatchHumanInput(body)
       return { ok: true, ...state }
     })

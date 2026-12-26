@@ -22,7 +22,15 @@ export interface ExecutorHooks {
   onUsage?: (usage: JobUsage) => void
   onAttempt?: (attempt: JobAttempt) => void
   onCompaction?: (record: CompactionRecord) => void
-  onSaveArtifact?: (artifact: { content: string; mimeType?: string; filename?: string; title?: string; kind?: ArtifactKind }) => string
+  onSaveArtifact?: (artifact: {
+    content: string
+    mimeType?: string
+    filename?: string
+    title?: string
+    kind?: ArtifactKind
+    tabId?: string | null
+    pageUrl?: string | null
+  }) => string
   onSteerReady?: (steerFn: ((note: string) => Promise<void>) | null) => void
   onWaitStateChange?: (waiting: boolean, reason?: WaitingReason) => void
   approve: (request: ActionRequest) => Promise<boolean>

@@ -171,6 +171,13 @@ export type JobAttempt = {
 
 export type ArtifactKind = 'general' | 'approval' | 'media' | 'deliverable'
 
+export type BrowserTabInfo = {
+  id: string
+  url: string
+  title: string
+  active: boolean
+}
+
 export type JobMediaArtifact = {
   id: string
   mimeType: string
@@ -180,6 +187,8 @@ export type JobMediaArtifact = {
   title?: string | null
   byteSize?: number
   kind?: ArtifactKind
+  tabId?: string | null
+  pageUrl?: string | null
 }
 
 export type Job = {
@@ -366,6 +375,8 @@ export type ArtifactPayload = {
   filename?: string | null
   title?: string | null
   kind?: ArtifactKind
+  tabId?: string | null
+  pageUrl?: string | null
   createdAt?: number
 }
 

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  ArrowLeft, ArrowRight, Check, Eye, EyeOff, Globe, Lock, Maximize2, Minimize2, RefreshCw, ShieldAlert, Trash2, X,
+  ArrowLeft, ArrowRight, Check, Eye, EyeOff, Globe, Lock, Maximize2, Minimize2, Plus, RefreshCw, ShieldAlert, Trash2, X,
 } from 'lucide-react'
-import type { BlindInputRequest, BrowserTakeoverRequest } from '../shared/protocol.ts'
+import type { BlindInputRequest, BrowserTabInfo, BrowserTakeoverRequest } from '../shared/protocol.ts'
 import type { Post } from './client.ts'
 
 export function BlindInputModal({ request, post }: {
@@ -131,6 +131,7 @@ export interface LiveBrowserFrame {
   height: number
   url: string
   title: string
+  tabId: string | null
   timestamp: number
 }
 
@@ -139,6 +140,8 @@ export interface LiveBrowserStreamState {
   status: 'idle' | 'connecting' | 'live' | 'error'
   currentUrl: string
   currentTitle: string
+  activeTabId: string | null
+  tabs: BrowserTabInfo[]
 }
 
 export function useLiveBrowserStream(enabled: boolean): LiveBrowserStreamState {
@@ -146,10 +149,13 @@ export function useLiveBrowserStream(enabled: boolean): LiveBrowserStreamState {
   const [status, setStatus] = useState<'idle' | 'connecting' | 'live' | 'error'>('idle')
   const [currentUrl, setCurrentUrl] = useState('')
   const [currentTitle, setCurrentTitle] = useState('')
+  const [activeTabId, setActiveTabId] = useState<string | null>(null)
+  const [tabs, setTabs] = useState<BrowserTabInfo[]>([])
 
   useEffect(() => {
     if (!enabled) {
       setStatus('idle')
+      setFrame(null)
       return
     }
     let disposed = false
@@ -178,6 +184,18 @@ export function useLiveBrowserStream(enabled: boolean): LiveBrowserStreamState {
       watchdogTimer = window.setTimeout(scheduleReconnect, 35_000)
     }
 
+    const applyTabsUpdate = (nextTabs?: BrowserTabInfo[], nextActiveId?: string | null) => {
+      if (!Array.isArray(nextTabs)) return
+      setTabs(nextTabs)
+      const resolvedActive = nextActiveId ?? nextTabs.find(t => t.active)?.id ?? null
+      setActiveTabId(resolvedActive)
+      const activeEntry = nextTabs.find(t => t.id === resolvedActive) ?? nextTabs.find(t => t.active)
+      if (activeEntry) {
+        if (activeEntry.url) setCurrentUrl(activeEntry.url)
+        if (activeEntry.title !== undefined) setCurrentTitle(activeEntry.title)
+      }
+    }
+
     const connect = () => {
       if (disposed) return
       clearTimers()
@@ -190,9 +208,26 @@ export function useLiveBrowserStream(enabled: boolean): LiveBrowserStreamState {
         touchWatchdog()
         setStatus('live')
         try {
-          const info = JSON.parse((ev as MessageEvent).data) as { currentUrl?: string; currentTitle?: string }
+          const info = JSON.parse((ev as MessageEvent).data) as {
+            currentUrl?: string
+            currentTitle?: string
+            activeTabId?: string | null
+            tabs?: BrowserTabInfo[]
+          }
           if (info.currentUrl) setCurrentUrl(info.currentUrl)
           if (info.currentTitle) setCurrentTitle(info.currentTitle)
+          applyTabsUpdate(info.tabs, info.activeTabId)
+        } catch { /* ignore */ }
+      })
+      es.addEventListener('tabs', ev => {
+        attempt = 0
+        touchWatchdog()
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as {
+            tabs?: BrowserTabInfo[]
+            activeTabId?: string | null
+          }
+          applyTabsUpdate(payload.tabs, payload.activeTabId)
         } catch { /* ignore */ }
       })
       es.addEventListener('ping', () => touchWatchdog())
@@ -202,7 +237,14 @@ export function useLiveBrowserStream(enabled: boolean): LiveBrowserStreamState {
         setStatus('live')
         try {
           const raw = JSON.parse((ev as MessageEvent).data) as {
-            data: string; width: number; height: number; url: string; title: string; timestamp?: number
+            data: string
+            width: number
+            height: number
+            url: string
+            title: string
+            tabId?: string | null
+            tabs?: BrowserTabInfo[]
+            timestamp?: number
           }
           const prefix = raw.data.startsWith('iVBOR') ? 'data:image/png;base64,' : 'data:image/jpeg;base64,'
           const next: LiveBrowserFrame = {
@@ -211,11 +253,14 @@ export function useLiveBrowserStream(enabled: boolean): LiveBrowserStreamState {
             height: raw.height || 800,
             url: raw.url || '',
             title: raw.title || '',
+            tabId: raw.tabId ?? null,
             timestamp: raw.timestamp || Date.now(),
           }
           setFrame(next)
           if (next.url) setCurrentUrl(next.url)
           if (next.title) setCurrentTitle(next.title)
+          if (next.tabId) setActiveTabId(next.tabId)
+          if (Array.isArray(raw.tabs)) setTabs(raw.tabs)
         } catch { /* ignore */ }
       })
       es.addEventListener('error', () => scheduleReconnect())
@@ -229,7 +274,18 @@ export function useLiveBrowserStream(enabled: boolean): LiveBrowserStreamState {
     }
   }, [enabled])
 
-  return { frame, status, currentUrl, currentTitle }
+  return { frame, status, currentUrl, currentTitle, activeTabId, tabs }
+}
+
+function formatTabLabel(tab: BrowserTabInfo): string {
+  const title = (tab.title || '').trim()
+  if (title) return title
+  if (tab.url && /^https?:\/\//i.test(tab.url)) {
+    try {
+      return new URL(tab.url).hostname.replace(/^www\./, '')
+    } catch { /* fallback */ }
+  }
+  return '新标签页'
 }
 
 export function LiveBrowserViewport({ takeover, post, stream, compact, onExpandToggle, expanded, onFinished }: {
@@ -243,12 +299,14 @@ export function LiveBrowserViewport({ takeover, post, stream, compact, onExpandT
 }) {
   const [urlBar, setUrlBar] = useState(stream.currentUrl || takeover?.url || '')
   const [title, setTitle] = useState(stream.currentTitle || takeover?.title || '远程云端浏览器')
+  const [localTabs, setLocalTabs] = useState<BrowserTabInfo[] | null>(null)
   const [textInput, setTextInput] = useState('')
   const [navBusy, setNavBusy] = useState(false)
   const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null)
   const [busy, setBusy] = useState(false)
   const imgRef = useRef<HTMLImageElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
+  const urlInputRef = useRef<HTMLInputElement>(null)
   const editingUrlRef = useRef(false)
   const wheelAccRef = useRef<{ x: number; y: number; dx: number; dy: number; timer: number | null }>({
     x: 0, y: 0, dx: 0, dy: 0, timer: null,
@@ -257,6 +315,11 @@ export function LiveBrowserViewport({ takeover, post, stream, compact, onExpandT
   const frameSrc = stream.frame?.src ?? ''
   const frameSize = { width: stream.frame?.width || 1280, height: stream.frame?.height || 800 }
   const streamStatus = stream.status === 'idle' ? 'connecting' : stream.status
+  const displayTabs = stream.tabs.length > 0 ? stream.tabs : (localTabs ?? [])
+
+  useEffect(() => {
+    if (stream.tabs.length > 0) setLocalTabs(null)
+  }, [stream.tabs])
 
   useEffect(() => {
     if (stream.currentUrl && !editingUrlRef.current) setUrlBar(stream.currentUrl)
@@ -264,7 +327,8 @@ export function LiveBrowserViewport({ takeover, post, stream, compact, onExpandT
 
   useEffect(() => {
     if (stream.currentTitle) setTitle(stream.currentTitle)
-  }, [stream.currentTitle])
+    else if (stream.currentUrl === 'about:blank') setTitle('新标签页')
+  }, [stream.currentTitle, stream.currentUrl])
 
   function toViewportCoords(clientX: number, clientY: number): { x: number; y: number } {
     const img = imgRef.current
@@ -296,11 +360,12 @@ export function LiveBrowserViewport({ takeover, post, stream, compact, onExpandT
 
   async function sendInput(payload: object, isNav = false) {
     if (isNav) setNavBusy(true)
-    const res = await post<{ ok: true; url?: string; title?: string }>('/browser/input', payload)
+    const res = await post<{ ok: true; tabId?: string | null; url?: string; title?: string; tabs?: BrowserTabInfo[] }>('/browser/input', payload)
     if (isNav) setNavBusy(false)
     if (res.status === 'ok') {
       if (res.data.url && !editingUrlRef.current) setUrlBar(res.data.url)
-      if (res.data.title !== undefined && res.data.title !== '') setTitle(res.data.title)
+      if (res.data.title !== undefined) setTitle(res.data.title || (res.data.url === 'about:blank' ? '新标签页' : '远程云端浏览器'))
+      if (Array.isArray(res.data.tabs)) setLocalTabs(res.data.tabs)
     }
   }
 
@@ -359,6 +424,56 @@ export function LiveBrowserViewport({ takeover, post, stream, compact, onExpandT
       <small>此处的点击与输入直接发往远程浏览器，不进入模型对话上下文。</small>
     </div>}
 
+    {displayTabs.length > 0 && (
+      <div className="browser-tabstrip" role="tablist" aria-label="浏览器标签页">
+        {displayTabs.map(tab => {
+          const label = formatTabLabel(tab)
+          return (
+            <div
+              key={tab.id}
+              role="tab"
+              aria-selected={tab.active}
+              className={`browser-tab ${tab.active ? 'active' : ''}`}
+              title={tab.url && tab.url !== 'about:blank' ? `${label}\n${tab.url}` : label}
+              onClick={() => {
+                if (!tab.active) void sendInput({ kind: 'tab', action: 'activate', tabId: tab.id }, true)
+              }}
+            >
+              <Globe size={12} className="browser-tab-ico" />
+              <span className="browser-tab-title">{label}</span>
+              <button
+                type="button"
+                className="browser-tab-close"
+                aria-label={`关闭 ${label}`}
+                title="关闭标签页"
+                onClick={e => {
+                  e.stopPropagation()
+                  void sendInput({ kind: 'tab', action: 'close', tabId: tab.id }, true)
+                }}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          )
+        })}
+        <button
+          type="button"
+          className="browser-tab-new"
+          aria-label="新建标签页"
+          title="新建标签页"
+          disabled={navBusy}
+          onClick={() => {
+            void sendInput({ kind: 'tab', action: 'new' }, true).then(() => {
+              urlInputRef.current?.focus()
+              urlInputRef.current?.select()
+            })
+          }}
+        >
+          <Plus size={14} />
+        </button>
+      </div>
+    )}
+
     <form className="browser-nav" onSubmit={e => {
       e.preventDefault()
       const raw = urlBar.trim()
@@ -373,6 +488,7 @@ export function LiveBrowserViewport({ takeover, post, stream, compact, onExpandT
       <button type="button" className="mini" disabled={navBusy} onClick={() => void sendInput({ kind: 'nav', action: 'forward' }, true)} title="前进"><ArrowRight size={14} /></button>
       <button type="button" className="mini" disabled={navBusy} onClick={() => void sendInput({ kind: 'nav', action: 'reload' }, true)} title="刷新"><RefreshCw size={14} /></button>
       <input
+        ref={urlInputRef}
         value={urlBar}
         onFocus={() => { editingUrlRef.current = true }}
         onBlur={() => { editingUrlRef.current = false }}

@@ -3,7 +3,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { basename, extname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import type { BlindInputField } from '../../shared/protocol.ts'
+import type { BlindInputField, BrowserTabInfo } from '../../shared/protocol.ts'
 import { recordAudit } from '../db.ts'
 import { classifySensitiveUrl } from './sensitive-sites.ts'
 
@@ -16,6 +16,7 @@ export interface AriaRefEntry {
 }
 
 export interface BrowserSnapshot {
+  tabId: string | null
   url: string
   title: string
   treeText: string
@@ -27,6 +28,8 @@ export interface BrowserStatus {
   connected: boolean
   currentUrl: string | null
   currentTitle: string | null
+  activeTabId: string | null
+  tabs: BrowserTabInfo[]
   sensitiveOriginsCount: number
   retainUntil: number | null
   screencastViewers: number
@@ -39,7 +42,16 @@ export interface ScreencastFrameEvent {
   height: number
   url: string
   title: string
+  tabId: string | null
+  tabs: BrowserTabInfo[]
   timestamp: number
+}
+
+export interface BrowserOpenOptions {
+  tabId?: string
+  newTab?: boolean
+  reload?: boolean
+  pinnedTabIds?: Set<string>
 }
 
 export type HumanBrowserInput =
@@ -47,6 +59,7 @@ export type HumanBrowserInput =
   | { kind: 'key'; action: 'down' | 'up' | 'press'; key: string; code?: string; modifiers?: number }
   | { kind: 'text'; text: string }
   | { kind: 'nav'; action: 'goto' | 'back' | 'forward' | 'reload'; url?: string }
+  | { kind: 'tab'; action: 'activate' | 'new' | 'close'; tabId?: string; url?: string }
 
 export interface BrowserDownloadItem {
   guid: string
@@ -313,6 +326,55 @@ const ISOLATED_BLIND_FILL_SCRIPT = `function(payload) {
   return { ok: filled.length > 0, origin: origin, filledFields: filled, submitted: submitted };
 }`
 
+interface TabSession {
+  id: string
+  wsUrl: string
+  ws: WebSocket | null
+  connectPromise: Promise<void> | null
+  inflight: Map<number, { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>
+  refMap: Map<string, AriaRefEntry>
+  loadWaiters: Set<() => void>
+  url: string
+  title: string
+  createdAt: number
+  lastActivityAt: number
+  screencastActive: boolean
+}
+
+function isBlankUrl(url: string | null | undefined): boolean {
+  if (!url) return true
+  const lower = url.trim().toLowerCase()
+  return !lower || lower === 'about:blank' || lower.startsWith('chrome://newtab') || lower.startsWith('edge://newtab')
+}
+
+function normalizeUrlForMatch(url: string): { exact: string; origin: string } | null {
+  if (!/^https?:\/\//i.test(url)) return null
+  try {
+    const u = new URL(url)
+    const path = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, '') : u.pathname
+    return { exact: `${u.origin}${path}${u.search}`, origin: u.origin }
+  } catch {
+    return null
+  }
+}
+
+function extractTargetIdFromWsUrl(wsUrl: string): string | null {
+  try {
+    const u = new URL(wsUrl)
+    const seg = u.pathname.split('/').filter(Boolean).pop()
+    return seg || null
+  } catch {
+    return null
+  }
+}
+
+function isDisplayablePageTarget(t: { type?: string; url?: string; webSocketDebuggerUrl?: string }): boolean {
+  if (t.type !== 'page' || !t.webSocketDebuggerUrl) return false
+  const url = (t.url || '').toLowerCase()
+  if (url.startsWith('devtools://') || url.startsWith('chrome-extension://')) return false
+  return true
+}
+
 export function createCdpBrowserManager(options: {
   endpoint?: string
   downloadPath?: string
@@ -322,20 +384,22 @@ export function createCdpBrowserManager(options: {
   idleScrubMs?: number
   autoScrubMode?: 'critical' | 'all' | 'off'
   autoScrubSensitive?: boolean
+  maxTabs?: number
+  reuseNoReloadMs?: number
 }) {
   const endpoint = options.endpoint?.trim() || ''
   const downloadPath = options.downloadPath?.trim() || ''
   const hostDownloadDir = options.hostDownloadDir?.trim() || ''
   const sensitiveSites = options.sensitiveSites ?? []
   const idleScrubMs = options.idleScrubMs ?? 30 * 60 * 1000
+  const maxTabs = Math.max(2, Math.min(20, options.maxTabs ?? 8))
+  const reuseNoReloadMs = Math.max(0, options.reuseNoReloadMs ?? 30_000)
   const autoScrubMode: 'critical' | 'all' | 'off' = options.autoScrubMode
     ?? (options.autoScrubSensitive === true ? 'all' : options.autoScrubSensitive === false ? 'off' : 'critical')
 
-  let ws: WebSocket | null = null
   let nextId = 1
-  const inflight = new Map<number, { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>()
-  let currentUrl: string | null = null
-  let currentTitle: string | null = null
+  const tabPool = new Map<string, TabSession>()
+  let activeTabId: string | null = null
   let lastActivityAt: number | null = null
   let retainUntil: number | null = null
   let downloadConfigured = false
@@ -343,14 +407,45 @@ export function createCdpBrowserManager(options: {
   const sensitiveOrigins = new Set<string>()
   const criticalOrigins = new Set<string>()
   const ephemeralSecrets = new Set<string>()
-  const refMap = new Map<string, AriaRefEntry>()
   const recentDownloads: BrowserDownloadItem[] = []
   const screencastListeners = new Set<(frame: ScreencastFrameEvent) => void>()
-  const loadWaiters = new Set<() => void>()
-  let screencastActive = false
+  const tabListeners = new Set<(tabs: BrowserTabInfo[], activeId: string | null) => void>()
   let lastFrameAt = 0
   let snapshotInFlight: Promise<void> | null = null
   const refreshTimers = new Set<NodeJS.Timeout>()
+
+  function getActiveTab(): TabSession | null {
+    if (activeTabId && tabPool.has(activeTabId)) return tabPool.get(activeTabId)!
+    const first = tabPool.values().next().value as TabSession | undefined
+    if (first) activeTabId = first.id
+    return first ?? null
+  }
+
+  function getAnyConnectedTab(): TabSession | null {
+    const active = getActiveTab()
+    if (active?.ws && active.ws.readyState === WebSocket.OPEN) return active
+    for (const tab of tabPool.values()) {
+      if (tab.ws && tab.ws.readyState === WebSocket.OPEN) return tab
+    }
+    return null
+  }
+
+  function listTabsSnapshot(): BrowserTabInfo[] {
+    return Array.from(tabPool.values()).map(t => ({
+      id: t.id,
+      url: t.url || 'about:blank',
+      title: t.title || '',
+      active: t.id === activeTabId,
+    }))
+  }
+
+  function broadcastTabs() {
+    if (tabListeners.size === 0) return
+    const snap = listTabsSnapshot()
+    for (const fn of tabListeners) {
+      try { fn(snap, activeTabId) } catch { /* ignore */ }
+    }
+  }
 
   function trackUrlOrigin(url: string | null | undefined) {
     if (!url || !/^https?:\/\//i.test(url)) return
@@ -364,7 +459,7 @@ export function createCdpBrowserManager(options: {
   }
 
   const idleTimer = setInterval(() => {
-    if (autoScrubMode === 'off' || !lastActivityAt || !ws) return
+    if (autoScrubMode === 'off' || !lastActivityAt || !getAnyConnectedTab()) return
     if (retainUntil && Date.now() < retainUntil) return
     const targetSet = autoScrubMode === 'all' ? sensitiveOrigins : criticalOrigins
     if (Date.now() - lastActivityAt >= idleScrubMs && targetSet.size > 0) {
@@ -373,9 +468,9 @@ export function createCdpBrowserManager(options: {
   }, Math.min(60_000, Math.max(5_000, Math.floor(idleScrubMs / 4))))
   idleTimer.unref?.()
 
-  async function resolveWsUrl(): Promise<string> {
+  async function resolveHttpBase(): Promise<{ base: string; resolvedHost: string; port: string } | null> {
     if (!endpoint) throw new Error('未配置云端浏览器（DAO_BROWSER_WS_ENDPOINT）')
-    if (endpoint.startsWith('ws://') || endpoint.startsWith('wss://')) return endpoint
+    if (endpoint.startsWith('ws://') || endpoint.startsWith('wss://')) return null
     const parsed = new URL(endpoint.replace(/\/+$/, ''))
     const rawHost = parsed.hostname.replace(/^\[|\]$/g, '')
     let resolvedHost = rawHost
@@ -390,238 +485,489 @@ export function createCdpBrowserManager(options: {
         // Keep original hostname if DNS lookup fails; fetch will surface the real error.
       }
     }
-    const base = parsed.toString().replace(/\/+$/, '')
-    const normalizeReturnedWs = (wsUrl: string): string => {
-      try {
-        const u = new URL(wsUrl)
-        if (resolvedHost && resolvedHost !== '127.0.0.1' && resolvedHost !== 'localhost') {
-          u.hostname = resolvedHost.includes(':') ? `[${resolvedHost}]` : resolvedHost
-          if (parsed.port) u.port = parsed.port
-        }
-        return u.toString()
-      } catch {
-        return wsUrl
-      }
+    return {
+      base: parsed.toString().replace(/\/+$/, ''),
+      resolvedHost,
+      port: parsed.port,
     }
-    const listRes = await fetch(`${base}/json/list`, { signal: AbortSignal.timeout(5_000) })
-    if (listRes.ok) {
-      const targets = await listRes.json() as Array<{ type?: string; webSocketDebuggerUrl?: string }>
-      const page = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
-      if (page?.webSocketDebuggerUrl) return normalizeReturnedWs(page.webSocketDebuggerUrl)
-    }
-    const newRes = await fetch(`${base}/json/new`, { method: 'PUT', signal: AbortSignal.timeout(5_000) })
-    if (newRes.ok) {
-      const created = await newRes.json() as { webSocketDebuggerUrl?: string }
-      if (created.webSocketDebuggerUrl) return normalizeReturnedWs(created.webSocketDebuggerUrl)
-    }
-    throw new Error('无法从 Chrome DevTools 接口获取页面 WebSocket 地址')
   }
 
-  function rejectAllInflight(reason: string) {
-    for (const [id, entry] of inflight.entries()) {
+  function normalizeReturnedWs(wsUrl: string, httpInfo: { resolvedHost: string; port: string } | null): string {
+    if (!httpInfo) return wsUrl
+    try {
+      const u = new URL(wsUrl)
+      if (httpInfo.resolvedHost && httpInfo.resolvedHost !== '127.0.0.1' && httpInfo.resolvedHost !== 'localhost') {
+        u.hostname = httpInfo.resolvedHost.includes(':') ? `[${httpInfo.resolvedHost}]` : httpInfo.resolvedHost
+        if (httpInfo.port) u.port = httpInfo.port
+      }
+      return u.toString()
+    } catch {
+      return wsUrl
+    }
+  }
+
+  function createTabEntry(id: string, wsUrl: string, url = 'about:blank', title = ''): TabSession {
+    const now = Date.now()
+    return {
+      id,
+      wsUrl,
+      ws: null,
+      connectPromise: null,
+      inflight: new Map(),
+      refMap: new Map(),
+      loadWaiters: new Set(),
+      url: url || 'about:blank',
+      title: title || '',
+      createdAt: now,
+      lastActivityAt: now,
+      screencastActive: false,
+    }
+  }
+
+  function rejectTabInflight(tab: TabSession, reason: string) {
+    for (const [id, entry] of tab.inflight.entries()) {
       clearTimeout(entry.timer)
       entry.reject(new Error(reason))
-      inflight.delete(id)
+      tab.inflight.delete(id)
     }
   }
 
-  function sendFireAndForget(method: string, params: Record<string, unknown> = {}) {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return
+  function sendFireAndForgetOnTab(tab: TabSession, method: string, params: Record<string, unknown> = {}) {
+    if (!tab.ws || tab.ws.readyState !== WebSocket.OPEN) return
     const id = nextId++
-    ws.send(JSON.stringify({ id, method, params }))
+    tab.ws.send(JSON.stringify({ id, method, params }))
   }
 
-  async function ensureConnected(): Promise<void> {
-    if (ws && ws.readyState === WebSocket.OPEN) return
-    const wsUrl = await resolveWsUrl()
-    await new Promise<void>((resolve, reject) => {
-      const socket = new WebSocket(wsUrl)
-      const timeout = setTimeout(() => {
-        socket.close()
-        reject(new Error('连接浏览器 CDP 超时'))
-      }, 10_000)
-
-      socket.addEventListener('open', () => {
-        clearTimeout(timeout)
-        ws = socket
-        resolve()
-      }, { once: true })
-
-      socket.addEventListener('error', () => {
-        clearTimeout(timeout)
-        reject(new Error('无法连接到浏览器 CDP 服务'))
-      }, { once: true })
-
-      socket.addEventListener('close', () => {
-        if (ws === socket) {
-          ws = null
-          screencastActive = false
+  async function syncTargetsFromHttp(createIfEmpty = true): Promise<void> {
+    const httpInfo = await resolveHttpBase()
+    if (!httpInfo) {
+      if (tabPool.size === 0) {
+        const entry = createTabEntry('default', endpoint)
+        tabPool.set('default', entry)
+        activeTabId = 'default'
+      }
+      return
+    }
+    let changed = false
+    const listRes = await fetch(`${httpInfo.base}/json/list`, { signal: AbortSignal.timeout(5_000) })
+    if (listRes.ok) {
+      const targets = await listRes.json() as Array<{ id?: string; type?: string; title?: string; url?: string; webSocketDebuggerUrl?: string }>
+      const pages = targets.filter(isDisplayablePageTarget)
+      const seen = new Set<string>()
+      let fallbackIdx = 1
+      for (const t of pages) {
+        const id = t.id || extractTargetIdFromWsUrl(t.webSocketDebuggerUrl!) || `page-${fallbackIdx++}`
+        const wsUrl = normalizeReturnedWs(t.webSocketDebuggerUrl!, httpInfo)
+        seen.add(id)
+        const existing = tabPool.get(id)
+        if (existing) {
+          existing.wsUrl = wsUrl
+          if (!existing.ws || existing.ws.readyState !== WebSocket.OPEN) {
+            if (t.url) existing.url = t.url
+            if (t.title !== undefined) existing.title = t.title
+          } else if (isBlankUrl(existing.url) && t.url && !isBlankUrl(t.url)) {
+            existing.url = t.url
+            if (t.title) existing.title = t.title
+          }
+        } else {
+          const entry = createTabEntry(id, wsUrl, t.url || 'about:blank', t.title || '')
+          tabPool.set(id, entry)
+          trackUrlOrigin(entry.url)
+          changed = true
         }
-        rejectAllInflight('浏览器 CDP 连接已关闭')
-      })
-
-      socket.addEventListener('message', ev => {
-        try {
-          const msg = JSON.parse(String(ev.data)) as CdpMessage
-          if (msg.id !== undefined) {
-            const pending = inflight.get(msg.id)
-            if (!pending) return
-            clearTimeout(pending.timer)
-            inflight.delete(msg.id)
-            if (msg.error) {
-              pending.reject(new Error(msg.error.message || `CDP 错误 ${msg.error.code ?? ''}`))
-            } else {
-              pending.resolve(msg.result ?? {})
-            }
-            return
-          }
-          if (msg.method === 'Page.loadEventFired' || msg.method === 'Page.frameStoppedLoading') {
-            for (const fn of loadWaiters) {
-              try { fn() } catch { /* ignore */ }
-            }
-            loadWaiters.clear()
-            return
-          }
-          if (msg.method === 'Page.frameNavigated' && msg.params) {
-            const frame = msg.params.frame as { parentId?: string; url?: string } | undefined
-            if (frame && !frame.parentId && frame.url) {
-              currentUrl = frame.url
-              trackUrlOrigin(frame.url)
-            }
-            return
-          }
-          if (msg.method === 'Page.navigatedWithinDocument' && msg.params) {
-            const navUrl = msg.params.url as string | undefined
-            if (navUrl) {
-              currentUrl = navUrl
-              trackUrlOrigin(navUrl)
-            }
-            return
-          }
-          if (msg.method === 'Browser.downloadWillBegin' && msg.params) {
-            const guid = String(msg.params.guid || '')
-            const rawName = String(msg.params.suggestedFilename || 'download')
-            const safeName = basename(rawName.replace(/\\/g, '/')).replace(/[\0/\\]/g, '_') || 'download'
-            const url = String(msg.params.url || '')
-            if (guid) {
-              const savedPath = downloadPath ? `${downloadPath.replace(/\/+$/, '')}/${safeName}` : safeName
-              recentDownloads.push({ guid, filename: safeName, url, savedPath, verified: false, state: 'inProgress', updatedAt: Date.now() })
-              if (recentDownloads.length > 30) recentDownloads.splice(0, recentDownloads.length - 30)
-            }
-            return
-          }
-          if (msg.method === 'Browser.downloadProgress' && msg.params) {
-            const guid = String(msg.params.guid || '')
-            const state = String(msg.params.state || '')
-            const entry = recentDownloads.find(d => d.guid === guid)
-            if (entry && (state === 'inProgress' || state === 'completed' || state === 'canceled')) {
-              entry.state = state
-              entry.updatedAt = Date.now()
-              if (state === 'completed' && hostDownloadDir && existsSync(hostDownloadDir)) {
-                try {
-                  const ext = extname(entry.filename)
-                  const stem = ext ? entry.filename.slice(0, -ext.length) : entry.filename
-                  const candidates = readdirSync(hostDownloadDir)
-                    .filter(f => f === entry.filename || (f.startsWith(`${stem} (`) && f.endsWith(`)${ext}`)))
-                    .map(f => {
-                      const st = statSync(join(hostDownloadDir, f))
-                      return { name: f, mtimeMs: st.mtimeMs, isFile: st.isFile() }
-                    })
-                    .filter(c => c.isFile)
-                    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-                  if (candidates[0]) {
-                    entry.filename = candidates[0].name
-                    entry.savedPath = downloadPath ? `${downloadPath.replace(/\/+$/, '')}/${candidates[0].name}` : candidates[0].name
-                    entry.verified = true
-                  }
-                } catch { /* non-fatal disk verify */ }
-              }
-            }
-            return
-          }
-          if (msg.method === 'Page.screencastFrame' && msg.params) {
-            const sessionId = Number(msg.params.sessionId ?? 0)
-            const data = String(msg.params.data || '')
-            const meta = (msg.params.metadata ?? {}) as { deviceWidth?: number; deviceHeight?: number }
-            sendFireAndForget('Page.screencastFrameAck', { sessionId })
-            if (data && screencastListeners.size > 0) {
-              lastFrameAt = Date.now()
-              const frame: ScreencastFrameEvent = {
-                data,
-                width: Number(meta.deviceWidth || 1280),
-                height: Number(meta.deviceHeight || 800),
-                url: currentUrl || 'about:blank',
-                title: currentTitle || '',
-                timestamp: lastFrameAt,
-              }
-              for (const fn of screencastListeners) {
-                try { fn(frame) } catch { /* ignore */ }
-              }
-            }
-          }
-        } catch { /* ignore malformed frame */ }
-      })
-    })
-
-    // Never call Runtime.enable (bot checks detect it).
-    await send('Page.enable').catch(() => {})
-    await send('Accessibility.enable').catch(() => {})
-    await send('DOM.enable').catch(() => {})
-    if (downloadPath) {
-      try {
-        await send('Browser.setDownloadBehavior', {
-          behavior: 'allow',
-          downloadPath,
-          eventsEnabled: true,
-        })
-        downloadConfigured = true
-        downloadError = null
-      } catch (err1) {
-        try {
-          await send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath })
-          downloadConfigured = true
-          downloadError = null
-        } catch (err2) {
-          downloadConfigured = false
-          downloadError = err2 instanceof Error ? err2.message : (err1 instanceof Error ? err1.message : 'download-config-failed')
-          if (options.db) {
-            recordAudit(options.db, 'system', 'browser.download_config_failed', { downloadPath, error: downloadError.slice(0, 200) })
+      }
+      if (seen.size > 0) {
+        for (const [id, tab] of Array.from(tabPool.entries())) {
+          if (!seen.has(id)) {
+            rejectTabInflight(tab, '标签页已关闭')
+            try { tab.ws?.close() } catch { /* ignore */ }
+            tabPool.delete(id)
+            changed = true
           }
         }
       }
     }
-    await send('Emulation.setDeviceMetricsOverride', {
-      width: 1280,
-      height: 800,
-      deviceScaleFactor: 1,
-      mobile: false,
-    }).catch(() => {})
+    if (tabPool.size === 0 && createIfEmpty) {
+      const created = await createRawTab('about:blank')
+      if (!created) throw new Error('无法从 Chrome DevTools 接口获取页面 WebSocket 地址')
+      changed = true
+    }
+    if (!activeTabId || !tabPool.has(activeTabId)) {
+      const first = tabPool.values().next().value as TabSession | undefined
+      activeTabId = first?.id ?? null
+      changed = true
+    }
+    if (changed) broadcastTabs()
   }
 
-  async function send(method: string, params: Record<string, unknown> = {}, timeoutMs = 15_000): Promise<Record<string, unknown>> {
-    await ensureConnected()
-    if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error('浏览器 CDP 未连接')
-    lastActivityAt = Date.now()
+  async function createRawTab(initialUrl = 'about:blank'): Promise<TabSession | null> {
+    const httpInfo = await resolveHttpBase()
+    if (httpInfo) {
+      const encoded = initialUrl && initialUrl !== 'about:blank' ? `?${encodeURIComponent(initialUrl)}` : ''
+      const tryCreate = async (method: 'PUT' | 'GET') => {
+        try {
+          const res = await fetch(`${httpInfo.base}/json/new${encoded}`, { method, signal: AbortSignal.timeout(5_000) })
+          if (!res.ok) return { status: res.status, data: null }
+          const data = await res.json() as { id?: string; url?: string; title?: string; webSocketDebuggerUrl?: string }
+          return { status: res.status, data }
+        } catch {
+          return { status: 0, data: null }
+        }
+      }
+      let resp = await tryCreate('PUT')
+      if (!resp.data && resp.status === 405) {
+        resp = await tryCreate('GET')
+      }
+      if (resp.data?.webSocketDebuggerUrl) {
+        const id = resp.data.id || extractTargetIdFromWsUrl(resp.data.webSocketDebuggerUrl) || `page-${Date.now()}`
+        const wsUrl = normalizeReturnedWs(resp.data.webSocketDebuggerUrl, httpInfo)
+        const existing = tabPool.get(id)
+        if (existing) {
+          existing.wsUrl = wsUrl
+          return existing
+        }
+        const entry = createTabEntry(id, wsUrl, resp.data.url || initialUrl, resp.data.title || '')
+        tabPool.set(id, entry)
+        broadcastTabs()
+        return entry
+      }
+    }
+    // Fallback: Target.createTarget via any connected tab + re-sync /json/list.
+    const anchor = getAnyConnectedTab()
+    if (anchor) {
+      try {
+        const res = await sendOnTab(anchor, 'Target.createTarget', { url: initialUrl })
+        const createdId = typeof res.targetId === 'string' && res.targetId ? res.targetId : null
+        if (createdId) {
+          await syncTargetsFromHttp(false).catch(() => {})
+          const found = tabPool.get(createdId)
+          if (found) return found
+        }
+      } catch { /* single-tab mock fallback */ }
+    }
+    return null
+  }
+
+  async function connectTab(tab: TabSession): Promise<void> {
+    if (tab.ws && tab.ws.readyState === WebSocket.OPEN) return
+    if (tab.connectPromise) return await tab.connectPromise
+    const promise = (async () => {
+      await new Promise<void>((resolve, reject) => {
+        const socket = new WebSocket(tab.wsUrl)
+        const timeout = setTimeout(() => {
+          socket.close()
+          reject(new Error('连接浏览器 CDP 超时'))
+        }, 10_000)
+
+        socket.addEventListener('open', () => {
+          clearTimeout(timeout)
+          tab.ws = socket
+          resolve()
+        }, { once: true })
+
+        socket.addEventListener('error', () => {
+          clearTimeout(timeout)
+          reject(new Error('无法连接到浏览器 CDP 服务'))
+        }, { once: true })
+
+        socket.addEventListener('close', () => {
+          if (tab.ws === socket) {
+            tab.ws = null
+            tab.screencastActive = false
+          }
+          rejectTabInflight(tab, '浏览器 CDP 连接已关闭')
+        })
+
+        socket.addEventListener('message', ev => {
+          try {
+            const msg = JSON.parse(String(ev.data)) as CdpMessage
+            if (msg.id !== undefined) {
+              const pending = tab.inflight.get(msg.id)
+              if (!pending) return
+              clearTimeout(pending.timer)
+              tab.inflight.delete(msg.id)
+              if (msg.error) {
+                pending.reject(new Error(msg.error.message || `CDP 错误 ${msg.error.code ?? ''}`))
+              } else {
+                pending.resolve(msg.result ?? {})
+              }
+              return
+            }
+            if (msg.method === 'Page.loadEventFired' || msg.method === 'Page.frameStoppedLoading') {
+              for (const fn of tab.loadWaiters) {
+                try { fn() } catch { /* ignore */ }
+              }
+              tab.loadWaiters.clear()
+              return
+            }
+            if (msg.method === 'Page.frameNavigated' && msg.params) {
+              const frame = msg.params.frame as { parentId?: string; url?: string } | undefined
+              if (frame && !frame.parentId && frame.url) {
+                tab.url = frame.url
+                tab.lastActivityAt = Date.now()
+                trackUrlOrigin(frame.url)
+                broadcastTabs()
+              }
+              return
+            }
+            if (msg.method === 'Page.navigatedWithinDocument' && msg.params) {
+              const navUrl = msg.params.url as string | undefined
+              if (navUrl) {
+                tab.url = navUrl
+                tab.lastActivityAt = Date.now()
+                trackUrlOrigin(navUrl)
+                broadcastTabs()
+              }
+              return
+            }
+            if (msg.method === 'Browser.downloadWillBegin' && msg.params) {
+              const guid = String(msg.params.guid || '')
+              const rawName = String(msg.params.suggestedFilename || 'download')
+              const safeName = basename(rawName.replace(/\\/g, '/')).replace(/[\0/\\]/g, '_') || 'download'
+              const url = String(msg.params.url || '')
+              if (guid) {
+                const savedPath = downloadPath ? `${downloadPath.replace(/\/+$/, '')}/${safeName}` : safeName
+                recentDownloads.push({ guid, filename: safeName, url, savedPath, verified: false, state: 'inProgress', updatedAt: Date.now() })
+                if (recentDownloads.length > 30) recentDownloads.splice(0, recentDownloads.length - 30)
+              }
+              return
+            }
+            if (msg.method === 'Browser.downloadProgress' && msg.params) {
+              const guid = String(msg.params.guid || '')
+              const state = String(msg.params.state || '')
+              const entry = recentDownloads.find(d => d.guid === guid)
+              if (entry && (state === 'inProgress' || state === 'completed' || state === 'canceled')) {
+                entry.state = state
+                entry.updatedAt = Date.now()
+                if (state === 'completed' && hostDownloadDir && existsSync(hostDownloadDir)) {
+                  try {
+                    const ext = extname(entry.filename)
+                    const stem = ext ? entry.filename.slice(0, -ext.length) : entry.filename
+                    const candidates = readdirSync(hostDownloadDir)
+                      .filter(f => f === entry.filename || (f.startsWith(`${stem} (`) && f.endsWith(`)${ext}`)))
+                      .map(f => {
+                        const st = statSync(join(hostDownloadDir, f))
+                        return { name: f, mtimeMs: st.mtimeMs, isFile: st.isFile() }
+                      })
+                      .filter(c => c.isFile)
+                      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+                    if (candidates[0]) {
+                      entry.filename = candidates[0].name
+                      entry.savedPath = downloadPath ? `${downloadPath.replace(/\/+$/, '')}/${candidates[0].name}` : candidates[0].name
+                      entry.verified = true
+                    }
+                  } catch { /* non-fatal disk verify */ }
+                }
+              }
+              return
+            }
+            if (msg.method === 'Page.screencastFrame' && msg.params) {
+              const sessionId = Number(msg.params.sessionId ?? 0)
+              const data = String(msg.params.data || '')
+              const meta = (msg.params.metadata ?? {}) as { deviceWidth?: number; deviceHeight?: number }
+              sendFireAndForgetOnTab(tab, 'Page.screencastFrameAck', { sessionId })
+              if (data && tab.id === activeTabId && screencastListeners.size > 0) {
+                lastFrameAt = Date.now()
+                const frame: ScreencastFrameEvent = {
+                  data,
+                  width: Number(meta.deviceWidth || 1280),
+                  height: Number(meta.deviceHeight || 800),
+                  url: tab.url || 'about:blank',
+                  title: tab.title || '',
+                  tabId: tab.id,
+                  tabs: listTabsSnapshot(),
+                  timestamp: lastFrameAt,
+                }
+                for (const fn of screencastListeners) {
+                  try { fn(frame) } catch { /* ignore */ }
+                }
+              }
+            }
+          } catch { /* ignore malformed frame */ }
+        })
+      })
+
+      // Never call Runtime.enable (bot checks detect it).
+      await sendRawOnTab(tab, 'Page.enable').catch(() => {})
+      await sendRawOnTab(tab, 'Accessibility.enable').catch(() => {})
+      await sendRawOnTab(tab, 'DOM.enable').catch(() => {})
+      if (downloadPath && !downloadConfigured) {
+        try {
+          await sendRawOnTab(tab, 'Browser.setDownloadBehavior', {
+            behavior: 'allow',
+            downloadPath,
+            eventsEnabled: true,
+          })
+          downloadConfigured = true
+          downloadError = null
+        } catch (err1) {
+          try {
+            await sendRawOnTab(tab, 'Page.setDownloadBehavior', { behavior: 'allow', downloadPath })
+            downloadConfigured = true
+            downloadError = null
+          } catch (err2) {
+            downloadConfigured = false
+            downloadError = err2 instanceof Error ? err2.message : (err1 instanceof Error ? err1.message : 'download-config-failed')
+            if (options.db) {
+              recordAudit(options.db, 'system', 'browser.download_config_failed', { downloadPath, error: downloadError.slice(0, 200) })
+            }
+          }
+        }
+      }
+      await sendRawOnTab(tab, 'Emulation.setDeviceMetricsOverride', {
+        width: 1280,
+        height: 800,
+        deviceScaleFactor: 1,
+        mobile: false,
+      }).catch(() => {})
+    })()
+    tab.connectPromise = promise.finally(() => { tab.connectPromise = null })
+    await tab.connectPromise
+  }
+
+  async function sendRawOnTab(tab: TabSession, method: string, params: Record<string, unknown> = {}, timeoutMs = 15_000): Promise<Record<string, unknown>> {
+    if (!tab.ws || tab.ws.readyState !== WebSocket.OPEN) throw new Error('浏览器 CDP 未连接')
+    const now = Date.now()
+    tab.lastActivityAt = now
+    lastActivityAt = now
     const id = nextId++
     return await new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
-        inflight.delete(id)
+        tab.inflight.delete(id)
         reject(new Error(`CDP 调用 ${method} 超时`))
       }, timeoutMs)
-      inflight.set(id, { resolve, reject, timer })
-      ws!.send(JSON.stringify({ id, method, params }))
+      tab.inflight.set(id, { resolve, reject, timer })
+      tab.ws!.send(JSON.stringify({ id, method, params }))
     })
   }
 
-  async function getPageMeta(): Promise<{ url: string; origin: string; title: string; readyState: string; isHtml: boolean; textLen: number }> {
-    const evalRes = await send('Runtime.evaluate', {
+  async function resolveTab(tabId?: string): Promise<TabSession> {
+    if (tabId) {
+      let found = tabPool.get(tabId)
+      if (!found) {
+        await syncTargetsFromHttp(false).catch(() => {})
+        found = tabPool.get(tabId)
+      }
+      if (!found) throw new Error(`标签页 ${tabId} 不存在或已关闭`)
+      return found
+    }
+    let active = getActiveTab()
+    if (!active) {
+      await syncTargetsFromHttp(true)
+      active = getActiveTab()
+    }
+    if (!active) throw new Error('浏览器没有可用标签页')
+    return active
+  }
+
+  async function sendOnTab(tab: TabSession, method: string, params: Record<string, unknown> = {}, timeoutMs = 15_000): Promise<Record<string, unknown>> {
+    await connectTab(tab)
+    return await sendRawOnTab(tab, method, params, timeoutMs)
+  }
+
+  async function ensureActiveConnected(): Promise<TabSession> {
+    const tab = await resolveTab()
+    await connectTab(tab)
+    return tab
+  }
+
+  async function activateTab(tabId: string): Promise<{ tabId: string; url: string; title: string; tabs: BrowserTabInfo[] }> {
+    const tab = await resolveTab(tabId)
+    await connectTab(tab)
+    const prevId = activeTabId
+    if (prevId && prevId !== tab.id) {
+      const prevTab = tabPool.get(prevId)
+      if (prevTab?.screencastActive) {
+        prevTab.screencastActive = false
+        void sendRawOnTab(prevTab, 'Page.stopScreencast').catch(() => {})
+      }
+    }
+    activeTabId = tab.id
+    tab.lastActivityAt = Date.now()
+    lastActivityAt = tab.lastActivityAt
+
+    const httpInfo = await resolveHttpBase().catch(() => null)
+    if (httpInfo) {
+      await fetch(`${httpInfo.base}/json/activate/${encodeURIComponent(tab.id)}`, { signal: AbortSignal.timeout(3_000) }).catch(() => {})
+    }
+    await sendOnTab(tab, 'Target.activateTarget', { targetId: tab.id }).catch(() => {})
+    await getPageMeta(tab.id).catch(() => {})
+
+    if (screencastListeners.size > 0) {
+      if (!tab.screencastActive) {
+        tab.screencastActive = true
+        await sendOnTab(tab, 'Page.startScreencast', {
+          format: 'jpeg',
+          quality: 68,
+          maxWidth: 1280,
+          maxHeight: 800,
+          everyNthFrame: 1,
+        }).catch(() => {})
+      }
+      void pushSnapshotFrame()
+    }
+    broadcastTabs()
+    return { tabId: tab.id, url: tab.url, title: tab.title, tabs: listTabsSnapshot() }
+  }
+
+  async function closeTab(tabId: string): Promise<{ closed: string; activeTabId: string | null; resetToBlank?: boolean; tabs: BrowserTabInfo[] }> {
+    const tab = await resolveTab(tabId)
+    if (tabPool.size <= 1) {
+      // Keep the last remaining page alive on about:blank so headless Chromium never exits.
+      await connectTab(tab).catch(() => {})
+      await sendRawOnTab(tab, 'Page.navigate', { url: 'about:blank' }).catch(() => {})
+      tab.url = 'about:blank'
+      tab.title = ''
+      tab.refMap.clear()
+      tab.lastActivityAt = Date.now()
+      broadcastTabs()
+      if (screencastListeners.size > 0) schedulePostInputFrames([80, 300])
+      return { closed: tab.id, activeTabId: tab.id, resetToBlank: true, tabs: listTabsSnapshot() }
+    }
+
+    const wasActive = activeTabId === tab.id
+    if (tab.screencastActive) {
+      tab.screencastActive = false
+      void sendRawOnTab(tab, 'Page.stopScreencast').catch(() => {})
+    }
+    const httpInfo = await resolveHttpBase().catch(() => null)
+    let closedViaHttp = false
+    if (httpInfo) {
+      const r = await fetch(`${httpInfo.base}/json/close/${encodeURIComponent(tab.id)}`, { signal: AbortSignal.timeout(3_000) }).catch(() => null)
+      if (r?.ok) closedViaHttp = true
+    }
+    if (!closedViaHttp && tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+      await sendRawOnTab(tab, 'Target.closeTarget', { targetId: tab.id }).catch(() => {})
+    }
+    rejectTabInflight(tab, '标签页已关闭')
+    try { tab.ws?.close() } catch { /* ignore */ }
+    tab.ws = null
+    tabPool.delete(tab.id)
+
+    if (wasActive) {
+      const remaining = Array.from(tabPool.values()).sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+      if (remaining[0]) {
+        await activateTab(remaining[0].id).catch(() => {
+          activeTabId = remaining[0]!.id
+        })
+      } else {
+        activeTabId = null
+      }
+    }
+    broadcastTabs()
+    return { closed: tab.id, activeTabId, tabs: listTabsSnapshot() }
+  }
+
+  async function getPageMeta(tabId?: string): Promise<{ tabId: string; url: string; origin: string; title: string; readyState: string; isHtml: boolean; textLen: number }> {
+    const tab = await resolveTab(tabId)
+    const evalRes = await sendOnTab(tab, 'Runtime.evaluate', {
       expression: 'JSON.stringify({ url: location.href, origin: location.origin || "", title: document.title || "", readyState: document.readyState || "complete", isHtml: /html/i.test(document.contentType || "text/html"), textLen: (document.body && document.body.innerText ? document.body.innerText.trim().length : 0) })',
       returnByValue: true,
     })
     const raw = (evalRes.result as { value?: string } | undefined)?.value
-    let url = currentUrl || 'about:blank'
+    let url = tab.url || 'about:blank'
     let origin = ''
-    let title = currentTitle || ''
+    let title = tab.title || ''
     let readyState = 'complete'
     let isHtml = true
     let textLen = 1
@@ -639,60 +985,173 @@ export function createCdpBrowserManager(options: {
     if (!origin && /^https?:\/\//i.test(url)) {
       try { origin = new URL(url).origin } catch { /* ignore */ }
     }
-    currentUrl = url
-    currentTitle = title
+    const metaChanged = tab.url !== url || tab.title !== title
+    tab.url = url
+    tab.title = title
     trackUrlOrigin(url)
-    return { url, origin, title, readyState, isHtml, textLen }
+    if (metaChanged) broadcastTabs()
+    return { tabId: tab.id, url, origin, title, readyState, isHtml, textLen }
   }
 
-  function waitForLoadEvent(timeoutMs: number): { promise: Promise<void>; cancel: () => void } {
+  function waitForLoadEvent(tab: TabSession, timeoutMs: number): { promise: Promise<void>; cancel: () => void } {
     let cancelFn = () => {}
     const promise = new Promise<void>(resolve => {
       const done = () => {
         clearTimeout(timer)
-        loadWaiters.delete(done)
+        tab.loadWaiters.delete(done)
         resolve()
       }
       const timer = setTimeout(done, timeoutMs)
       timer.unref?.()
       cancelFn = done
-      loadWaiters.add(done)
+      tab.loadWaiters.add(done)
     })
     return { promise, cancel: cancelFn }
   }
 
-  async function open(url: string): Promise<{ url: string; title: string; sensitive: boolean }> {
-    await ensureConnected()
-    const prevUrl = currentUrl
+  async function open(
+    url: string,
+    openOpts: BrowserOpenOptions = {},
+  ): Promise<{ tabId: string; url: string; title: string; sensitive: boolean; reused: boolean; reloaded: boolean; tabs: BrowserTabInfo[] }> {
+    await syncTargetsFromHttp(true).catch(async () => {
+      if (tabPool.size === 0) await ensureActiveConnected()
+    })
+
+    let targetTab: TabSession | null = null
+    let reused = false
+    let skipReload = false
+    const wanted = normalizeUrlForMatch(url)
+
+    if (openOpts.tabId) {
+      targetTab = await resolveTab(openOpts.tabId)
+      reused = true
+      if (
+        wanted
+        && openOpts.reload !== true
+        && normalizeUrlForMatch(targetTab.url)?.exact === wanted.exact
+        && !isBlankUrl(targetTab.url)
+        && Date.now() - targetTab.lastActivityAt < reuseNoReloadMs
+      ) {
+        skipReload = true
+      }
+    } else if (isBlankUrl(url) && !openOpts.newTab) {
+      targetTab = await resolveTab()
+      reused = true
+    } else if (!openOpts.newTab) {
+      const allTabs = Array.from(tabPool.values())
+      // 1. Exact URL match (same origin + path + query, ignoring #hash): reuse idle tab directly.
+      if (wanted) {
+        const exactMatches = allTabs
+          .filter(t => normalizeUrlForMatch(t.url)?.exact === wanted.exact)
+          .sort((a, b) => (b.id === activeTabId ? 1 : 0) - (a.id === activeTabId ? 1 : 0) || b.lastActivityAt - a.lastActivityAt)
+        if (exactMatches[0]) {
+          targetTab = exactMatches[0]
+          reused = true
+          if (openOpts.reload !== true && Date.now() - targetTab.lastActivityAt < reuseNoReloadMs) {
+            skipReload = true
+          }
+        }
+      }
+      // 2. Same-origin idle tab: reuse without spawning redundant tabs for the same website.
+      if (!targetTab && wanted) {
+        const originMatches = allTabs
+          .filter(t => normalizeUrlForMatch(t.url)?.origin === wanted.origin)
+          .sort((a, b) => (b.id === activeTabId ? 1 : 0) - (a.id === activeTabId ? 1 : 0) || b.lastActivityAt - a.lastActivityAt)
+        if (originMatches[0]) {
+          targetTab = originMatches[0]
+          reused = true
+        }
+      }
+      // 3. Idle about:blank tab: reuse blank tab before opening a new one.
+      if (!targetTab) {
+        const blankMatches = allTabs
+          .filter(t => isBlankUrl(t.url) && !openOpts.pinnedTabIds?.has(t.id))
+          .sort((a, b) => (b.id === activeTabId ? 1 : 0) - (a.id === activeTabId ? 1 : 0) || b.lastActivityAt - a.lastActivityAt)
+        if (blankMatches[0]) {
+          targetTab = blankMatches[0]
+          reused = true
+        }
+      }
+    }
+
+    // 4. Open a fresh tab (either explicitly requested via newTab=true, or all open tabs are on other real sites).
+    if (!targetTab) {
+      if (tabPool.size >= maxTabs) {
+        const candidates = Array.from(tabPool.values())
+          .filter(t => !openOpts.pinnedTabIds?.has(t.id))
+          .sort((a, b) => a.lastActivityAt - b.lastActivityAt)
+        const evict = candidates[0] ?? Array.from(tabPool.values()).find(t => t.id !== activeTabId)
+        if (evict) {
+          await closeTab(evict.id).catch(() => {})
+        }
+      }
+      const created = await createRawTab('about:blank')
+      if (created) {
+        targetTab = created
+        reused = false
+      } else {
+        // Graceful fallback for single-tab mock CDP servers that do not support /json/new or Target.createTarget.
+        targetTab = await resolveTab()
+        reused = true
+      }
+    }
+
+    await activateTab(targetTab.id)
+
     const check = classifySensitiveUrl(url, sensitiveSites)
     if (check.sensitive) {
       sensitiveOrigins.add(check.origin)
       if (check.tier === 'critical') criticalOrigins.add(check.origin)
     }
 
-    const loadWait = waitForLoadEvent(10_000)
-    await send('Page.navigate', { url })
+    if (skipReload) {
+      const meta = await getPageMeta(targetTab.id).catch(() => ({
+        tabId: targetTab!.id,
+        url: targetTab!.url || url,
+        origin: '',
+        title: targetTab!.title || '',
+        readyState: 'complete',
+        isHtml: true,
+        textLen: 1,
+      }))
+      const afterCheck = /^https?:\/\//i.test(meta.url)
+        ? classifySensitiveUrl(meta.url, sensitiveSites)
+        : { sensitive: false, tier: 'normal' as const, origin: '' }
+      if (screencastListeners.size > 0) void pushSnapshotFrame()
+      return {
+        tabId: targetTab.id,
+        url: meta.url || url,
+        title: meta.title,
+        sensitive: check.sensitive || afterCheck.sensitive,
+        reused: true,
+        reloaded: false,
+        tabs: listTabsSnapshot(),
+      }
+    }
+
+    const prevUrl = targetTab.url
+    const loadWait = waitForLoadEvent(targetTab, 10_000)
+    await sendOnTab(targetTab, 'Page.navigate', { url })
 
     // On real Chromium, Page.navigate returns BEFORE the new document starts loading,
     // so getPageMeta() may still reflect the previous page (e.g. about:blank with readyState=complete).
-    let meta = await getPageMeta()
+    let meta = await getPageMeta(targetTab.id)
     const targetNorm = url.replace(/\/+$/, '')
     const alreadyLanded = meta.url.replace(/\/+$/, '') === targetNorm && meta.readyState === 'complete' && prevUrl !== url
     if (!alreadyLanded) {
-      // Wait for Page.loadEventFired or until URL & readyState settle (mock CDP resolves fast without loadEventFired).
       let settled = false
       const pollPromise = (async () => {
         const deadline = Date.now() + 8_000
         while (!settled && Date.now() < deadline) {
           await new Promise(r => setTimeout(r, 200))
-          meta = await getPageMeta().catch(() => meta)
+          meta = await getPageMeta(targetTab!.id).catch(() => meta)
           const leftPrev = meta.url !== 'about:blank' && (meta.url !== prevUrl || prevUrl === url)
           if (leftPrev && meta.readyState === 'complete') break
         }
       })()
       await Promise.race([loadWait.promise, pollPromise])
       settled = true
-      meta = await getPageMeta().catch(() => meta)
+      meta = await getPageMeta(targetTab.id).catch(() => meta)
     }
     loadWait.cancel()
 
@@ -701,7 +1160,7 @@ export function createCdpBrowserManager(options: {
       const hydrateDeadline = Date.now() + 2_500
       while (Date.now() < hydrateDeadline) {
         await new Promise(r => setTimeout(r, 250))
-        meta = await getPageMeta().catch(() => meta)
+        meta = await getPageMeta(targetTab.id).catch(() => meta)
         if (meta.textLen > 0) break
       }
     }
@@ -714,54 +1173,66 @@ export function createCdpBrowserManager(options: {
       sensitiveOrigins.add(afterCheck.origin)
       if (afterCheck.tier === 'critical') criticalOrigins.add(afterCheck.origin)
     }
-    refMap.clear()
+    targetTab.refMap.clear()
+    broadcastTabs()
     if (screencastListeners.size > 0) schedulePostInputFrames([80, 450])
-    return { url: finalUrl, title: meta.title, sensitive: check.sensitive || afterCheck.sensitive }
+    return {
+      tabId: targetTab.id,
+      url: finalUrl,
+      title: meta.title,
+      sensitive: check.sensitive || afterCheck.sensitive,
+      reused,
+      reloaded: true,
+      tabs: listTabsSnapshot(),
+    }
   }
 
-  async function snapshot(): Promise<BrowserSnapshot> {
-    const meta = await getPageMeta()
-    const ax = await send('Accessibility.getFullAXTree')
+  async function snapshot(tabId?: string): Promise<BrowserSnapshot> {
+    const tab = await resolveTab(tabId)
+    const meta = await getPageMeta(tab.id)
+    const ax = await sendOnTab(tab, 'Accessibility.getFullAXTree')
     const nodes = Array.isArray(ax.nodes) ? ax.nodes as AxNode[] : []
     const formatted = formatAxTree(nodes)
-    refMap.clear()
-    for (const r of formatted.refs) refMap.set(r.ref, r)
-    return { url: meta.url, title: meta.title, treeText: formatted.treeText, refs: formatted.refs }
+    tab.refMap.clear()
+    for (const r of formatted.refs) tab.refMap.set(r.ref, r)
+    return { tabId: tab.id, url: meta.url, title: meta.title, treeText: formatted.treeText, refs: formatted.refs }
   }
 
-  async function click(target: string): Promise<{ clicked: string }> {
-    const entry = refMap.get(target)
+  async function click(target: string, tabId?: string): Promise<{ clicked: string; tabId: string }> {
+    const tab = await resolveTab(tabId)
+    const entry = tab.refMap.get(target)
     if (entry?.backendDOMNodeId) {
-      const resolved = await send('DOM.resolveNode', { backendNodeId: entry.backendDOMNodeId })
+      const resolved = await sendOnTab(tab, 'DOM.resolveNode', { backendNodeId: entry.backendDOMNodeId })
       const objectId = (resolved.object as { objectId?: string } | undefined)?.objectId
       if (objectId) {
-        await send('Runtime.callFunctionOn', {
+        await sendOnTab(tab, 'Runtime.callFunctionOn', {
           objectId,
           functionDeclaration: 'function() { this.scrollIntoView?.({ block: "center" }); this.click(); }',
           returnByValue: true,
         })
-        if (screencastListeners.size > 0) schedulePostInputFrames([80, 450, 1100])
-        return { clicked: `${target} (${entry.role} "${entry.name}")` }
+        if (screencastListeners.size > 0 && tab.id === activeTabId) schedulePostInputFrames([80, 450, 1100])
+        return { clicked: `${target} (${entry.role} "${entry.name}")`, tabId: tab.id }
       }
     }
-    const res = await send('Runtime.evaluate', {
+    const res = await sendOnTab(tab, 'Runtime.evaluate', {
       expression: `(() => { const el = document.querySelector(${JSON.stringify(target)}); if (!el) return "NOT_FOUND"; el.scrollIntoView?.({ block: "center" }); el.click(); return "OK"; })()`,
       returnByValue: true,
     })
     if ((res.result as { value?: string } | undefined)?.value === 'NOT_FOUND') {
       throw new Error(`找不到目标元素：${target}`)
     }
-    if (screencastListeners.size > 0) schedulePostInputFrames([80, 450, 1100])
-    return { clicked: target }
+    if (screencastListeners.size > 0 && tab.id === activeTabId) schedulePostInputFrames([80, 450, 1100])
+    return { clicked: target, tabId: tab.id }
   }
 
-  async function fill(target: string, value: string, markSecret = false): Promise<{ filled: string }> {
-    const entry = refMap.get(target)
+  async function fill(target: string, value: string, markSecret = false, tabId?: string): Promise<{ filled: string; tabId: string }> {
+    const tab = await resolveTab(tabId)
+    const entry = tab.refMap.get(target)
     if (entry?.backendDOMNodeId) {
-      const resolved = await send('DOM.resolveNode', { backendNodeId: entry.backendDOMNodeId })
+      const resolved = await sendOnTab(tab, 'DOM.resolveNode', { backendNodeId: entry.backendDOMNodeId })
       const objectId = (resolved.object as { objectId?: string } | undefined)?.objectId
       if (objectId) {
-        const callRes = await send('Runtime.callFunctionOn', {
+        const callRes = await sendOnTab(tab, 'Runtime.callFunctionOn', {
           objectId,
           arguments: [{ value }, { value: markSecret }],
           functionDeclaration: `function(v, secret) {
@@ -788,10 +1259,10 @@ export function createCdpBrowserManager(options: {
         if (refOutcome !== 'OK') {
           throw new Error(`未能确认元素 ${target} 填写成功（页面返回：${String(refOutcome ?? 'unknown')}）`)
         }
-        return { filled: `${target} (${entry.role} "${entry.name}")` }
+        return { filled: `${target} (${entry.role} "${entry.name}")`, tabId: tab.id }
       }
     }
-    const res = await send('Runtime.evaluate', {
+    const res = await sendOnTab(tab, 'Runtime.evaluate', {
       expression: `(() => {
         const el = document.querySelector(${JSON.stringify(target)});
         if (!el) return "NOT_FOUND";
@@ -821,24 +1292,25 @@ export function createCdpBrowserManager(options: {
     if (outcome !== 'OK') {
       throw new Error(`未能确认元素 ${target} 填写成功（页面返回：${String(outcome ?? 'unknown')}）`)
     }
-    return { filled: target }
+    return { filled: target, tabId: tab.id }
   }
 
   async function uploadFiles(
     target: string | undefined,
     files: string[],
-    opts: { expectedOrigin?: string } = {},
-  ): Promise<{ matched: string; filesCount: number }> {
+    opts: { expectedOrigin?: string; tabId?: string } = {},
+  ): Promise<{ matched: string; filesCount: number; tabId: string }> {
     if (files.length === 0) throw new Error('至少需要提供一个待上传文件路径')
+    const tab = await resolveTab(opts.tabId)
     if (opts.expectedOrigin) {
-      const meta = await getPageMeta()
+      const meta = await getPageMeta(tab.id)
       if (meta.origin && meta.origin !== opts.expectedOrigin) {
         throw new Error(`页面已跳转至 ${meta.origin}，与上传确认时的来源 ${opts.expectedOrigin} 不一致，已中止上传`)
       }
     }
 
     const inspectInputEl = async (objectId: string): Promise<{ label: string; multiple: boolean; accept: string; disabled: boolean } | null> => {
-      const info = await send('Runtime.callFunctionOn', {
+      const info = await sendOnTab(tab, 'Runtime.callFunctionOn', {
         objectId,
         functionDeclaration: `function() {
           const parts = ['input[type="file"]'];
@@ -865,7 +1337,7 @@ export function createCdpBrowserManager(options: {
     }
 
     const resolveBackendIdFromObject = async (objectId: string): Promise<number | undefined> => {
-      const desc = await send('DOM.describeNode', { objectId }).catch(() => null)
+      const desc = await sendOnTab(tab, 'DOM.describeNode', { objectId }).catch(() => null)
       const bid = (desc?.node as { backendNodeId?: number } | undefined)?.backendNodeId
       return typeof bid === 'number' ? bid : undefined
     }
@@ -875,12 +1347,12 @@ export function createCdpBrowserManager(options: {
     let matchedLabel = target || 'input[type="file"]'
 
     if (target) {
-      const entry = refMap.get(target)
+      const entry = tab.refMap.get(target)
       if (entry?.backendDOMNodeId) {
-        const resolved = await send('DOM.resolveNode', { backendNodeId: entry.backendDOMNodeId })
+        const resolved = await sendOnTab(tab, 'DOM.resolveNode', { backendNodeId: entry.backendDOMNodeId })
         const resolvedObjId = (resolved.object as { objectId?: string } | undefined)?.objectId
         if (resolvedObjId) {
-          const located = await send('Runtime.callFunctionOn', {
+          const located = await sendOnTab(tab, 'Runtime.callFunctionOn', {
             objectId: resolvedObjId,
             functionDeclaration: `function() {
               if (this.tagName === "INPUT" && this.type === "file") return this;
@@ -902,7 +1374,7 @@ export function createCdpBrowserManager(options: {
           }
         }
       } else {
-        const evalRes = await send('Runtime.evaluate', {
+        const evalRes = await sendOnTab(tab, 'Runtime.evaluate', {
           expression: `(() => {
             const el = document.querySelector(${JSON.stringify(target)});
             if (!el) return null;
@@ -936,7 +1408,7 @@ export function createCdpBrowserManager(options: {
     } else {
       // Auto-select the best strictly compatible <input type="file"> across document + open Shadow DOMs.
       const fileNames = files.map(f => basename(f))
-      const evalRes = await send('Runtime.evaluate', {
+      const evalRes = await sendOnTab(tab, 'Runtime.evaluate', {
         expression: `(() => {
           const list = [];
           const walk = (root) => {
@@ -1011,11 +1483,11 @@ export function createCdpBrowserManager(options: {
     if (targetBackendNodeId !== undefined) setParams.backendNodeId = targetBackendNodeId
     else if (targetObjectId) setParams.objectId = targetObjectId
 
-    await send('DOM.setFileInputFiles', setParams)
+    await sendOnTab(tab, 'DOM.setFileInputFiles', setParams)
 
     let actualFilesCount = files.length
     if (targetObjectId) {
-      const readback = await send('Runtime.callFunctionOn', {
+      const readback = await sendOnTab(tab, 'Runtime.callFunctionOn', {
         objectId: targetObjectId,
         functionDeclaration: 'function() { return this.files ? this.files.length : -1; }',
         returnByValue: true,
@@ -1023,8 +1495,8 @@ export function createCdpBrowserManager(options: {
       const countVal = (readback?.result as { value?: unknown } | undefined)?.value
       if (typeof countVal === 'number' && countVal >= 0) actualFilesCount = countVal
     }
-    if (screencastListeners.size > 0) schedulePostInputFrames([200, 800, 1600])
-    return { matched: matchedLabel, filesCount: actualFilesCount }
+    if (screencastListeners.size > 0 && tab.id === activeTabId) schedulePostInputFrames([200, 800, 1600])
+    return { matched: matchedLabel, filesCount: actualFilesCount, tabId: tab.id }
   }
 
   function getDownloadStatus() {
@@ -1035,80 +1507,92 @@ export function createCdpBrowserManager(options: {
     return recentDownloads.slice()
   }
 
-  async function pressKey(key: string): Promise<void> {
+  async function pressKey(key: string, tabId?: string): Promise<void> {
+    const tab = await resolveTab(tabId)
     const spec = KEY_CODE_MAP[key] ?? { code: key.length === 1 ? `Key${key.toUpperCase()}` : key, keyCode: key.length === 1 ? key.charCodeAt(0) : 0, text: key.length === 1 ? key : undefined }
-    await send('Input.dispatchKeyEvent', {
+    await sendOnTab(tab, 'Input.dispatchKeyEvent', {
       type: 'keyDown',
       key: key === 'Space' ? ' ' : key,
       code: spec.code,
       windowsVirtualKeyCode: spec.keyCode,
       ...(spec.text ? { text: spec.text } : {}),
     })
-    await send('Input.dispatchKeyEvent', {
+    await sendOnTab(tab, 'Input.dispatchKeyEvent', {
       type: 'keyUp',
       key: key === 'Space' ? ' ' : key,
       code: spec.code,
       windowsVirtualKeyCode: spec.keyCode,
     })
-    if (screencastListeners.size > 0) schedulePostInputFrames([80, 350])
+    if (screencastListeners.size > 0 && tab.id === activeTabId) schedulePostInputFrames([80, 350])
   }
 
-  async function scroll(direction: 'up' | 'down' | 'top' | 'bottom', pixels = 600): Promise<void> {
+  async function scroll(direction: 'up' | 'down' | 'top' | 'bottom', pixels = 600, tabId?: string): Promise<void> {
+    const tab = await resolveTab(tabId)
     const expr = direction === 'top'
       ? 'window.scrollTo(0, 0)'
       : direction === 'bottom'
         ? 'window.scrollTo(0, document.body.scrollHeight || 99999)'
         : `window.scrollBy(0, ${direction === 'up' ? -Math.abs(pixels) : Math.abs(pixels)})`
-    await send('Runtime.evaluate', { expression: expr, returnByValue: true })
-    if (screencastListeners.size > 0) schedulePostInputFrames([80, 300])
+    await sendOnTab(tab, 'Runtime.evaluate', { expression: expr, returnByValue: true })
+    if (screencastListeners.size > 0 && tab.id === activeTabId) schedulePostInputFrames([80, 300])
   }
 
-  async function waitFor(opts: { ms?: number; text?: string; urlContains?: string; timeoutMs?: number }): Promise<{ matched: boolean; url: string; title: string }> {
+  async function waitFor(opts: { ms?: number; text?: string; urlContains?: string; timeoutMs?: number; tabId?: string }): Promise<{ matched: boolean; tabId: string; url: string; title: string }> {
+    const tab = await resolveTab(opts.tabId)
     if (opts.ms && !opts.text && !opts.urlContains) {
       await new Promise(r => setTimeout(r, Math.min(10_000, Math.max(50, opts.ms!))))
-      const meta = await getPageMeta()
-      return { matched: true, url: meta.url, title: meta.title }
+      const meta = await getPageMeta(tab.id)
+      return { matched: true, tabId: tab.id, url: meta.url, title: meta.title }
     }
     const deadline = Date.now() + Math.min(15_000, Math.max(500, opts.timeoutMs ?? 6_000))
     while (Date.now() <= deadline) {
-      const meta = await getPageMeta()
+      const meta = await getPageMeta(tab.id)
       const urlOk = !opts.urlContains || meta.url.includes(opts.urlContains)
       let textOk = true
       if (opts.text) {
-        const ext = await extract()
+        const ext = await extract(undefined, tab.id)
         textOk = ext.text.includes(opts.text)
       }
-      if (urlOk && textOk) return { matched: true, url: meta.url, title: meta.title }
+      if (urlOk && textOk) return { matched: true, tabId: tab.id, url: meta.url, title: meta.title }
       await new Promise(r => setTimeout(r, 250))
     }
-    const meta = await getPageMeta()
-    return { matched: false, url: meta.url, title: meta.title }
+    const meta = await getPageMeta(tab.id)
+    return { matched: false, tabId: tab.id, url: meta.url, title: meta.title }
   }
 
   async function tabs(action: 'list' | 'new' | 'activate' | 'close', arg?: string): Promise<Record<string, unknown>> {
     if (action === 'list') {
-      const res = await send('Target.getTargets')
-      const infos = Array.isArray(res.targetInfos)
-        ? (res.targetInfos as Array<{ targetId?: string; type?: string; title?: string; url?: string }>).filter(t => t.type === 'page')
-        : []
-      return { tabs: infos.map(t => ({ id: t.targetId, title: t.title || '', url: t.url || '' })) }
+      await syncTargetsFromHttp(false).catch(() => {})
+      if (tabPool.size === 0) {
+        const tab = await ensureActiveConnected().catch(() => null)
+        if (tab) {
+          const res = await sendOnTab(tab, 'Target.getTargets').catch(() => ({} as Record<string, unknown>))
+          const infos = Array.isArray(res.targetInfos)
+            ? (res.targetInfos as Array<{ targetId?: string; type?: string; title?: string; url?: string }>).filter(t => t.type === 'page')
+            : []
+          if (infos.length > 0) {
+            return { tabs: infos.map(t => ({ id: t.targetId, title: t.title || '', url: t.url || '', active: t.targetId === activeTabId })) }
+          }
+        }
+      }
+      return { activeTabId, tabs: listTabsSnapshot() }
     }
     if (action === 'new') {
       const url = arg && /^https?:\/\//i.test(arg) ? arg : 'about:blank'
-      const res = await send('Target.createTarget', { url })
-      return { createdTargetId: res.targetId ?? null, url }
+      const opened = await open(url, { newTab: true })
+      return { createdTargetId: opened.tabId, tabId: opened.tabId, url: opened.url, title: opened.title, tabs: opened.tabs }
     }
     if (action === 'activate') {
       if (!arg) throw new Error('切换标签页需要 targetId')
-      await send('Target.activateTarget', { targetId: arg })
-      return { activated: arg }
+      const res = await activateTab(arg)
+      return { activated: res.tabId, ...res }
     }
     if (!arg) throw new Error('关闭标签页需要 targetId')
-    await send('Target.closeTarget', { targetId: arg })
-    return { closed: arg }
+    return await closeTab(arg)
   }
 
-  async function extract(selector?: string): Promise<{ url: string; title: string; text: string }> {
+  async function extract(selector?: string, tabId?: string): Promise<{ tabId: string; url: string; title: string; text: string }> {
+    const tab = await resolveTab(tabId)
     const expr = selector
       ? `(() => {
           const el = document.querySelector(${JSON.stringify(selector)});
@@ -1129,29 +1613,41 @@ export function createCdpBrowserManager(options: {
           }
           return JSON.stringify({ url: location.href, title: document.title || "", text: txt });
         })()`
-    const res = await send('Runtime.evaluate', { expression: expr, returnByValue: true })
+    const res = await sendOnTab(tab, 'Runtime.evaluate', { expression: expr, returnByValue: true })
     const raw = (res.result as { value?: string } | undefined)?.value || '{}'
     const parsed = JSON.parse(raw) as { url?: string; title?: string; text?: string }
+    const url = parsed.url || tab.url || ''
+    const title = parsed.title || tab.title || ''
+    if (url) tab.url = url
+    if (title) tab.title = title
     return {
-      url: parsed.url || currentUrl || '',
-      title: parsed.title || '',
+      tabId: tab.id,
+      url,
+      title,
       text: (parsed.text || '').replace(/\s+/g, ' ').trim(),
     }
   }
 
-  async function screenshot(): Promise<{ base64Png: string }> {
+  async function screenshot(tabId?: string): Promise<{ base64Png: string; tabId: string; url: string; title: string }> {
+    const tab = await resolveTab(tabId)
+    await connectTab(tab)
+    // Background tabs in Chromium may throttle compositor frames; activate target briefly when capturing another tab.
+    if (tabId && tab.id !== activeTabId) {
+      await sendOnTab(tab, 'Target.activateTarget', { targetId: tab.id }).catch(() => {})
+    }
+    const meta = await getPageMeta(tab.id).catch(() => ({ tabId: tab.id, url: tab.url, title: tab.title }))
     // Mask any blind-filled secret fields visually right before capturing PNG so secret pixels cannot leak.
-    await send('Runtime.evaluate', {
+    await sendOnTab(tab, 'Runtime.evaluate', {
       expression: '(() => { document.querySelectorAll("[data-dao-blind-filled], input[type=password]").forEach(el => { el.dataset.daoPrevFilter = el.style.filter || ""; el.style.filter = "blur(8px)"; }); })()',
       returnByValue: true,
     }).catch(() => {})
     try {
-      const res = await send('Page.captureScreenshot', { format: 'png' })
+      const res = await sendOnTab(tab, 'Page.captureScreenshot', { format: 'png' })
       const data = String(res.data || '')
       if (!data) throw new Error('页面截图失败')
-      return { base64Png: data }
+      return { base64Png: data, tabId: tab.id, url: meta.url || tab.url, title: meta.title || tab.title }
     } finally {
-      await send('Runtime.evaluate', {
+      await sendOnTab(tab, 'Runtime.evaluate', {
         expression: '(() => { document.querySelectorAll("[data-dao-blind-filled], input[type=password]").forEach(el => { el.style.filter = el.dataset.daoPrevFilter || ""; delete el.dataset.daoPrevFilter; }); })()',
         returnByValue: true,
       }).catch(() => {})
@@ -1170,8 +1666,10 @@ export function createCdpBrowserManager(options: {
     values: Record<string, string>
     submitTarget?: string | null
     submit?: boolean
+    tabId?: string
   }): Promise<BlindFillResult> {
-    const meta = await getPageMeta()
+    const tab = await resolveTab(input.tabId)
+    const meta = await getPageMeta(tab.id)
     if (input.expectedOrigin && meta.origin && meta.origin !== input.expectedOrigin) {
       return {
         ok: false,
@@ -1187,12 +1685,12 @@ export function createCdpBrowserManager(options: {
     let executionContextId: number | undefined
     let isolatedErr = ''
     try {
-      const tree = await send('Page.getFrameTree')
+      const tree = await sendOnTab(tab, 'Page.getFrameTree')
       const frameId = (tree.frameTree as { frame?: { id?: string } } | undefined)?.frame?.id
       if (!frameId) {
         isolatedErr = '未获取到主页面 Frame ID'
       } else {
-        const world = await send('Page.createIsolatedWorld', {
+        const world = await sendOnTab(tab, 'Page.createIsolatedWorld', {
           frameId,
           worldName: 'dao-blind-fill',
           grantUniveralAccess: false,
@@ -1230,16 +1728,16 @@ export function createCdpBrowserManager(options: {
       const val = input.values[field.id]
       if (!val) continue
       const isSecret = field.kind === 'password' || field.kind === 'otp'
-      const refEntry = field.target ? refMap.get(field.target) : undefined
+      const refEntry = field.target ? tab.refMap.get(field.target) : undefined
       if (refEntry?.backendDOMNodeId) {
         try {
-          const resolved = await send('DOM.resolveNode', {
+          const resolved = await sendOnTab(tab, 'DOM.resolveNode', {
             backendNodeId: refEntry.backendDOMNodeId,
             executionContextId,
           })
           const objectId = (resolved.object as { objectId?: string } | undefined)?.objectId
           if (objectId) {
-            const callRes = await send('Runtime.callFunctionOn', {
+            const callRes = await sendOnTab(tab, 'Runtime.callFunctionOn', {
               objectId,
               arguments: [{ value: val }, { value: isSecret }, { value: input.expectedOrigin }],
               functionDeclaration: `function(v, secret, expectedOrigin) {
@@ -1289,7 +1787,7 @@ export function createCdpBrowserManager(options: {
       submitted: false,
     }
 
-    const submitRefEntry = input.submitTarget ? refMap.get(input.submitTarget) : undefined
+    const submitRefEntry = input.submitTarget ? tab.refMap.get(input.submitTarget) : undefined
     if (remainingEntries.length > 0 || (input.submit && !submitRefEntry)) {
       const payload = {
         expectedOrigin: input.expectedOrigin,
@@ -1297,7 +1795,7 @@ export function createCdpBrowserManager(options: {
         submit: !!input.submit && !submitRefEntry,
         submitSelector: input.submitTarget && !input.submitTarget.startsWith('@e') ? input.submitTarget : undefined,
       }
-      const evalRes = await send('Runtime.evaluate', {
+      const evalRes = await sendOnTab(tab, 'Runtime.evaluate', {
         expression: `(${ISOLATED_BLIND_FILL_SCRIPT})(${JSON.stringify(payload)})`,
         contextId: executionContextId,
         returnByValue: true,
@@ -1315,13 +1813,13 @@ export function createCdpBrowserManager(options: {
     }
 
     if (input.submit && submitRefEntry?.backendDOMNodeId && isolatedResult.ok) {
-      const resolved = await send('DOM.resolveNode', {
+      const resolved = await sendOnTab(tab, 'DOM.resolveNode', {
         backendNodeId: submitRefEntry.backendDOMNodeId,
         executionContextId,
       })
       const objectId = (resolved.object as { objectId?: string } | undefined)?.objectId
       if (objectId) {
-        const subRes = await send('Runtime.callFunctionOn', {
+        const subRes = await sendOnTab(tab, 'Runtime.callFunctionOn', {
           objectId,
           arguments: [{ value: input.expectedOrigin }],
           functionDeclaration: `function(expectedOrigin) {
@@ -1342,13 +1840,14 @@ export function createCdpBrowserManager(options: {
   }
 
   async function pushSnapshotFrame(onlyListener?: (frame: ScreencastFrameEvent) => void): Promise<void> {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return
+    const tab = getActiveTab()
+    if (!tab || !tab.ws || tab.ws.readyState !== WebSocket.OPEN) return
     if (!onlyListener && screencastListeners.size === 0) return
     if (snapshotInFlight && !onlyListener) return snapshotInFlight
     const task = (async () => {
       try {
-        const meta = await getPageMeta().catch(() => ({ url: currentUrl || 'about:blank', title: currentTitle || '' }))
-        const res = await send('Page.captureScreenshot', { format: 'jpeg', quality: 68 }, 6_000)
+        const meta = await getPageMeta(tab.id).catch(() => ({ url: tab.url || 'about:blank', title: tab.title || '' }))
+        const res = await sendRawOnTab(tab, 'Page.captureScreenshot', { format: 'jpeg', quality: 68 }, 6_000)
         const data = String(res.data || '')
         if (!data) return
         lastFrameAt = Date.now()
@@ -1356,8 +1855,10 @@ export function createCdpBrowserManager(options: {
           data,
           width: 1280,
           height: 800,
-          url: meta.url || currentUrl || 'about:blank',
-          title: meta.title ?? currentTitle ?? '',
+          url: meta.url || tab.url || 'about:blank',
+          title: meta.title ?? tab.title ?? '',
+          tabId: tab.id,
+          tabs: listTabsSnapshot(),
           timestamp: lastFrameAt,
         }
         if (onlyListener) {
@@ -1389,12 +1890,21 @@ export function createCdpBrowserManager(options: {
     }
   }
 
-  async function subscribeScreencast(listener: (frame: ScreencastFrameEvent) => void): Promise<() => void> {
-    await ensureConnected()
-    screencastListeners.add(listener)
-    if (!screencastActive) {
-      screencastActive = true
-      await send('Page.startScreencast', {
+  async function subscribeScreencast(
+    listener: ((frame: ScreencastFrameEvent) => void) | {
+      onFrame: (frame: ScreencastFrameEvent) => void
+      onTabs?: (tabs: BrowserTabInfo[], activeId: string | null) => void
+    },
+  ): Promise<() => void> {
+    const onFrame = typeof listener === 'function' ? listener : listener.onFrame
+    const onTabs = typeof listener === 'function' ? undefined : listener.onTabs
+    await syncTargetsFromHttp(true).catch(() => {})
+    const tab = await ensureActiveConnected()
+    screencastListeners.add(onFrame)
+    if (onTabs) tabListeners.add(onTabs)
+    if (!tab.screencastActive) {
+      tab.screencastActive = true
+      await sendOnTab(tab, 'Page.startScreencast', {
         format: 'jpeg',
         quality: 68,
         maxWidth: 1280,
@@ -1402,41 +1912,88 @@ export function createCdpBrowserManager(options: {
         everyNthFrame: 1,
       }).catch(() => {})
     }
+    if (onTabs) {
+      try { onTabs(listTabsSnapshot(), activeTabId) } catch { /* ignore */ }
+    }
     // Always push an immediate snapshot frame for EVERY viewer (not just the first),
     // so re-opening the drawer or switching views never hangs on a blank stage.
-    void pushSnapshotFrame(listener)
+    void pushSnapshotFrame(onFrame)
     return () => {
-      screencastListeners.delete(listener)
-      if (screencastListeners.size === 0 && screencastActive) {
-        screencastActive = false
-        void send('Page.stopScreencast').catch(() => {})
+      screencastListeners.delete(onFrame)
+      if (onTabs) tabListeners.delete(onTabs)
+      if (screencastListeners.size === 0) {
+        for (const t of tabPool.values()) {
+          if (t.screencastActive) {
+            t.screencastActive = false
+            void sendRawOnTab(t, 'Page.stopScreencast').catch(() => {})
+          }
+        }
       }
     }
   }
 
-  async function dispatchHumanInput(input: HumanBrowserInput): Promise<{ url: string; title: string }> {
-    await ensureConnected()
+  async function dispatchHumanInput(input: HumanBrowserInput): Promise<{ tabId: string | null; url: string; title: string; tabs: BrowserTabInfo[] }> {
+    if (input.kind === 'tab') {
+      await syncTargetsFromHttp(true).catch(() => {})
+      if (input.action === 'activate') {
+        if (input.tabId && tabPool.has(input.tabId)) {
+          const res = await activateTab(input.tabId)
+          schedulePostInputFrames([60, 300])
+          return res
+        }
+        // Historical tab was already closed (e.g. after browser restart); reopen its URL smartly if provided.
+        if (input.url && /^https?:\/\//i.test(input.url)) {
+          const opened = await open(input.url)
+          schedulePostInputFrames([80, 450])
+          return { tabId: opened.tabId, url: opened.url, title: opened.title, tabs: opened.tabs }
+        }
+        const tab = await ensureActiveConnected()
+        const meta = await getPageMeta(tab.id).catch(() => ({ url: tab.url, title: tab.title }))
+        schedulePostInputFrames([60, 260])
+        return { tabId: tab.id, url: meta.url, title: meta.title, tabs: listTabsSnapshot() }
+      }
+      if (input.action === 'new') {
+        const targetUrl = input.url && /^https?:\/\//i.test(input.url) ? input.url : 'about:blank'
+        const opened = await open(targetUrl, { newTab: true })
+        schedulePostInputFrames([80, 350])
+        return { tabId: opened.tabId, url: opened.url, title: opened.title, tabs: opened.tabs }
+      }
+      const targetCloseId = input.tabId || activeTabId
+      if (targetCloseId) {
+        await closeTab(targetCloseId)
+      }
+      const current = getActiveTab()
+      schedulePostInputFrames([60, 260])
+      return {
+        tabId: current?.id ?? null,
+        url: current?.url ?? 'about:blank',
+        title: current?.title ?? '',
+        tabs: listTabsSnapshot(),
+      }
+    }
+
+    const tab = await ensureActiveConnected()
     if (input.kind === 'mouse') {
       const button = input.button ?? 'left'
       if (input.action === 'move') {
-        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: input.x, y: input.y })
+        await sendOnTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: input.x, y: input.y })
       } else if (input.action === 'down') {
-        await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: input.x, y: input.y, button, clickCount: 1 })
+        await sendOnTab(tab, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: input.x, y: input.y, button, clickCount: 1 })
       } else if (input.action === 'up') {
-        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: input.x, y: input.y, button, clickCount: 1 })
+        await sendOnTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: input.x, y: input.y, button, clickCount: 1 })
       } else if (input.action === 'click') {
-        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: input.x, y: input.y })
-        await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: input.x, y: input.y, button, clickCount: 1 })
-        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: input.x, y: input.y, button, clickCount: 1 })
+        await sendOnTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: input.x, y: input.y })
+        await sendOnTab(tab, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: input.x, y: input.y, button, clickCount: 1 })
+        await sendOnTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: input.x, y: input.y, button, clickCount: 1 })
       } else if (input.action === 'wheel') {
-        await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: input.x, y: input.y, deltaX: input.deltaX ?? 0, deltaY: input.deltaY ?? 0 })
+        await sendOnTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: input.x, y: input.y, deltaX: input.deltaX ?? 0, deltaY: input.deltaY ?? 0 })
       }
     } else if (input.kind === 'key') {
       if (input.action === 'press') {
-        await pressKey(input.key)
+        await pressKey(input.key, tab.id)
       } else {
         const spec = KEY_CODE_MAP[input.key]
-        await send('Input.dispatchKeyEvent', {
+        await sendOnTab(tab, 'Input.dispatchKeyEvent', {
           type: input.action === 'down' ? 'keyDown' : 'keyUp',
           key: input.key,
           code: input.code ?? spec?.code ?? input.key,
@@ -1446,10 +2003,10 @@ export function createCdpBrowserManager(options: {
       }
     } else if (input.kind === 'text') {
       if (input.text) {
-        await send('Input.insertText', { text: input.text })
+        await sendOnTab(tab, 'Input.insertText', { text: input.text })
         // Verify active input received text (some headless builds drop CJK insertText if focus wasn't editable);
         // fallback cleanly via native value setter without duplicating already-inserted text.
-        await send('Runtime.evaluate', {
+        await sendOnTab(tab, 'Runtime.evaluate', {
           expression: `(() => {
             const el = document.activeElement;
             if (!el || (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA")) return;
@@ -1469,19 +2026,20 @@ export function createCdpBrowserManager(options: {
       }
     } else if (input.kind === 'nav') {
       if (input.action === 'goto' && input.url) {
-        await open(input.url)
+        await open(input.url, { tabId: tab.id, reload: true })
       } else if (input.action === 'back') {
-        await send('Runtime.evaluate', { expression: 'history.back()', returnByValue: true })
+        await sendOnTab(tab, 'Runtime.evaluate', { expression: 'history.back()', returnByValue: true })
         await new Promise(r => setTimeout(r, 300))
       } else if (input.action === 'forward') {
-        await send('Runtime.evaluate', { expression: 'history.forward()', returnByValue: true })
+        await sendOnTab(tab, 'Runtime.evaluate', { expression: 'history.forward()', returnByValue: true })
         await new Promise(r => setTimeout(r, 300))
       } else if (input.action === 'reload') {
-        await send('Page.reload', {})
+        await sendOnTab(tab, 'Page.reload', {})
         await new Promise(r => setTimeout(r, 350))
       }
     }
-    const meta = await getPageMeta().catch(() => ({ url: currentUrl || 'about:blank', title: currentTitle || '' }))
+    const active = getActiveTab() ?? tab
+    const meta = await getPageMeta(active.id).catch(() => ({ url: active.url || 'about:blank', title: active.title || '' }))
     // Headless Chromium often skips Page.screencastFrame after clicks, scrolls, or static navigations;
     // push fresh frames so the human takeover canvas responds immediately.
     if (input.kind === 'nav' || (input.kind === 'mouse' && input.action === 'click') || (input.kind === 'key' && input.key === 'Enter')) {
@@ -1489,7 +2047,7 @@ export function createCdpBrowserManager(options: {
     } else {
       schedulePostInputFrames([60, 260])
     }
-    return { url: meta.url, title: meta.title }
+    return { tabId: active.id, url: meta.url, title: meta.title, tabs: listTabsSnapshot() }
   }
 
   function registerEphemeralSecret(value: string) {
@@ -1518,17 +2076,16 @@ export function createCdpBrowserManager(options: {
     retainUntil = null
     ephemeralSecrets.clear()
 
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      if (isManual && endpoint) {
-        try {
-          await ensureConnected()
-        } catch {
-          // Handled below as disconnected failure.
-        }
+    let tab = getAnyConnectedTab()
+    if (!tab && isManual && endpoint) {
+      try {
+        tab = await ensureActiveConnected()
+      } catch {
+        // Handled below as disconnected failure.
       }
     }
 
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+    if (!tab || !tab.ws || tab.ws.readyState !== WebSocket.OPEN) {
       if (!isManual && targetOrigins.length === 0) {
         return { ok: true, scrubbedOrigins: [], failedOrigins: [] }
       }
@@ -1545,21 +2102,21 @@ export function createCdpBrowserManager(options: {
 
     // Clear cookies strictly by scope:
     // - `critical` non-manual mode MUST NEVER fall back to global Network.clearBrowserCookies() (preserves normal site logins!).
-    // - `all` or manual wipe clears all browser cookies + all tracked origins (plus current page origin if any).
+    // - `all` or manual wipe clears all browser cookies + all tracked origins (plus open tabs' origins if any).
     let cookiesCleared = false
     if (scope === 'critical' && !isManual) {
       if (targetOrigins.length === 0) {
         cookiesCleared = true
       } else {
         try {
-          const res = await send('Network.getCookies', { urls: targetOrigins })
+          const res = await sendOnTab(tab, 'Network.getCookies', { urls: targetOrigins })
           if (!Array.isArray(res.cookies)) {
             throw new Error('CDP 未返回有效的按源 Cookie 列表')
           }
           const cookies = res.cookies as Array<{ name?: string; domain?: string; path?: string }>
           for (const c of cookies) {
             if (!c.name) continue
-            await send('Network.deleteCookies', {
+            await sendOnTab(tab, 'Network.deleteCookies', {
               name: c.name,
               ...(c.domain ? { domain: c.domain } : {}),
               ...(c.path ? { path: c.path } : {}),
@@ -1572,7 +2129,7 @@ export function createCdpBrowserManager(options: {
       }
     } else {
       try {
-        await send('Network.clearBrowserCookies')
+        await sendOnTab(tab, 'Network.clearBrowserCookies')
         cookiesCleared = true
       } catch (err) {
         errors.push(`cookies: ${err instanceof Error ? err.message : String(err)}`)
@@ -1580,13 +2137,17 @@ export function createCdpBrowserManager(options: {
     }
 
     const originsToClear = new Set(targetOrigins)
-    if (isManual && currentUrl && /^https?:\/\//i.test(currentUrl)) {
-      try { originsToClear.add(new URL(currentUrl).origin) } catch { /* ignore */ }
+    if (isManual) {
+      for (const openTab of tabPool.values()) {
+        if (openTab.url && /^https?:\/\//i.test(openTab.url)) {
+          try { originsToClear.add(new URL(openTab.url).origin) } catch { /* ignore */ }
+        }
+      }
     }
 
     for (const origin of originsToClear) {
       try {
-        await send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' })
+        await sendOnTab(tab, 'Storage.clearDataForOrigin', { origin, storageTypes: 'all' })
         // Only remove origin from pending scrub sets when BOTH cookies and storage succeeded!
         if (cookiesCleared) {
           scrubbedOrigins.push(origin)
@@ -1633,11 +2194,14 @@ export function createCdpBrowserManager(options: {
   }
 
   function status(): BrowserStatus {
+    const active = getActiveTab()
     return {
       configured: !!endpoint,
-      connected: !!ws && ws.readyState === WebSocket.OPEN,
-      currentUrl,
-      currentTitle,
+      connected: !!getAnyConnectedTab(),
+      currentUrl: active?.url ?? null,
+      currentTitle: active?.title ?? null,
+      activeTabId,
+      tabs: listTabsSnapshot(),
       sensitiveOriginsCount: sensitiveOrigins.size,
       retainUntil: retainUntil && retainUntil > Date.now() ? retainUntil : null,
       screencastViewers: screencastListeners.size,
@@ -1645,34 +2209,50 @@ export function createCdpBrowserManager(options: {
     }
   }
 
-  function getRef(ref: string): AriaRefEntry | undefined {
-    return refMap.get(ref)
+  function getRef(ref: string, tabId?: string): AriaRefEntry | undefined {
+    const tab = tabId ? tabPool.get(tabId) : getActiveTab()
+    return tab?.refMap.get(ref)
+  }
+
+  function getTabInfo(tabId?: string): BrowserTabInfo | null {
+    const tab = tabId ? tabPool.get(tabId) : getActiveTab()
+    if (!tab) return null
+    return { id: tab.id, url: tab.url || 'about:blank', title: tab.title || '', active: tab.id === activeTabId }
   }
 
   async function close() {
     clearInterval(idleTimer)
     for (const t of refreshTimers) clearTimeout(t)
     refreshTimers.clear()
-    loadWaiters.clear()
     screencastListeners.clear()
-    screencastActive = false
+    tabListeners.clear()
     ephemeralSecrets.clear()
     if (autoScrubMode === 'all' && sensitiveOrigins.size > 0) {
       await scrubSensitiveState('shutdown', 'all').catch(() => {})
     } else if (autoScrubMode === 'critical' && criticalOrigins.size > 0) {
       await scrubSensitiveState('shutdown', 'critical').catch(() => {})
     }
-    rejectAllInflight('浏览器管理器已关闭')
-    if (ws) {
-      const s = ws
-      ws = null
-      try { s.close() } catch { /* ignore */ }
+    for (const tab of tabPool.values()) {
+      tab.loadWaiters.clear()
+      tab.screencastActive = false
+      rejectTabInflight(tab, '浏览器管理器已关闭')
+      if (tab.ws) {
+        const s = tab.ws
+        tab.ws = null
+        try { s.close() } catch { /* ignore */ }
+      }
     }
+    tabPool.clear()
+    activeTabId = null
   }
 
   return {
     configured: () => !!endpoint,
     status,
+    listTabs: listTabsSnapshot,
+    getTabInfo,
+    activateTab,
+    closeTab,
     getPageMeta,
     getRef,
     open,

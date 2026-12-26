@@ -115,6 +115,19 @@ function rowToApproval(row: ApprovalRow): Approval {
   }
 }
 
+function parseArtifactMeta(raw: string | null | undefined): { tabId: string | null; pageUrl: string | null } {
+  if (!raw) return { tabId: null, pageUrl: null }
+  try {
+    const parsed = JSON.parse(raw) as { tabId?: unknown; pageUrl?: unknown }
+    return {
+      tabId: typeof parsed.tabId === 'string' && parsed.tabId ? parsed.tabId : null,
+      pageUrl: typeof parsed.pageUrl === 'string' && parsed.pageUrl ? parsed.pageUrl : null,
+    }
+  } catch {
+    return { tabId: null, pageUrl: null }
+  }
+}
+
 export function createTimeline(options: {
   db: DatabaseSync
   config: Config
@@ -137,8 +150,8 @@ export function createTimeline(options: {
   const updateJobState = db.prepare('UPDATE jobs SET status = ?, output = ?, thinking = ?, error = ?, updated_at = ? WHERE id = ?')
   const updateJobOutput = db.prepare('UPDATE jobs SET output = ?, thinking = ?, updated_at = ? WHERE id = ?')
   const selectApprovalsByJob = db.prepare('SELECT * FROM approvals WHERE job_id = ? ORDER BY created_at ASC')
-  const selectImageArtifactsByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, created_at FROM artifacts WHERE job_id = ? AND mime_type LIKE 'image/%' AND kind != 'deliverable' ORDER BY created_at ASC")
-  const selectDeliverablesByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, created_at FROM artifacts WHERE job_id = ? AND kind = 'deliverable' ORDER BY created_at ASC")
+  const selectImageArtifactsByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, meta_json, created_at FROM artifacts WHERE job_id = ? AND mime_type LIKE 'image/%' AND kind != 'deliverable' ORDER BY created_at ASC")
+  const selectDeliverablesByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, meta_json, created_at FROM artifacts WHERE job_id = ? AND kind = 'deliverable' ORDER BY created_at ASC")
   const selectUsageByJob = db.prepare('SELECT provider_id, model, input_tokens, output_tokens, duration_ms FROM job_usage WHERE job_id = ?')
   const selectAttemptsByJob = db.prepare('SELECT attempt, provider_id, model, status, error_category, error_detail, input_tokens, output_tokens, duration_ms, created_at FROM job_attempts WHERE job_id = ? ORDER BY attempt ASC')
   const insertAttempt = db.prepare(`
@@ -156,8 +169,8 @@ export function createTimeline(options: {
       duration_ms = excluded.duration_ms
   `)
   const insertArtifact = db.prepare(`
-    INSERT INTO artifacts (id, job_id, mime_type, byte_size, sha256, content, filename, title, kind, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO artifacts (id, job_id, mime_type, byte_size, sha256, content, filename, title, kind, meta_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const insertApproval = db.prepare(`
     INSERT INTO approvals (id, job_id, kind, title, target, summary, action_hash, artifact_id, decision, created_at, decided_at, expires_at)
@@ -195,14 +208,17 @@ export function createTimeline(options: {
     jobId: string,
     content: string,
     mimeType = 'text/plain; charset=utf-8',
-    meta: { filename?: string; title?: string; kind?: ArtifactKind } = {},
+    meta: { filename?: string; title?: string; kind?: ArtifactKind; tabId?: string | null; pageUrl?: string | null } = {},
   ): string {
     const artifactId = randomUUID()
     const sha = createHash('sha256').update(content, 'utf8').digest('hex')
     const bytes = Buffer.byteLength(content, 'utf8')
     const now = Date.now()
     const kind: ArtifactKind = meta.kind ?? (mimeType.startsWith('image/') ? 'media' : 'general')
-    insertArtifact.run(artifactId, jobId, mimeType, bytes, sha, content, meta.filename ?? null, meta.title ?? null, kind, now)
+    const tabId = meta.tabId?.trim() || null
+    const pageUrl = meta.pageUrl?.trim() || null
+    const metaJson = tabId || pageUrl ? JSON.stringify({ ...(tabId ? { tabId } : {}), ...(pageUrl ? { pageUrl } : {}) }) : null
+    insertArtifact.run(artifactId, jobId, mimeType, bytes, sha, content, meta.filename ?? null, meta.title ?? null, kind, metaJson, now)
     if (mimeType.startsWith('image/') || kind === 'deliverable') {
       emit({
         type: 'job.artifact',
@@ -216,6 +232,8 @@ export function createTimeline(options: {
             title: meta.title ?? null,
             byteSize: bytes,
             kind,
+            tabId,
+            pageUrl,
           },
         },
       })
@@ -226,17 +244,23 @@ export function createTimeline(options: {
   function hydrateJob(row: JobRow): Job {
     const approvals = (selectApprovalsByJob.all(row.id) as unknown as ApprovalRow[]).map(rowToApproval)
     const mediaRows = selectImageArtifactsByJob.all(row.id) as Array<{
-      id: string; mime_type: string; filename: string | null; title: string | null; byte_size: number; kind: ArtifactKind; created_at: number
+      id: string; mime_type: string; filename: string | null; title: string | null; byte_size: number; kind: ArtifactKind; meta_json: string | null; created_at: number
     }>
-    const mediaArtifacts = mediaRows.map(m => ({
-      id: m.id, mimeType: m.mime_type, filename: m.filename, title: m.title, byteSize: m.byte_size, kind: m.kind, createdAt: m.created_at,
-    }))
+    const mediaArtifacts = mediaRows.map(m => {
+      const extra = parseArtifactMeta(m.meta_json)
+      return {
+        id: m.id, mimeType: m.mime_type, filename: m.filename, title: m.title, byteSize: m.byte_size, kind: m.kind, tabId: extra.tabId, pageUrl: extra.pageUrl, createdAt: m.created_at,
+      }
+    })
     const delivRows = selectDeliverablesByJob.all(row.id) as Array<{
-      id: string; mime_type: string; filename: string | null; title: string | null; byte_size: number; kind: ArtifactKind; created_at: number
+      id: string; mime_type: string; filename: string | null; title: string | null; byte_size: number; kind: ArtifactKind; meta_json: string | null; created_at: number
     }>
-    const deliverables = delivRows.map(m => ({
-      id: m.id, mimeType: m.mime_type, filename: m.filename, title: m.title, byteSize: m.byte_size, kind: m.kind, createdAt: m.created_at,
-    }))
+    const deliverables = delivRows.map(m => {
+      const extra = parseArtifactMeta(m.meta_json)
+      return {
+        id: m.id, mimeType: m.mime_type, filename: m.filename, title: m.title, byteSize: m.byte_size, kind: m.kind, tabId: extra.tabId, pageUrl: extra.pageUrl, createdAt: m.created_at,
+      }
+    })
     const usageRow = selectUsageByJob.get(row.id) as unknown as UsageRow | undefined
     const usage: JobUsage | null = usageRow
       ? {
@@ -562,6 +586,8 @@ export function createTimeline(options: {
                 filename: artifact.filename,
                 title: artifact.title,
                 kind: artifact.kind,
+                tabId: artifact.tabId,
+                pageUrl: artifact.pageUrl,
               })
             },
             onSteerReady(steerFn) {
@@ -728,7 +754,7 @@ export function createTimeline(options: {
 
   function getArtifact(id: string): ArtifactPayload | null {
     const row = db.prepare(
-      'SELECT id, job_id, mime_type, byte_size, sha256, content, filename, title, kind, created_at FROM artifacts WHERE id = ?',
+      'SELECT id, job_id, mime_type, byte_size, sha256, content, filename, title, kind, meta_json, created_at FROM artifacts WHERE id = ?',
     ).get(id) as {
       id: string
       job_id: string
@@ -739,9 +765,11 @@ export function createTimeline(options: {
       filename: string | null
       title: string | null
       kind: ArtifactKind
+      meta_json: string | null
       created_at: number
     } | undefined
     if (!row) return null
+    const extra = parseArtifactMeta(row.meta_json)
     return {
       id: row.id,
       jobId: row.job_id,
@@ -752,6 +780,8 @@ export function createTimeline(options: {
       filename: row.filename,
       title: row.title,
       kind: row.kind,
+      tabId: extra.tabId,
+      pageUrl: extra.pageUrl,
       createdAt: row.created_at,
     }
   }
@@ -868,7 +898,12 @@ export function createTimeline(options: {
     start,
     page,
     getArtifact,
-    saveMediaArtifact: (jobId: string, content: string, mimeType = 'image/png') => saveArtifact(jobId, content, mimeType),
+    saveMediaArtifact: (
+      jobId: string,
+      content: string,
+      mimeType = 'image/png',
+      meta: { title?: string; tabId?: string | null; pageUrl?: string | null } = {},
+    ) => saveArtifact(jobId, content, mimeType, meta),
     enqueue,
     steer,
     cancel,

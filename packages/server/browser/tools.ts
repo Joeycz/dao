@@ -161,10 +161,11 @@ export function createBrowserTools(options: {
   blockedPathPrefixes?: string[]
   sensitiveSites?: string[]
   allowPrivateUrls?: boolean
-  onBrowserTouched?: (jobId: string) => void
+  onBrowserTouched?: (jobId: string, tabId?: string) => void
 }): (ctx: PiExtraToolContext) => ToolDefinition[] {
   return ctx => {
     if (!options.browser.configured()) return []
+    const jobTabs = new Set<string>()
     const allSecrets = () => [
       ...ctx.getSecrets(),
       ...options.secrets.allSecretValues(),
@@ -172,12 +173,30 @@ export function createBrowserTools(options: {
     ]
     const strictConfirm = () => options.getExecutionMode() === 'confirm-writes'
 
+    async function capturePreviewArtifact(tabId?: string) {
+      try {
+        const shot = await options.browser.screenshot(tabId)
+        if (!shot.url || shot.url === 'about:blank') return
+        const secretsNow = allSecrets()
+        ctx.hooks.onSaveArtifact?.({
+          content: `data:image/png;base64,${shot.base64Png}`,
+          mimeType: 'image/png',
+          title: scrubSecrets(shot.title || '', secretsNow) || undefined,
+          tabId: shot.tabId,
+          pageUrl: scrubSecrets(shot.url, secretsNow),
+        })
+      } catch { /* best-effort preview sync */ }
+    }
+
     const browserOpen = defineTool({
       name: 'browser_open',
       label: 'browser_open',
-      description: 'Open an HTTP/HTTPS URL in the cloud Chromium browser and wait for initial load. Runs autonomously in autonomous mode.',
+      description: 'Open an HTTP/HTTPS URL in the cloud Chromium browser. Automatically reuses an idle tab for the same URL/origin or blank tab, and opens a new tab when another real site is open (or when newTab=true). Returns tabId for concurrent multi-tab operations.',
       parameters: Type.Object({
         url: Type.String({ description: 'Target HTTP/HTTPS URL to navigate to' }),
+        tabId: Type.Optional(Type.String({ description: 'Optional existing tabId to navigate in place' })),
+        newTab: Type.Optional(Type.Boolean({ description: 'Set true to force opening a new tab even if the same origin is already open' })),
+        reload: Type.Optional(Type.Boolean({ description: 'Set true to force reloading even if the exact same URL was just loaded' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
@@ -197,22 +216,33 @@ export function createBrowserTools(options: {
           if (!approved) throw new Error('用户拒绝打开该敏感站点')
         }
         ctx.onSideEffect()
-        const result = await options.browser.open(parsed.href)
+        const result = await options.browser.open(parsed.href, {
+          tabId: params.tabId,
+          newTab: params.newTab,
+          reload: params.reload,
+          pinnedTabIds: jobTabs,
+        })
         // Re-check final landed URL in case the page redirected to an internal/private address.
         if (!options.allowPrivateUrls && /^https?:\/\//i.test(result.url)) {
           try {
             await assertSafeOutboundUrl(result.url, { allowPrivate: false })
           } catch (ssrfErr) {
-            await options.browser.open('about:blank').catch(() => {})
+            await options.browser.open('about:blank', { tabId: result.tabId }).catch(() => {})
             throw ssrfErr
           }
         }
+        jobTabs.add(result.tabId)
+        options.onBrowserTouched?.(ctx.jobId, result.tabId)
+        await capturePreviewArtifact(result.tabId)
         const safeTitle = scrubSecrets(result.title || '(无标题)', allSecrets())
         const safeUrl = scrubSecrets(result.url, allSecrets())
+        const tabNote = result.reused
+          ? (result.reloaded ? '复用已有标签页并刷新' : '直接复用已有标签页')
+          : '新建标签页'
         return {
           content: [{
             type: 'text',
-            text: `已打开页面：${safeTitle}\nURL: ${safeUrl}${result.sensitive ? '\n[提示：当前为高敏站点，如需账号密码请使用 browser_request_secret_input，如需扫码/验证码请使用 browser_request_takeover]' : ''}`,
+            text: `已打开页面：${safeTitle}\nTab ID: ${result.tabId}（${tabNote}，当前共 ${result.tabs.length} 个标签页）\nURL: ${safeUrl}${result.sensitive ? '\n[提示：当前为高敏站点，如需账号密码请使用 browser_request_secret_input，如需扫码/验证码请使用 browser_request_takeover]' : ''}`,
           }],
           details: undefined,
         }
@@ -222,17 +252,23 @@ export function createBrowserTools(options: {
     const browserSnapshot = defineTool({
       name: 'browser_snapshot',
       label: 'browser_snapshot',
-      description: 'Capture a structured ARIA accessibility tree snapshot of the current browser page with interactive element refs (@e1, @e2, ...). Always use this before clicking or filling.',
-      parameters: Type.Object({}),
-      async execute() {
+      description: 'Capture a structured ARIA accessibility tree snapshot of the active or specified browser tab with interactive element refs (@e1, @e2, ...). Always use this before clicking or filling.',
+      parameters: Type.Object({
+        tabId: Type.Optional(Type.String({ description: 'Optional tabId to snapshot (defaults to active tab)' })),
+      }),
+      async execute(_id, params) {
         ctx.hooks.onActivity()
-        const snap = await options.browser.snapshot()
+        const snap = await options.browser.snapshot(params.tabId)
+        if (snap.tabId) {
+          jobTabs.add(snap.tabId)
+          options.onBrowserTouched?.(ctx.jobId, snap.tabId)
+        }
         const secretsNow = allSecrets()
         const cleanTree = scrubSecrets(snap.treeText, secretsNow)
         return {
           content: [{
             type: 'text',
-            text: `页面：${scrubSecrets(snap.title || '(无标题)', secretsNow)} (${scrubSecrets(snap.url, secretsNow)})\n\n${cleanTree}`,
+            text: `页面 [Tab ${snap.tabId ?? 'active'}]：${scrubSecrets(snap.title || '(无标题)', secretsNow)} (${scrubSecrets(snap.url, secretsNow)})\n\n${cleanTree}`,
           }],
           details: undefined,
         }
@@ -246,15 +282,17 @@ export function createBrowserTools(options: {
       parameters: Type.Object({
         target: Type.String({ description: 'Element ref from browser_snapshot (e.g. @e3) or CSS selector' }),
         description: Type.Optional(Type.String({ description: 'Human-readable description of the element being clicked' })),
+        tabId: Type.Optional(Type.String({ description: 'Optional tabId to operate on (defaults to active tab)' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
-        const refEntry = options.browser.getRef(params.target)
+        const refEntry = options.browser.getRef(params.target, params.tabId)
         // Trust authoritative DOM element label (from ARIA snapshot) when available instead of the LLM's prose description,
-        // avoiding both false positives ("打开刚发布的微博") and prompt-injected benign descriptions on real danger buttons.
+        // avoiding both false positives and prompt-injected benign descriptions on real danger buttons.
         const authoritativeText = refEntry ? refEntry.name : `${params.description || ''} ${params.target}`
         const label = `${refEntry?.name || params.description || ''} (${params.target})`.trim()
-        const currentUrl = options.browser.status().currentUrl
+        const tabInfo = options.browser.getTabInfo(params.tabId)
+        const currentUrl = tabInfo?.url ?? options.browser.status().currentUrl
         const onSensitive = currentUrl ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive : false
         const highRisk = isHighRiskBrowserAction(authoritativeText)
 
@@ -266,7 +304,7 @@ export function createBrowserTools(options: {
             summary: highRisk
               ? `检测到不可逆高风险操作（${label.slice(0, 80)}），请确认后执行。`
               : `当前位于敏感站点（${currentUrl}），严格审批模式下点击操作需要人工确认。`,
-            artifactContent: JSON.stringify({ url: currentUrl, target: params.target, label }, null, 2),
+            artifactContent: JSON.stringify({ url: currentUrl, tabId: params.tabId ?? tabInfo?.id ?? null, target: params.target, label }, null, 2),
             artifactMimeType: 'application/json; charset=utf-8',
             actionHash: computeActionHash({ kind: 'browser.action', target: `click:${params.target}`, content: `${currentUrl}|${label}` }),
           })
@@ -275,8 +313,10 @@ export function createBrowserTools(options: {
         }
 
         ctx.onSideEffect()
-        const res = await options.browser.click(params.target)
-        return { content: [{ type: 'text', text: `已点击：${res.clicked}` }], details: undefined }
+        const res = await options.browser.click(params.target, params.tabId)
+        jobTabs.add(res.tabId)
+        options.onBrowserTouched?.(ctx.jobId, res.tabId)
+        return { content: [{ type: 'text', text: `已点击 [Tab ${res.tabId}]：${res.clicked}` }], details: undefined }
       },
     })
 
@@ -287,11 +327,13 @@ export function createBrowserTools(options: {
       parameters: Type.Object({
         target: Type.String({ description: 'Element ref from browser_snapshot (e.g. @e2) or CSS selector' }),
         value: Type.String({ description: 'Text to type, or credential://<name> vault handle' }),
+        tabId: Type.Optional(Type.String({ description: 'Optional tabId to operate on (defaults to active tab)' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
-        const metaBefore = await options.browser.getPageMeta().catch(() => ({ url: options.browser.status().currentUrl || '', origin: '' }))
-        const currentUrl = metaBefore.url || options.browser.status().currentUrl
+        const tabInfo = options.browser.getTabInfo(params.tabId)
+        const metaBefore = await options.browser.getPageMeta(params.tabId).catch(() => ({ url: tabInfo?.url || options.browser.status().currentUrl || '', origin: '' }))
+        const currentUrl = metaBefore.url || tabInfo?.url || options.browser.status().currentUrl
         const onSensitive = currentUrl && /^https?:\/\//i.test(currentUrl)
           ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive
           : false
@@ -304,7 +346,7 @@ export function createBrowserTools(options: {
         })
         const usedVault = resolvedValue !== params.value
         if (usedVault && currentOrigin) {
-          const metaAfter = await options.browser.getPageMeta().catch(() => null)
+          const metaAfter = await options.browser.getPageMeta(params.tabId).catch(() => null)
           if (metaAfter?.origin && metaAfter.origin !== currentOrigin) {
             throw new Error(`页面已跳转至 ${metaAfter.origin}，与获批凭证目标 ${currentOrigin} 不一致，已中止填写`)
           }
@@ -321,8 +363,10 @@ export function createBrowserTools(options: {
           if (!approved) throw new Error('用户拒绝在敏感站点填写表单')
         }
         ctx.onSideEffect()
-        const res = await options.browser.fill(params.target, resolvedValue, usedVault)
-        return { content: [{ type: 'text', text: `已填写：${res.filled}` }], details: undefined }
+        const res = await options.browser.fill(params.target, resolvedValue, usedVault, params.tabId)
+        jobTabs.add(res.tabId)
+        options.onBrowserTouched?.(ctx.jobId, res.tabId)
+        return { content: [{ type: 'text', text: `已填写 [Tab ${res.tabId}]：${res.filled}` }], details: undefined }
       },
     })
 
@@ -337,6 +381,7 @@ export function createBrowserTools(options: {
           description: 'List of files in /workspace to attach to the file input',
         }),
         target: Type.Optional(Type.String({ description: 'Optional @eN ref or CSS selector for the <input type="file"> (or its upload button container). Omit to auto-match by accept attribute.' })),
+        tabId: Type.Optional(Type.String({ description: 'Optional tabId to upload into (defaults to active tab)' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
@@ -350,8 +395,9 @@ export function createBrowserTools(options: {
           for (const p of params.paths) {
             staged.push(stageSafeUploadFile(p, ctx.workspaceRoot, options.browserWorkspaceRoot, options.blockedPathPrefixes))
           }
-          const metaBefore = await options.browser.getPageMeta().catch(() => ({ url: options.browser.status().currentUrl || '', origin: '' }))
-          const currentUrl = metaBefore.url || options.browser.status().currentUrl || ''
+          const tabInfo = options.browser.getTabInfo(params.tabId)
+          const metaBefore = await options.browser.getPageMeta(params.tabId).catch(() => ({ url: tabInfo?.url || options.browser.status().currentUrl || '', origin: '' }))
+          const currentUrl = metaBefore.url || tabInfo?.url || options.browser.status().currentUrl || ''
           const expectedOrigin = metaBefore.origin || (currentUrl && /^https?:\/\//i.test(currentUrl) ? new URL(currentUrl).origin : '')
           const onSensitive = currentUrl && /^https?:\/\//i.test(currentUrl)
             ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive
@@ -377,13 +423,15 @@ export function createBrowserTools(options: {
           const res = await options.browser.uploadFiles(
             params.target,
             staged.map(r => r.browserPath),
-            { expectedOrigin: expectedOrigin || undefined },
+            { expectedOrigin: expectedOrigin || undefined, tabId: params.tabId },
           )
+          jobTabs.add(res.tabId)
+          options.onBrowserTouched?.(ctx.jobId, res.tabId)
           const summaryList = staged.map(r => `${r.name} (${(r.sizeBytes / 1024).toFixed(1)} KB)`).join('、')
           return {
             content: [{
               type: 'text',
-              text: `已通过原生文件控件（${res.matched}）注入 ${res.filesCount} 个文件：${summaryList}。请稍等片刻并调用 browser_wait / browser_snapshot / browser_screenshot 确认页面已显示上传预览后再提交。`,
+              text: `已通过原生文件控件（${res.matched}，Tab ${res.tabId}）注入 ${res.filesCount} 个文件：${summaryList}。请稍等片刻并调用 browser_wait / browser_snapshot / browser_screenshot 确认页面已显示上传预览后再提交。`,
             }],
             details: undefined,
           }
@@ -400,11 +448,16 @@ export function createBrowserTools(options: {
       description: 'Press a keyboard key in the focused browser element (e.g. Enter, Tab, Escape, ArrowDown, Backspace).',
       parameters: Type.Object({
         key: Type.String({ description: 'Key name such as Enter, Tab, Escape, ArrowDown, Space' }),
+        tabId: Type.Optional(Type.String({ description: 'Optional tabId to send key to (defaults to active tab)' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
         ctx.onSideEffect()
-        await options.browser.pressKey(params.key)
+        await options.browser.pressKey(params.key, params.tabId)
+        if (params.tabId) {
+          jobTabs.add(params.tabId)
+          options.onBrowserTouched?.(ctx.jobId, params.tabId)
+        }
         return { content: [{ type: 'text', text: `已按键：${params.key}` }], details: undefined }
       },
     })
@@ -412,14 +465,19 @@ export function createBrowserTools(options: {
     const browserScroll = defineTool({
       name: 'browser_scroll',
       label: 'browser_scroll',
-      description: 'Scroll the current browser viewport up, down, to top, or to bottom.',
+      description: 'Scroll the current or specified browser tab viewport up, down, to top, or to bottom.',
       parameters: Type.Object({
         direction: Type.Union([Type.Literal('up'), Type.Literal('down'), Type.Literal('top'), Type.Literal('bottom')]),
         pixels: Type.Optional(Type.Number({ description: 'Scroll distance in pixels (default 600)' })),
+        tabId: Type.Optional(Type.String({ description: 'Optional tabId to scroll (defaults to active tab)' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
-        await options.browser.scroll(params.direction, params.pixels)
+        await options.browser.scroll(params.direction, params.pixels, params.tabId)
+        if (params.tabId) {
+          jobTabs.add(params.tabId)
+          options.onBrowserTouched?.(ctx.jobId, params.tabId)
+        }
         return { content: [{ type: 'text', text: `已滚动页面：${params.direction}` }], details: undefined }
       },
     })
@@ -433,13 +491,16 @@ export function createBrowserTools(options: {
         text: Type.Optional(Type.String({ description: 'Wait until this text appears on the page' })),
         urlContains: Type.Optional(Type.String({ description: 'Wait until location.href contains this substring' })),
         timeoutMs: Type.Optional(Type.Number({ description: 'Maximum wait timeout in ms (default 6000)' })),
+        tabId: Type.Optional(Type.String({ description: 'Optional tabId to monitor (defaults to active tab)' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
         const res = await options.browser.waitFor(params)
+        jobTabs.add(res.tabId)
+        options.onBrowserTouched?.(ctx.jobId, res.tabId)
         const secretsNow = allSecrets()
         return {
-          content: [{ type: 'text', text: `${res.matched ? '等待条件已满足' : '等待超时'} · ${scrubSecrets(res.title || '(无标题)', secretsNow)} (${scrubSecrets(res.url, secretsNow)})` }],
+          content: [{ type: 'text', text: `${res.matched ? '等待条件已满足' : '等待超时'} [Tab ${res.tabId}] · ${scrubSecrets(res.title || '(无标题)', secretsNow)} (${scrubSecrets(res.url, secretsNow)})` }],
           details: undefined,
         }
       },
@@ -459,6 +520,16 @@ export function createBrowserTools(options: {
           await assertSafeOutboundUrl(params.target, { allowPrivate: options.allowPrivateUrls })
         }
         const res = await options.browser.tabs(params.action, params.target)
+        const tabId = typeof res.tabId === 'string'
+          ? res.tabId
+          : (typeof res.activated === 'string' ? res.activated : undefined)
+        if (tabId) {
+          jobTabs.add(tabId)
+          options.onBrowserTouched?.(ctx.jobId, tabId)
+          if (params.action === 'new' && params.target && /^https?:\/\//i.test(params.target)) {
+            await capturePreviewArtifact(tabId)
+          }
+        }
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], details: undefined }
       },
     })
@@ -466,19 +537,22 @@ export function createBrowserTools(options: {
     const browserExtract = defineTool({
       name: 'browser_extract',
       label: 'browser_extract',
-      description: 'Extract readable text content from the current browser page or a specific CSS selector.',
+      description: 'Extract readable text content from the active or specified browser tab or a specific CSS selector.',
       parameters: Type.Object({
         selector: Type.Optional(Type.String({ description: 'Optional CSS selector to scope extraction' })),
         maxChars: Type.Optional(Type.Number({ description: 'Maximum output characters (default 8000)' })),
+        tabId: Type.Optional(Type.String({ description: 'Optional tabId to extract from (defaults to active tab)' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
-        const extracted = await options.browser.extract(params.selector)
+        const extracted = await options.browser.extract(params.selector, params.tabId)
+        jobTabs.add(extracted.tabId)
+        options.onBrowserTouched?.(ctx.jobId, extracted.tabId)
         const maxChars = Math.max(500, Math.min(20_000, params.maxChars ?? 8000))
         const secretsNow = allSecrets()
         const clean = scrubSecrets(extracted.text, secretsNow).slice(0, maxChars)
         return {
-          content: [{ type: 'text', text: `页面：${scrubSecrets(extracted.title, secretsNow)} (${scrubSecrets(extracted.url, secretsNow)})\n\n${clean || '（未提取到文本）'}` }],
+          content: [{ type: 'text', text: `页面 [Tab ${extracted.tabId}]：${scrubSecrets(extracted.title, secretsNow)} (${scrubSecrets(extracted.url, secretsNow)})\n\n${clean || '（未提取到文本）'}` }],
           details: undefined,
         }
       },
@@ -487,22 +561,30 @@ export function createBrowserTools(options: {
     const browserScreenshot = defineTool({
       name: 'browser_screenshot',
       label: 'browser_screenshot',
-      description: 'Take a PNG screenshot of the current browser viewport (blind-filled/password inputs are auto-blurred) and store it as a Dao artifact.',
-      parameters: Type.Object({}),
-      async execute() {
+      description: 'Take a PNG screenshot of the active or specified browser tab (blind-filled/password inputs are auto-blurred) and store it as a Dao artifact.',
+      parameters: Type.Object({
+        tabId: Type.Optional(Type.String({ description: 'Optional tabId to screenshot (defaults to active tab)' })),
+      }),
+      async execute(_id, params) {
         ctx.hooks.onActivity()
-        const shot = await options.browser.screenshot()
+        const shot = await options.browser.screenshot(params.tabId)
+        jobTabs.add(shot.tabId)
+        options.onBrowserTouched?.(ctx.jobId, shot.tabId)
+        const secretsNow = allSecrets()
         const dataUrl = `data:image/png;base64,${shot.base64Png}`
         const artifactId = ctx.hooks.onSaveArtifact?.({
           content: dataUrl,
           mimeType: 'image/png',
+          title: scrubSecrets(shot.title || '', secretsNow) || undefined,
+          tabId: shot.tabId,
+          pageUrl: shot.url && shot.url !== 'about:blank' ? scrubSecrets(shot.url, secretsNow) : undefined,
         })
         return {
           content: [{
             type: 'text',
             text: artifactId
-              ? `已完成浏览器截图并保存产物 [artifact: ${artifactId}]（${Math.round(shot.base64Png.length * 0.75 / 1024)} KB）`
-              : `已完成浏览器截图（${Math.round(shot.base64Png.length * 0.75 / 1024)} KB）`,
+              ? `已完成浏览器截图 [Tab ${shot.tabId}] 并保存产物 [artifact: ${artifactId}]（${Math.round(shot.base64Png.length * 0.75 / 1024)} KB）`
+              : `已完成浏览器截图 [Tab ${shot.tabId}]（${Math.round(shot.base64Png.length * 0.75 / 1024)} KB）`,
           }],
           details: undefined,
         }
@@ -569,16 +651,6 @@ export function createBrowserTools(options: {
       },
     })
 
-    async function capturePreviewArtifact() {
-      try {
-        const shot = await options.browser.screenshot()
-        ctx.hooks.onSaveArtifact?.({
-          content: `data:image/png;base64,${shot.base64Png}`,
-          mimeType: 'image/png',
-        })
-      } catch { /* best-effort preview sync */ }
-    }
-
     const browserRequestTakeover = defineTool({
       name: 'browser_request_takeover',
       label: 'browser_request_takeover',
@@ -639,7 +711,7 @@ export function createBrowserTools(options: {
             )
           }
         }
-        options.onBrowserTouched?.(ctx.jobId)
+        options.onBrowserTouched?.(ctx.jobId, options.browser.status().activeTabId ?? undefined)
         return tool.execute(id, params, signal, onUpdate, extCtx)
       },
     }))

@@ -80,14 +80,37 @@ const Reply = memo(function Reply({ text }: { text: string }) {
   </div>
 })
 
-function BrowserPreviewCard({ artifact, active, liveFrame, isLiveStreaming, getArtifact, onOpenBrowserPreview }: {
+export type OpenBrowserTarget = {
+  tabId?: string | null
+  url?: string | null
+}
+
+function extractHost(url?: string | null): string {
+  if (!url || !/^https?:\/\//i.test(url)) return ''
+  try {
+    return new URL(url).hostname.replace(/^www\./, '')
+  } catch {
+    return ''
+  }
+}
+
+interface BrowserCardItem {
+  key: string
+  tabId: string | null
+  pageUrl: string | null
+  title: string | null
   artifact: JobMediaArtifact | null
+}
+
+function BrowserPreviewCard({ card, active, liveFrame, isLiveStreaming, getArtifact, onOpenBrowserPreview }: {
+  card: BrowserCardItem
   active: boolean
   liveFrame?: LiveBrowserFrame | null
   isLiveStreaming?: boolean
   getArtifact: GetArtifact
-  onOpenBrowserPreview?: () => void
+  onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
 }) {
+  const { artifact } = card
   const [src, setSrc] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
   const [expanded, setExpanded] = useState(false)
@@ -107,40 +130,55 @@ function BrowserPreviewCard({ artifact, active, liveFrame, isLiveStreaming, getA
     return () => { cancelled = true }
   }, [artifact?.id, getArtifact])
 
-  const useLive = !!liveFrame && (!artifact || isLiveStreaming || liveFrame.timestamp >= artifact.createdAt)
+  // Historical completed turns ALWAYS keep their own saved screenshot and NEVER get overwritten by a later live frame or about:blank.
+  const liveMatchesTab = active
+    && !!liveFrame
+    && !!liveFrame.src
+    && liveFrame.url !== 'about:blank'
+    && (!card.tabId || !liveFrame.tabId || liveFrame.tabId === card.tabId)
+  const useLive = liveMatchesTab && (!artifact || isLiveStreaming || liveFrame.timestamp >= artifact.createdAt)
   const displaySrc = useLive ? liveFrame!.src : src
-  const titleSuffix = useLive && liveFrame?.title
-    ? ` · ${liveFrame.title}`
-    : (artifact?.label ? ` · ${artifact.label}` : ' · 页面截图预览')
-  const subtitle = active && isLiveStreaming
-    ? `正在浏览${liveFrame?.title ? ` · ${liveFrame.title}` : ''}`
-    : isLiveStreaming && liveFrame
-      ? `实时同步${liveFrame.title ? ` · ${liveFrame.title}` : ''}`
-      : `${active ? '执行中' : '已完成'}${titleSuffix}`
+  const displayUrl = (useLive && liveFrame?.url) ? liveFrame.url : (card.pageUrl || artifact?.pageUrl || null)
+  const displayTitle = (useLive && liveFrame?.title)
+    ? liveFrame.title
+    : (card.title || artifact?.title || artifact?.label || '')
+  const host = extractHost(displayUrl)
+  const heading = displayTitle || host || '远程浏览器'
+  const subtitle = useLive
+    ? (host ? `实时同步 · ${host}` : '实时同步')
+    : (host || (active ? '正在加载页面…' : '页面预览'))
+
+  const openTarget = () => {
+    if (onOpenBrowserPreview) {
+      onOpenBrowserPreview({ tabId: card.tabId ?? (useLive ? liveFrame?.tabId : null), url: displayUrl })
+    } else {
+      setExpanded(v => !v)
+    }
+  }
 
   return <div className="browser-card">
     <div className="browser-card-head">
       <span className="browser-card-badge" aria-hidden="true"><Globe size={16} /></span>
       <div className="browser-card-meta">
-        <strong>Browser</strong>
-        <span>{subtitle}</span>
+        <strong title={heading}>{heading}</strong>
+        <span title={displayUrl || subtitle}>{subtitle}</span>
       </div>
     </div>
     <div
       className={`browser-card-thumb ${expanded ? 'expanded' : ''}`}
-      onClick={() => onOpenBrowserPreview ? onOpenBrowserPreview() : setExpanded(v => !v)}
-      title={onOpenBrowserPreview ? '点击打开远程浏览器实时预览' : '点击切换大图'}
+      onClick={openTarget}
+      title={onOpenBrowserPreview ? '点击大屏打开并定位到此标签页' : '点击切换大图'}
     >
       {displaySrc
-        ? <img src={displaySrc} alt="远程浏览器页面预览" loading="lazy" />
+        ? <img src={displaySrc} alt={heading} loading="lazy" />
         : <div className="browser-card-skeleton">{failed ? '预览图不可用' : (active ? '正在加载实时画面…' : '加载页面预览…')}</div>}
     </div>
     <button
       type="button"
       className="browser-card-btn"
-      onClick={() => onOpenBrowserPreview ? onOpenBrowserPreview() : setExpanded(v => !v)}
+      onClick={openTarget}
     >
-      {onOpenBrowserPreview ? '打开预览' : (expanded ? '收起大图' : '查看完整截图')}
+      {onOpenBrowserPreview ? '大屏查看' : (expanded ? '收起大图' : '查看完整截图')}
     </button>
   </div>
 }
@@ -342,7 +380,7 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
   steers: SteerNote[]
   post: Post
   getArtifact: GetArtifact
-  onOpenBrowserPreview?: () => void
+  onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
   liveBrowserFrame?: LiveBrowserFrame | null
   isLiveStreaming?: boolean
   forceShowBrowserCard?: boolean
@@ -358,8 +396,48 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
   }
   const approvalArtifactIds = new Set(job.approvals.map(a => a.artifactId).filter(Boolean))
   const previewArtifacts = (job.mediaArtifacts ?? []).filter(a => !approvalArtifactIds.has(a.id))
-  const latestPreview = previewArtifacts.at(-1) ?? null
-  const showBrowserCard = latestPreview !== null || !!forceShowBrowserCard
+
+  // Deduplicate browser cards per tab (preserving first-seen chronological order, displaying latest screenshot per tab).
+  const cardMap = new Map<string, BrowserCardItem>()
+  for (const a of previewArtifacts) {
+    const key = a.tabId ? `tab:${a.tabId}` : (a.pageUrl ? `url:${a.pageUrl}` : 'legacy')
+    const prev = cardMap.get(key)
+    cardMap.set(key, {
+      key,
+      tabId: a.tabId ?? prev?.tabId ?? null,
+      pageUrl: a.pageUrl ?? prev?.pageUrl ?? null,
+      title: a.title || prev?.title || a.label || null,
+      artifact: a,
+    })
+  }
+  const browserCards = Array.from(cardMap.values())
+  if (active && forceShowBrowserCard) {
+    if (liveBrowserFrame && liveBrowserFrame.url && liveBrowserFrame.url !== 'about:blank') {
+      const liveTabId = liveBrowserFrame.tabId ?? null
+      const alreadyTracked = browserCards.some(c =>
+        (liveTabId && c.tabId === liveTabId)
+        || (!c.tabId && browserCards.length === 1),
+      )
+      if (!alreadyTracked) {
+        browserCards.push({
+          key: `live:${liveTabId || job.id}`,
+          tabId: liveTabId,
+          pageUrl: liveBrowserFrame.url,
+          title: liveBrowserFrame.title || null,
+          artifact: null,
+        })
+      }
+    } else if (browserCards.length === 0) {
+      browserCards.push({
+        key: `live-init:${job.id}`,
+        tabId: null,
+        pageUrl: null,
+        title: null,
+        artifact: null,
+      })
+    }
+  }
+
   const statusText = job.status === 'running'
     ? runningStatusText(activities)
     : job.status === 'waiting' && job.waitingReason
@@ -381,18 +459,20 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
       {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
     </div>
     {job.thinking && <ThinkingPanel thinking={job.thinking} active={active} />}
-    {job.output && <Reply text={job.output} />}
-    {showBrowserCard && <div className="browser-card-grid">
-      <BrowserPreviewCard
-        key={latestPreview?.id ?? `live-${job.id}`}
-        artifact={latestPreview}
-        active={active}
-        liveFrame={liveBrowserFrame}
-        isLiveStreaming={isLiveStreaming}
-        getArtifact={getArtifact}
-        onOpenBrowserPreview={onOpenBrowserPreview}
-      />
+    {browserCards.length > 0 && <div className="browser-card-grid">
+      {browserCards.map(card => (
+        <BrowserPreviewCard
+          key={card.key}
+          card={card}
+          active={active}
+          liveFrame={liveBrowserFrame}
+          isLiveStreaming={isLiveStreaming}
+          getArtifact={getArtifact}
+          onOpenBrowserPreview={onOpenBrowserPreview}
+        />
+      ))}
     </div>}
+    {job.output && <Reply text={job.output} />}
     {(job.deliverables?.length ?? 0) > 0 && <div className="deliverable-list">
       {job.deliverables!.map(d => <DeliverableCard key={d.id} item={d} getArtifact={getArtifact} />)}
     </div>}
@@ -412,7 +492,7 @@ export function Timeline({ jobs, activities, steers, hasMore, loadingMore, loadM
   loadMore: () => void
   post: Post
   getArtifact: GetArtifact
-  onOpenBrowserPreview?: () => void
+  onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
   liveBrowserFrame?: LiveBrowserFrame | null
   browserStreaming?: boolean
   activeBrowserJobId?: string | null
@@ -423,20 +503,6 @@ export function Timeline({ jobs, activities, steers, hasMore, loadingMore, loadM
     const el = scroll.current!
     if (!paused) el.scrollTop = el.scrollHeight
   }, [jobs, activities, steers, paused])
-
-  let latestBrowserJobId: string | null = activeBrowserJobId ?? null
-  if (!latestBrowserJobId) {
-    for (let i = jobs.length - 1; i >= 0; i--) {
-      const j = jobs[i]!
-      const approvalIds = new Set(j.approvals.map(a => a.artifactId).filter(Boolean))
-      const hasMedia = (j.mediaArtifacts ?? []).some(a => !approvalIds.has(a.id))
-      const hasBrowserAct = (activities[j.id] ?? []).some(a => a.tool.startsWith('browser_'))
-      if (hasMedia || hasBrowserAct) {
-        latestBrowserJobId = j.id
-        break
-      }
-    }
-  }
 
   return <div className="history">
     <div className="scroller" ref={scroll} onScroll={({ currentTarget: el }) => {
@@ -457,8 +523,8 @@ export function Timeline({ jobs, activities, steers, hasMore, loadingMore, loadM
             post={post}
             getArtifact={getArtifact}
             onOpenBrowserPreview={onOpenBrowserPreview}
-            liveBrowserFrame={job.id === latestBrowserJobId ? liveBrowserFrame : null}
-            isLiveStreaming={job.id === latestBrowserJobId && !!browserStreaming}
+            liveBrowserFrame={job.id === activeBrowserJobId ? liveBrowserFrame : null}
+            isLiveStreaming={job.id === activeBrowserJobId && !!browserStreaming}
             forceShowBrowserCard={job.id === activeBrowserJobId}
           />
         ))}

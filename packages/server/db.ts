@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 8
+export const SCHEMA_VERSION = 9
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -377,6 +377,15 @@ function migrateToV8(db: DatabaseSync) {
   }
 }
 
+function migrateToV9(db: DatabaseSync) {
+  const artCols = new Set(
+    (db.prepare('PRAGMA table_info(artifacts)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!artCols.has('meta_json')) {
+    db.exec('ALTER TABLE artifacts ADD COLUMN meta_json TEXT;')
+  }
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -403,6 +412,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 6) migrateToV6(db)
       if (currentVersion < 7) migrateToV7(db)
       if (currentVersion < 8) migrateToV8(db)
+      if (currentVersion < 9) migrateToV9(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

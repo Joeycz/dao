@@ -9,7 +9,7 @@ import { BlindInputModal, RemoteBrowserModal, useLiveBrowserStream, type LiveBro
 import { requestId, useServer, type ClientState, type GetArtifact, type Post } from './client.ts'
 import { RightDrawer, type DrawerTab } from './RightDrawer.tsx'
 import { SettingsPage } from './SettingsPage.tsx'
-import { Timeline } from './Timeline.tsx'
+import { Timeline, type OpenBrowserTarget } from './Timeline.tsx'
 import { ConnectorsView, MemoryView, SchedulesView } from './WorkspaceViews.tsx'
 import './style.css'
 
@@ -341,7 +341,7 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenB
   loadMore: () => void
   loadingMore: boolean
   getArtifact: GetArtifact
-  onOpenBrowserPreview?: () => void
+  onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
   liveBrowserFrame?: LiveBrowserFrame | null
   browserStreaming?: boolean
   activeBrowserJobId?: string | null
@@ -548,6 +548,19 @@ function App() {
     setDrawerOpen(true)
   }, [])
 
+  const openBrowserFullscreen = useCallback((target?: OpenBrowserTarget) => {
+    setDrawerOpen(false)
+    setBrowserModalOpen(true)
+    if (target?.tabId || target?.url) {
+      void post('/browser/input', {
+        kind: 'tab',
+        action: 'activate',
+        ...(target.tabId ? { tabId: target.tabId } : {}),
+        ...(target.url ? { url: target.url } : {}),
+      })
+    }
+  }, [post])
+
   const toggleDrawerTab = useCallback((tab: DrawerTab) => {
     setBrowserModalOpen(false)
     if (drawerOpen && drawerTab === tab && !state?.pendingTakeover) {
@@ -717,7 +730,7 @@ function App() {
               loadMore={loadMore}
               loadingMore={loadingMore}
               getArtifact={getArtifact}
-              onOpenBrowserPreview={state.browserConfigured ? () => openDrawer('browser') : undefined}
+              onOpenBrowserPreview={state.browserConfigured ? openBrowserFullscreen : undefined}
               liveBrowserFrame={browserStream.frame}
               browserStreaming={browserStreamActive}
               activeBrowserJobId={activeBrowserJobId}
