@@ -9,6 +9,7 @@ import type {
   JobStatus,
   JobUsage,
   StreamEventPayload,
+  WaitingReason,
 } from '../shared/protocol.ts'
 import type { Config } from './config.ts'
 import { recordAudit } from './db.ts'
@@ -136,10 +137,12 @@ export function createTimeline(options: {
   `)
   const updateApprovalDecision = db.prepare('UPDATE approvals SET decision = ?, decided_at = ? WHERE id = ?')
 
+  const bootId = randomUUID()
   let eventSeq = 0
   const ring: NumberedStreamEvent[] = []
   const pending = new Map<string, PendingApproval>()
   const queuedProviderIds = new Map<string, string>()
+  const inFlightAsync = new Map<string, { requestHash: string; promise: Promise<{ statusCode: number; body: unknown }> }>()
   let active: {
     job: Job
     controller: AbortController
@@ -191,6 +194,7 @@ export function createTimeline(options: {
       id: row.id,
       prompt: row.prompt,
       status: row.status,
+      waitingReason: active?.job.id === row.id ? (active.job.waitingReason ?? null) : null,
       output: row.output,
       error: row.error,
       executor: row.executor,
@@ -222,9 +226,10 @@ export function createTimeline(options: {
     }
   }
 
-  function transition(job: Job, status: JobStatus, error: string | null = null) {
+  function transition(job: Job, status: JobStatus, error: string | null = null, waitingReason: WaitingReason | null = null) {
     const now = Date.now()
     job.status = status
+    job.waitingReason = status === 'waiting' ? waitingReason : null
     job.error = error
     job.updatedAt = now
     if (status === 'completed' || status === 'failed' || status === 'cancelled') {
@@ -233,7 +238,7 @@ export function createTimeline(options: {
     updateJobState.run(job.status, job.output, job.error, now, job.id)
     emit({
       type: 'job.status',
-      data: { jobId: job.id, status: job.status, error: job.error, updatedAt: now },
+      data: { jobId: job.id, status: job.status, waitingReason: job.waitingReason ?? null, error: job.error, updatedAt: now },
     })
     if (status === 'completed' || status === 'failed' || status === 'cancelled') {
       void Promise.resolve(notify.onJobFinished(job)).catch(() => {})
@@ -313,7 +318,7 @@ export function createTimeline(options: {
 
       pending.set(approvalId, { approval, resolve, timer })
       emit({ type: 'approval.created', data: approval })
-      transition(job, 'waiting', null)
+      transition(job, 'waiting', null, 'approval')
       void Promise.resolve(notify.onApprovalCreated(approval)).catch(() => {})
     })
   }
@@ -396,14 +401,14 @@ export function createTimeline(options: {
           onSteerReady(steerFn) {
             state.steerFn = steerFn
           },
-          onWaitStateChange(waiting) {
+          onWaitStateChange(waiting, reason) {
             if (signal.aborted) return
             state.lastActivityAt = Date.now()
             if (waiting) {
               flushDelta(true)
-              transition(job, 'waiting', null)
+              transition(job, 'waiting', null, reason ?? 'approval')
             } else if (pending.size === 0 && job.status === 'waiting') {
-              transition(job, 'running', null)
+              transition(job, 'running', null, null)
             }
           },
           onText(delta) {
@@ -488,11 +493,26 @@ export function createTimeline(options: {
       }
       return { statusCode: cached.status_code, body: JSON.parse(cached.response_json) as T }
     }
-    const body = await execute()
-    db.prepare(
-      'INSERT OR REPLACE INTO idempotency_keys (scope_key, request_hash, status_code, response_json, expires_at) VALUES (?, ?, ?, ?, ?)',
-    ).run(scopeKey, requestHash, 200, JSON.stringify(body), now + IDEMPOTENCY_TTL_MS)
-    return { statusCode: 200, body }
+    const existingFlight = inFlightAsync.get(scopeKey)
+    if (existingFlight) {
+      if (existingFlight.requestHash !== requestHash) {
+        throw new RequestError(422, '同一请求标识不能用于不同参数')
+      }
+      return await existingFlight.promise as { statusCode: number; body: T }
+    }
+    const promise = (async () => {
+      const body = await execute()
+      db.prepare(
+        'INSERT OR REPLACE INTO idempotency_keys (scope_key, request_hash, status_code, response_json, expires_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(scopeKey, requestHash, 200, JSON.stringify(body), Date.now() + IDEMPOTENCY_TTL_MS)
+      return { statusCode: 200, body }
+    })()
+    inFlightAsync.set(scopeKey, { requestHash, promise })
+    try {
+      return await promise
+    } finally {
+      inFlightAsync.delete(scopeKey)
+    }
   }
 
   function page(options: { before?: number; limit?: number } = {}): {
@@ -555,8 +575,8 @@ export function createTimeline(options: {
 
   async function steer(id: string, note: string, actor = 'owner') {
     const current = active
-    if (!current || current.job.id !== id || current.job.status !== 'running') {
-      throw new RequestError(409, '仅可在任务执行中发送实时纠偏指令')
+    if (!current || current.job.id !== id || (current.job.status !== 'running' && current.job.status !== 'waiting')) {
+      throw new RequestError(409, '仅可在任务执行中或等待确认时发送补充纠偏指令')
     }
     if (!current.steerFn) {
       throw new RequestError(409, '当前执行器暂不支持实时插话')
@@ -640,6 +660,7 @@ export function createTimeline(options: {
   }
 
   return {
+    bootId,
     start,
     page,
     getArtifact,

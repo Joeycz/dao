@@ -24,6 +24,7 @@ import type {
   SecretEntry,
   SessionInfo,
   ToolActivity,
+  WaitingReason,
 } from '../shared/protocol.ts'
 
 // Private HTTP origins may not expose crypto.randomUUID().
@@ -84,11 +85,13 @@ export function useServer() {
   const [revision, refresh] = useState(0)
   const [loadingMore, setLoadingMore] = useState(false)
   const lastEventIdRef = useRef(0)
+  const bootIdRef = useRef('')
   const artifactCache = useRef(new Map<string, ArtifactPayload>())
 
   function unpair() {
     artifactCache.current.clear()
     lastEventIdRef.current = 0
+    bootIdRef.current = ''
     setState(undefined)
     setPhase('pair')
   }
@@ -134,6 +137,7 @@ export function useServer() {
       const page = await loadInitial()
       if (!page || controller.signal.aborted) return
       lastEventIdRef.current = page.lastEventId
+      if (page.bootId) bootIdRef.current = page.bootId
       setState(prev => ({
         instanceId: page.instanceId,
         executor: page.executor,
@@ -160,14 +164,16 @@ export function useServer() {
       }))
       setPhase('online')
 
-      events = new EventSource(`/api/events?after=${lastEventIdRef.current}`)
+      const bootParam = bootIdRef.current ? `&boot=${encodeURIComponent(bootIdRef.current)}` : ''
+      events = new EventSource(`/api/events?after=${lastEventIdRef.current}${bootParam}`)
       heartbeat = window.setTimeout(reconnect, 15_000)
 
       events.addEventListener('ready', event => {
         alive(event)
         try {
-          const payload = JSON.parse((event as MessageEvent).data) as { lastEventId: number }
+          const payload = JSON.parse((event as MessageEvent).data) as { lastEventId: number; bootId?: string }
           lastEventIdRef.current = Math.max(lastEventIdRef.current, payload.lastEventId)
+          if (payload.bootId) bootIdRef.current = payload.bootId
         } catch { /* ignore */ }
       })
 
@@ -307,8 +313,8 @@ export function useServer() {
 
       events.addEventListener('job.status', event => {
         alive(event)
-        const { jobId, status, error: jobError, updatedAt } = JSON.parse((event as MessageEvent).data) as {
-          jobId: string; status: JobStatus; error: string | null; updatedAt: number
+        const { jobId, status, waitingReason, error: jobError, updatedAt } = JSON.parse((event as MessageEvent).data) as {
+          jobId: string; status: JobStatus; waitingReason?: WaitingReason | null; error: string | null; updatedAt: number
         }
         setState(current => {
           if (!current) return current
@@ -317,7 +323,13 @@ export function useServer() {
           const target = current.jobs[index]!
           return {
             ...current,
-            jobs: current.jobs.with(index, { ...target, status, error: jobError, updatedAt }),
+            jobs: current.jobs.with(index, {
+              ...target,
+              status,
+              waitingReason: status === 'waiting' ? (waitingReason ?? target.waitingReason ?? null) : null,
+              error: jobError,
+              updatedAt,
+            }),
           }
         })
       })

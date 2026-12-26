@@ -109,6 +109,7 @@ export type Approval = {
 }
 
 export type JobStatus = 'queued' | 'running' | 'waiting' | 'completed' | 'cancelled' | 'failed'
+export type WaitingReason = 'approval' | 'takeover' | 'blind_input' | 'device'
 
 export type JobUsage = {
   providerId: string | null
@@ -130,6 +131,7 @@ export type Job = {
   id: string
   prompt: string
   status: JobStatus
+  waitingReason?: WaitingReason | null
   output: string
   error: string | null
   executor: string
@@ -214,6 +216,7 @@ export type JobsPage = {
   pendingTakeover: BrowserTakeoverRequest | null
   pendingBlindInput: BlindInputRequest | null
   lastEventId: number
+  bootId?: string
   hasMore: boolean
   nextBefore: number | null
   jobs: Job[]
@@ -279,15 +282,15 @@ export type AuditEvent = {
 }
 
 export type StreamEventPayload =
-  | { type: 'ready'; data: { lastEventId: number } }
-  | { type: 'resync'; data: { lastEventId: number } }
+  | { type: 'ready'; data: { lastEventId: number; bootId?: string } }
+  | { type: 'resync'; data: { lastEventId: number; bootId?: string } }
   | { type: 'job.created'; data: Job }
   | { type: 'job.delta'; data: { jobId: string; delta: string; updatedAt: number } }
   | { type: 'job.tool'; data: { jobId: string; activity: ToolActivity } }
   | { type: 'job.steered'; data: { jobId: string; note: string; at: number } }
   | { type: 'job.usage'; data: { jobId: string; usage: JobUsage } }
   | { type: 'job.artifact'; data: { jobId: string; artifact: JobMediaArtifact } }
-  | { type: 'job.status'; data: { jobId: string; status: JobStatus; error: string | null; updatedAt: number } }
+  | { type: 'job.status'; data: { jobId: string; status: JobStatus; waitingReason?: WaitingReason | null; error: string | null; updatedAt: number } }
   | { type: 'approval.created'; data: Approval }
   | { type: 'approval.decided'; data: { jobId: string; approvalId: string; decision: ApprovalDecision; decidedAt: number } }
   | { type: 'compaction.created'; data: CompactionRecord }

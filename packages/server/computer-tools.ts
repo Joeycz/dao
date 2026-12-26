@@ -17,12 +17,17 @@ export function createComputerTools(options: {
 
     const runDispatched = async (tool: string, args: Record<string, unknown>) => {
       ctx.hooks.onActivity()
-      const output = await options.deviceChannel.dispatch(tool, args, {
-        jobId: ctx.jobId,
-        signal: ctx.hooks.signal,
-      })
-      const clean = scrubSecrets(output, allSecrets()).slice(0, 12_000)
-      return { content: [{ type: 'text' as const, text: clean || '（命令执行完成）' }], details: undefined }
+      ctx.hooks.onWaitStateChange?.(true, 'device')
+      try {
+        const output = await options.deviceChannel.dispatch(tool, args, {
+          jobId: ctx.jobId,
+          signal: ctx.hooks.signal,
+        })
+        const clean = scrubSecrets(output, allSecrets()).slice(0, 12_000)
+        return { content: [{ type: 'text' as const, text: clean || '（命令执行完成）' }], details: undefined }
+      } finally {
+        ctx.hooks.onWaitStateChange?.(false)
+      }
     }
 
     const maybeApproveInput = async (actionTitle: string, target: string, payload: Record<string, unknown>, appHint?: string) => {

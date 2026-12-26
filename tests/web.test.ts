@@ -120,7 +120,7 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
 
   // Verify SSE connects with ?after= cursor and resets 50s heartbeat on ready/ping.
   const first = events!
-  assert.match(first.url, /^\/api\/events\?after=\d+$/)
+  assert.match(first.url, /^\/api\/events\?after=\d+&boot=[a-f0-9-]+$/)
   timers.get(15000)!.run()
   assert.equal(first.closed, true)
   timers.get(3000)!.run()

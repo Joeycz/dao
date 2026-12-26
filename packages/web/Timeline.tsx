@@ -13,6 +13,13 @@ const statusLabels = {
   completed: '已完成', failed: '执行失败', cancelled: '已停止',
 }
 
+const waitingReasonLabels = {
+  approval: '等待审批确认',
+  takeover: '等待接管浏览器',
+  blind_input: '等待隐私盲填',
+  device: '等待本机设备响应',
+} as const
+
 function splitTableRow(line: string): string[] {
   const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '')
   return trimmed.split(/(?<!\\)\|/)
@@ -272,7 +279,11 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
   const previewArtifacts = (job.mediaArtifacts ?? []).filter(a => !approvalArtifactIds.has(a.id))
   const latestPreview = previewArtifacts.at(-1) ?? null
   const showBrowserCard = latestPreview !== null || !!forceShowBrowserCard
-  const statusText = job.status === 'running' ? runningStatusText(activities) : statusLabels[job.status]
+  const statusText = job.status === 'running'
+    ? runningStatusText(activities)
+    : job.status === 'waiting' && job.waitingReason
+      ? waitingReasonLabels[job.waitingReason]
+      : statusLabels[job.status]
 
   return <article>
     <time dateTime={new Date(job.createdAt).toISOString()}>{time.format(job.createdAt)}</time>

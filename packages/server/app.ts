@@ -206,6 +206,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     browser,
     secrets,
     sensitiveSites: config.sensitiveSites,
+    takeoverTimeoutMs: config.takeoverTimeoutMs,
+    blindInputTimeoutMs: config.blindInputTimeoutMs,
     emit: ev => emitStreamEvent?.(ev),
   })
   const browserTouchedJobs = new Set<string>()
@@ -271,8 +273,12 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       ) {
         const prevData = prev.data as { jobId: string; delta: string; updatedAt: number }
         const nextData = event.data as { jobId: string; delta: string; updatedAt: number }
-        prev.id = event.id
-        prev.data = { jobId: prevData.jobId, delta: prevData.delta + nextData.delta, updatedAt: nextData.updatedAt }
+        // Clone rather than mutating prev in place so the shared timeline ring buffer is never corrupted for other clients.
+        client.backlog[client.backlog.length - 1] = {
+          id: event.id,
+          type: 'job.delta',
+          data: { jobId: prevData.jobId, delta: prevData.delta + nextData.delta, updatedAt: nextData.updatedAt },
+        }
       } else {
         client.backlog.push(event)
         if (client.backlog.length > 200) {
@@ -1030,6 +1036,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         pendingTakeover: browserInteractions.getPendingTakeover(),
         pendingBlindInput: browserInteractions.getPendingBlindInput(),
         lastEventId: timeline.lastEventId(),
+        bootId: timeline.bootId,
         hasMore: paged.hasMore,
         nextBefore: paged.nextBefore,
         jobs: paged.jobs,
@@ -1051,11 +1058,15 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
 
     api.get('/events', async (req, reply) => {
       const session = reqSessions.get(req)!
-      const query = z.object({ after: z.coerce.number().int().min(0).optional() }).parse(req.query)
+      const query = z.object({
+        after: z.coerce.number().int().min(0).optional(),
+        boot: z.string().trim().max(64).optional(),
+      }).parse(req.query)
       const headerLastId = typeof req.headers['last-event-id'] === 'string' && /^\d+$/.test(req.headers['last-event-id'])
         ? Number(req.headers['last-event-id'])
         : undefined
       const afterId = headerLastId ?? query.after
+      const bootMismatch = Boolean(query.boot && query.boot !== timeline.bootId)
 
       const existingForSession = Array.from(clients).filter(c => c.sessionId === session.id)
       while (existingForSession.length >= config.maxSsePerSession) {
@@ -1091,17 +1102,21 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       stream.on('close', () => closeClient(client))
 
       const currentEventId = timeline.lastEventId()
+      if (bootMismatch) {
+        stream.write(`id: ${currentEventId}\nevent: resync\ndata: ${JSON.stringify({ lastEventId: currentEventId, bootId: timeline.bootId })}\n\n`)
+        return
+      }
       if (afterId !== undefined) {
         const missed = timeline.eventsSince(afterId)
         if (missed === null) {
-          stream.write(`id: ${currentEventId}\nevent: resync\ndata: ${JSON.stringify({ lastEventId: currentEventId })}\n\n`)
+          stream.write(`id: ${currentEventId}\nevent: resync\ndata: ${JSON.stringify({ lastEventId: currentEventId, bootId: timeline.bootId })}\n\n`)
           return
         }
         for (const ev of missed) {
           pushToClient(client, ev)
         }
       }
-      stream.write(`id: ${currentEventId}\nevent: ready\ndata: ${JSON.stringify({ lastEventId: currentEventId })}\n\n`)
+      stream.write(`id: ${currentEventId}\nevent: ready\ndata: ${JSON.stringify({ lastEventId: currentEventId, bootId: timeline.bootId })}\n\n`)
     })
 
     api.post('/jobs', async req => {

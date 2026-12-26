@@ -22,9 +22,13 @@ export function createBrowserInteractions(options: {
   browser: CdpBrowserManager
   secrets: SecretsVault
   sensitiveSites?: string[]
+  takeoverTimeoutMs?: number
+  blindInputTimeoutMs?: number
   emit: (event: StreamEventPayload) => void
 }) {
   const { db, browser, secrets, sensitiveSites, emit } = options
+  const takeoverTimeoutMs = options.takeoverTimeoutMs ?? 15 * 60 * 1000
+  const blindInputTimeoutMs = options.blindInputTimeoutMs ?? 10 * 60 * 1000
   let activeTakeover: PendingTakeover | null = null
   let activeBlindInput: PendingBlindInput | null = null
 
@@ -39,6 +43,7 @@ export function createBrowserInteractions(options: {
       ? classifySensitiveUrl(meta.url, sensitiveSites)
       : { sensitive: false, origin: meta.origin }
 
+    const now = Date.now()
     const req: BrowserTakeoverRequest = {
       id: randomUUID(),
       jobId: input.jobId,
@@ -47,20 +52,31 @@ export function createBrowserInteractions(options: {
       origin: meta.origin || check.origin,
       title: meta.title,
       sensitive: check.sensitive,
-      createdAt: Date.now(),
+      createdAt: now,
+      expiresAt: now + takeoverTimeoutMs,
     }
 
-    input.hooks.onWaitStateChange?.(true)
-    recordAudit(db, 'agent', 'browser.takeover_requested', { id: req.id, origin: req.origin }, { jobId: input.jobId })
+    input.hooks.onWaitStateChange?.(true, 'takeover')
+    recordAudit(db, 'agent', 'browser.takeover_requested', { id: req.id, origin: req.origin, expiresAt: req.expiresAt }, { jobId: input.jobId })
     emit({ type: 'browser.takeover.requested', data: req })
 
     return await new Promise(resolve => {
+      let settled = false
       const finish = (res: { completed: boolean; note?: string; url: string; title: string }) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timeoutTimer)
         if (activeTakeover?.request.id === req.id) activeTakeover = null
         input.hooks.signal.removeEventListener('abort', onAbort)
         input.hooks.onWaitStateChange?.(false)
         resolve(res)
       }
+      const timeoutTimer = setTimeout(() => {
+        recordAudit(db, 'system', 'browser.takeover_timeout', { id: req.id, origin: req.origin }, { jobId: req.jobId })
+        emit({ type: 'browser.takeover.resolved', data: { id: req.id, jobId: req.jobId, status: 'timeout' } })
+        finish({ completed: false, note: '等待人工接管超时，已自动释放任务队列', url: req.url, title: req.title })
+      }, takeoverTimeoutMs)
+      timeoutTimer.unref?.()
       const onAbort = () => {
         emit({ type: 'browser.takeover.resolved', data: { id: req.id, jobId: req.jobId, status: 'cancelled' } })
         finish({ completed: false, note: '任务已中止', url: req.url, title: req.title })
@@ -118,6 +134,7 @@ export function createBrowserInteractions(options: {
       ? classifySensitiveUrl(meta.url, sensitiveSites)
       : { sensitive: false, origin: meta.origin }
 
+    const now = Date.now()
     const req: BlindInputRequest = {
       id: randomUUID(),
       jobId: input.jobId,
@@ -130,24 +147,36 @@ export function createBrowserInteractions(options: {
       submitTarget: input.submitTarget ?? null,
       autoSubmit: input.autoSubmit ?? true,
       allowSaveToVault: input.allowSaveToVault ?? true,
-      createdAt: Date.now(),
+      createdAt: now,
+      expiresAt: now + blindInputTimeoutMs,
     }
 
-    input.hooks.onWaitStateChange?.(true)
+    input.hooks.onWaitStateChange?.(true, 'blind_input')
     recordAudit(db, 'agent', 'browser.blind_input_requested', {
       id: req.id,
       origin: req.origin,
       fieldCount: req.fields.length,
+      expiresAt: req.expiresAt,
     }, { jobId: input.jobId })
     emit({ type: 'browser.blind_input.requested', data: req })
 
     return await new Promise(resolve => {
+      let settled = false
       const finish = (res: { cancelled: boolean; fillResult?: BlindFillResult; savedSecretNames?: string[] }) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timeoutTimer)
         if (activeBlindInput?.request.id === req.id) activeBlindInput = null
         input.hooks.signal.removeEventListener('abort', onAbort)
         input.hooks.onWaitStateChange?.(false)
         resolve(res)
       }
+      const timeoutTimer = setTimeout(() => {
+        recordAudit(db, 'system', 'browser.blind_input_timeout', { id: req.id, origin: req.origin }, { jobId: req.jobId })
+        emit({ type: 'browser.blind_input.resolved', data: { id: req.id, jobId: req.jobId, status: 'timeout' } })
+        finish({ cancelled: true })
+      }, blindInputTimeoutMs)
+      timeoutTimer.unref?.()
       const onAbort = () => {
         emit({ type: 'browser.blind_input.resolved', data: { id: req.id, jobId: req.jobId, status: 'cancelled' } })
         finish({ cancelled: true })

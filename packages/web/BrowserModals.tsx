@@ -152,38 +152,81 @@ export function useLiveBrowserStream(enabled: boolean): LiveBrowserStreamState {
       setStatus('idle')
       return
     }
-    setStatus('connecting')
-    const es = new EventSource('/api/browser/stream')
-    es.addEventListener('ready', ev => {
-      setStatus('live')
-      try {
-        const info = JSON.parse((ev as MessageEvent).data) as { currentUrl?: string; currentTitle?: string }
-        if (info.currentUrl) setCurrentUrl(info.currentUrl)
-        if (info.currentTitle) setCurrentTitle(info.currentTitle)
-      } catch { /* ignore */ }
-    })
-    es.addEventListener('frame', ev => {
-      setStatus('live')
-      try {
-        const raw = JSON.parse((ev as MessageEvent).data) as {
-          data: string; width: number; height: number; url: string; title: string; timestamp?: number
-        }
-        const prefix = raw.data.startsWith('iVBOR') ? 'data:image/png;base64,' : 'data:image/jpeg;base64,'
-        const next: LiveBrowserFrame = {
-          src: prefix + raw.data,
-          width: raw.width || 1280,
-          height: raw.height || 800,
-          url: raw.url || '',
-          title: raw.title || '',
-          timestamp: raw.timestamp || Date.now(),
-        }
-        setFrame(next)
-        if (next.url) setCurrentUrl(next.url)
-        if (next.title) setCurrentTitle(next.title)
-      } catch { /* ignore */ }
-    })
-    es.addEventListener('error', () => setStatus('error'))
-    return () => es.close()
+    let disposed = false
+    let es: EventSource | null = null
+    let reconnectTimer: number | null = null
+    let watchdogTimer: number | null = null
+    let attempt = 0
+
+    const clearTimers = () => {
+      if (reconnectTimer !== null) { window.clearTimeout(reconnectTimer); reconnectTimer = null }
+      if (watchdogTimer !== null) { window.clearTimeout(watchdogTimer); watchdogTimer = null }
+    }
+
+    const scheduleReconnect = () => {
+      if (disposed) return
+      clearTimers()
+      es?.close()
+      es = null
+      setStatus('error')
+      const delay = Math.min(8000, 1500 * Math.pow(1.6, Math.min(attempt++, 4)))
+      reconnectTimer = window.setTimeout(connect, delay)
+    }
+
+    const touchWatchdog = () => {
+      if (watchdogTimer !== null) window.clearTimeout(watchdogTimer)
+      watchdogTimer = window.setTimeout(scheduleReconnect, 35_000)
+    }
+
+    const connect = () => {
+      if (disposed) return
+      clearTimers()
+      setStatus('connecting')
+      es = new EventSource('/api/browser/stream')
+      touchWatchdog()
+
+      es.addEventListener('ready', ev => {
+        attempt = 0
+        touchWatchdog()
+        setStatus('live')
+        try {
+          const info = JSON.parse((ev as MessageEvent).data) as { currentUrl?: string; currentTitle?: string }
+          if (info.currentUrl) setCurrentUrl(info.currentUrl)
+          if (info.currentTitle) setCurrentTitle(info.currentTitle)
+        } catch { /* ignore */ }
+      })
+      es.addEventListener('ping', () => touchWatchdog())
+      es.addEventListener('frame', ev => {
+        attempt = 0
+        touchWatchdog()
+        setStatus('live')
+        try {
+          const raw = JSON.parse((ev as MessageEvent).data) as {
+            data: string; width: number; height: number; url: string; title: string; timestamp?: number
+          }
+          const prefix = raw.data.startsWith('iVBOR') ? 'data:image/png;base64,' : 'data:image/jpeg;base64,'
+          const next: LiveBrowserFrame = {
+            src: prefix + raw.data,
+            width: raw.width || 1280,
+            height: raw.height || 800,
+            url: raw.url || '',
+            title: raw.title || '',
+            timestamp: raw.timestamp || Date.now(),
+          }
+          setFrame(next)
+          if (next.url) setCurrentUrl(next.url)
+          if (next.title) setCurrentTitle(next.title)
+        } catch { /* ignore */ }
+      })
+      es.addEventListener('error', () => scheduleReconnect())
+    }
+
+    connect()
+    return () => {
+      disposed = true
+      clearTimers()
+      es?.close()
+    }
   }, [enabled])
 
   return { frame, status, currentUrl, currentTitle }

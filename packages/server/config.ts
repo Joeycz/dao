@@ -110,6 +110,8 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
     baseUrl: env.DAO_BASE_URL || 'https://api.deepseek.com',
     silenceTimeoutMs: positiveInt(env.DAO_SILENCE_TIMEOUT_MS, 90_000, 'DAO_SILENCE_TIMEOUT_MS'),
     approvalTtlMs: positiveInt(env.DAO_APPROVAL_TTL_MS, 24 * 60 * 60 * 1000, 'DAO_APPROVAL_TTL_MS'),
+    takeoverTimeoutMs: positiveInt(env.DAO_TAKEOVER_TIMEOUT_MS, 15 * 60 * 1000, 'DAO_TAKEOVER_TIMEOUT_MS'),
+    blindInputTimeoutMs: positiveInt(env.DAO_BLIND_INPUT_TIMEOUT_MS, 10 * 60 * 1000, 'DAO_BLIND_INPUT_TIMEOUT_MS'),
     shutdownGraceMs: positiveInt(env.DAO_SHUTDOWN_GRACE_MS, 5_000, 'DAO_SHUTDOWN_GRACE_MS'),
     maxSsePerSession: positiveInt(env.DAO_MAX_SSE_PER_SESSION, 5, 'DAO_MAX_SSE_PER_SESSION'),
     compactThresholdBytes: positiveInt(env.DAO_COMPACT_THRESHOLD_BYTES, 180 * 1024, 'DAO_COMPACT_THRESHOLD_BYTES'),
