@@ -121,7 +121,7 @@ test('PiAdapter streams visible text, resumes the session, and gates built-in to
   const first = JSON.parse(requests[0].body)
   assert.deepEqual(
     first.tools.map((tool: { function: { name: string } }) => tool.function.name).sort(),
-    ['bash', 'edit', 'find', 'grep', 'ls', 'memory_forget', 'memory_list', 'memory_save', 'memory_search', 'read', 'sub_run', 'write'],
+    ['bash', 'deliver_file', 'edit', 'find', 'grep', 'ls', 'memory_forget', 'memory_list', 'memory_save', 'memory_search', 'read', 'sub_run', 'write'],
   )
   assert.equal(first.model, 'deepseek-flash')
   assert.equal(first.thinking.type, 'enabled')

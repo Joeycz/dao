@@ -22,6 +22,7 @@ import { createLocalCallerInspector, type LocalCallerInspector } from './localca
 import { createMcpHost } from './mcp.ts'
 import { createMemoryStore } from './memory.ts'
 import { createAuditNotificationSink, type NotificationSink } from './notify.ts'
+import { runDiagnostics } from './ops.ts'
 import { createProviderStore } from './provider.ts'
 import { probeSandboxHealth } from './sandbox-worker.ts'
 import { createScheduler } from './scheduler.ts'
@@ -1087,6 +1088,48 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       const artifact = timeline.getArtifact(id)
       if (!artifact) throw new RequestError(404, '产物不存在')
       return artifact
+    })
+
+    api.get('/artifacts/:id/download', async (req, reply) => {
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      const artifact = timeline.getArtifact(id)
+      if (!artifact) throw new RequestError(404, '交付物不存在')
+      const extFromMime = (mime: string): string => {
+        if (mime.includes('markdown')) return '.md'
+        if (mime.includes('pdf')) return '.pdf'
+        if (mime.includes('wordprocessingml')) return '.docx'
+        if (mime.includes('spreadsheetml')) return '.xlsx'
+        if (mime.includes('png')) return '.png'
+        if (mime.includes('jpeg')) return '.jpg'
+        if (mime.includes('webp')) return '.webp'
+        if (mime.includes('zip')) return '.zip'
+        if (mime.includes('json')) return '.json'
+        if (mime.includes('csv')) return '.csv'
+        return '.txt'
+      }
+      const rawName = (artifact.filename || `dao-deliverable-${artifact.id.slice(0, 8)}${extFromMime(artifact.mimeType)}`)
+        .replace(/[/\\\r\n"]/g, '_')
+        .slice(0, 120)
+      const asciiFallback = rawName.replace(/[^\x20-\x7E]/g, '_') || `deliverable-${artifact.id.slice(0, 8)}`
+      const encodedName = encodeURIComponent(rawName)
+      let buf: Buffer
+      const dataUrlMatch = artifact.content.match(/^data:[^;]+;base64,([\s\S]+)$/)
+      if (dataUrlMatch) {
+        buf = Buffer.from(dataUrlMatch[1]!, 'base64')
+      } else {
+        buf = Buffer.from(artifact.content, 'utf8')
+      }
+      reply
+        .header('Content-Type', artifact.mimeType || 'application/octet-stream')
+        .header('Content-Disposition', `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`)
+        .header('X-Content-Type-Options', 'nosniff')
+      return reply.send(buf)
+    })
+
+    api.get('/diagnostics', async () => {
+      await refreshSandboxHealth(true)
+      const p = provider.get()
+      return await runDiagnostics(config, db, { providerConfigured: p.configured, model: p.model })
     })
 
     api.get('/audit', async req => {

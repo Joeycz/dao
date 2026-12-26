@@ -1,6 +1,6 @@
 import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
-  Archive, ArrowDown, Check, CircleStop, Code2, CornerDownRight, Eye, FileText, Globe, History, ShieldQuestion, X,
+  Archive, ArrowDown, Check, CircleStop, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, ShieldQuestion, X,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -255,6 +255,67 @@ function runningStatusText(activities: ToolActivity[]): string {
   return statusLabels.running
 }
 
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function DeliverableCard({ item, getArtifact }: { item: JobMediaArtifact; getArtifact: GetArtifact }) {
+  const [expanded, setExpanded] = useState(false)
+  const [content, setContent] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
+  const canPreview = item.mimeType.startsWith('text/') || item.mimeType.startsWith('image/') || item.mimeType.startsWith('application/json')
+  const isMarkdown = item.mimeType.includes('markdown') || (item.filename || '').toLowerCase().endsWith('.md')
+
+  useEffect(() => {
+    if (!expanded || content !== null || !canPreview) return
+    let cancelled = false
+    setLoading(true)
+    void getArtifact(item.id).then(res => {
+      if (cancelled) return
+      setLoading(false)
+      setContent(res?.content ?? '无法加载预览')
+    })
+    return () => { cancelled = true }
+  }, [expanded, content, canPreview, getArtifact, item.id])
+
+  return <div className="deliverable-card">
+    <div className="deliverable-head">
+      <div className="deliverable-icon"><FileText size={17} /></div>
+      <div className="deliverable-meta">
+        <strong>{item.title || item.filename || '任务交付物'}</strong>
+        <small>
+          {item.filename ? `${item.filename} · ` : ''}
+          {formatBytes(item.byteSize)}
+          {item.byteSize ? ' · ' : ''}
+          {time.format(item.createdAt)}
+        </small>
+      </div>
+      <div className="deliverable-actions">
+        {canPreview && (
+          <button type="button" className="mini" onClick={() => setExpanded(v => !v)}>
+            <Eye size={13} />{expanded ? '收起' : '预览'}
+          </button>
+        )}
+        <a className="mini primary-link" href={`/api/artifacts/${item.id}/download`} download={item.filename || undefined}>
+          <Download size={13} />下载
+        </a>
+      </div>
+    </div>
+    {expanded && canPreview && <div className="deliverable-preview">
+      {loading
+        ? <pre dir="ltr">加载预览中…</pre>
+        : item.mimeType.startsWith('image/') && content?.startsWith('data:image/')
+          ? <img src={content} alt={item.title || '交付图片'} style={{ maxWidth: '100%', borderRadius: 8 }} />
+          : isMarkdown
+            ? <div className="artifact-md"><Reply text={content ?? ''} /></div>
+            : <pre dir="ltr">{content}</pre>}
+    </div>}
+  </div>
+}
+
 const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard }: {
   job: Job
   activities: ToolActivity[]
@@ -311,17 +372,11 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
         onOpenBrowserPreview={onOpenBrowserPreview}
       />
     </div>}
+    {(job.deliverables?.length ?? 0) > 0 && <div className="deliverable-list">
+      {job.deliverables!.map(d => <DeliverableCard key={d.id} item={d} getArtifact={getArtifact} />)}
+    </div>}
     {job.approvals.map(item =>
       <Permission key={item.id} item={item} waiting={job.status === 'waiting'} post={post} getArtifact={getArtifact} />,
-    )}
-    {job.usage && (job.usage.inputTokens > 0 || job.usage.outputTokens > 0 || job.usage.model) && (
-      <div className="usage-line">
-        {job.usage.model && <span>{job.usage.model}</span>}
-        {(job.usage.inputTokens > 0 || job.usage.outputTokens > 0) && (
-          <span>↑{job.usage.inputTokens} / ↓{job.usage.outputTokens} tokens</span>
-        )}
-        {job.usage.durationMs > 0 && <span>{(job.usage.durationMs / 1000).toFixed(1)}s</span>}
-      </div>
     )}
     {job.error && <p role="alert">{job.error}</p>}
   </article>

@@ -130,6 +130,50 @@ function isAllowedAppRequestUrl(rawUrl, activeOrigin) {
   }
 }
 
+function isAllowedDownloadUrl(rawUrl, activeOrigin) {
+  if (typeof rawUrl !== 'string' || !activeOrigin) return false
+  try {
+    const u = new URL(rawUrl)
+    return u.origin === activeOrigin && /^\/api\/artifacts\/[a-f0-9-]{36}\/download$/i.test(u.pathname)
+  } catch {
+    return false
+  }
+}
+
+function classifyProbeFailure(origin, err) {
+  const code = err?.cause?.code || err?.code || ''
+  const msg = String(err?.cause?.message || err?.message || '')
+  let host = origin
+  try { host = new URL(origin).hostname } catch { /* ignore */ }
+  const isMeshHost = host.endsWith('.mesh.internal') || host.endsWith('.internal')
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || /getaddrinfo|ENOTFOUND/i.test(msg)) {
+    return {
+      stage: 'dns',
+      error: isMeshHost
+        ? `无法解析私网域名 ${host}：本机尚未加入自建私网。请先运行 deploy/mesh/mesh.sh join 加入私网后再连接。`
+        : `无法解析域名 ${host}（DNS 解析失败），请检查域名解析或本机网络。`,
+    }
+  }
+  if (/CERT|TLS|SSL|self.?signed/i.test(`${code} ${msg}`)) {
+    return {
+      stage: 'tls',
+      error: `TLS 证书校验失败（${origin}）。若使用自建反代，请确认证书链完整且域名匹配。`,
+    }
+  }
+  if (code === 'ECONNREFUSED' || code === 'ETIMEDOUT' || err?.name === 'TimeoutError' || /ECONNREFUSED|timeout/i.test(msg)) {
+    return {
+      stage: 'network',
+      error: isMeshHost
+        ? `私网地址 ${origin} 连接超时或被拒绝：请确认服务器 gateway/dao 容器在线且已执行 tailscale serve。`
+        : `无法连接 ${origin}（连接被拒绝或超时）。请确认 Dao 服务已启动且防火墙已放行端口。`,
+    }
+  }
+  return {
+    stage: 'network',
+    error: `无法连接 ${origin}。请确认本机已接入自建私网（或本机服务已启动），且服务器防火墙已放行对应端口。`,
+  }
+}
+
 function canInvokeSetupIpc(senderUrl, onboardingFileUrl) {
   if (typeof senderUrl !== 'string' || typeof onboardingFileUrl !== 'string') return false
   try {
@@ -147,5 +191,7 @@ module.exports = {
   buildInstallCommand,
   buildAgentDeployPrompt,
   isAllowedAppRequestUrl,
+  isAllowedDownloadUrl,
+  classifyProbeFailure,
   canInvokeSetupIpc,
 }

@@ -424,6 +424,78 @@ header { padding: 20px clamp(16px, 3vw, 42px) }
 }
 .browser-card-btn:enabled:hover { background: var(--tint); border-color: var(--accent) }
 
+/* Unified Task Deliverables */
+.deliverable-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.deliverable-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 11px 13px;
+  box-shadow: var(--shadow);
+}
+.deliverable-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.deliverable-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--tint);
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.deliverable-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.deliverable-meta strong {
+  font-size: 13.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.deliverable-meta small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.deliverable-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.deliverable-actions .primary-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--primary);
+  color: var(--on-primary);
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 500;
+}
+.deliverable-preview {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  max-height: 360px;
+  overflow: auto;
+}
+
 /* Workspace Full-Canvas Pages & Settings Page */
 .workspace-page {
   flex: 1;

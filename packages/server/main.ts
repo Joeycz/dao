@@ -4,10 +4,50 @@ import { createApp } from './app.ts'
 import { createAuthService } from './auth.ts'
 import { configuration } from './config.ts'
 import { openDatabase } from './db.ts'
+import { backupDataDir, restoreDataDir, runDiagnostics } from './ops.ts'
 
 process.umask(0o077)
 const config = configuration(process.env, process.argv)
 const command = process.argv[2]
+
+if (command === 'doctor' || command === 'diagnostics') {
+  const db = openDatabase(config.dataDir)
+  try {
+    const report = await runDiagnostics(config, db)
+    if (command === 'diagnostics') {
+      console.log(JSON.stringify(report, null, 2))
+    } else {
+      console.log(`Dao 运维自检 · v${report.version} · 部署模式: ${report.deployProfile} · 执行模式: ${report.executionMode}`)
+      for (const c of report.checks) {
+        console.log(`  [${c.ok ? 'OK' : 'FAIL'}] ${c.name.padEnd(10)} ${c.detail}`)
+      }
+      console.log(`  数据统计: 任务 ${report.runtime.totalJobs} · 记忆 ${report.runtime.totalMemories} · 凭证 ${report.runtime.totalSecrets} · 定时 ${report.runtime.totalSchedules} · 活跃设备 ${report.runtime.activeSessions}`)
+      process.exit(report.ok ? 0 : 1)
+    }
+  } finally {
+    db.close()
+  }
+  process.exit(0)
+}
+
+if (command === 'backup') {
+  const outPath = process.argv[3] || `dao-backup-${new Date().toISOString().replace(/[:.]/g, '-')}.tar.gz`
+  const res = backupDataDir(config.dataDir, outPath)
+  console.log(`备份成功：${res.archivePath} (${(res.bytes / 1024).toFixed(1)} KB)`)
+  process.exit(0)
+}
+
+if (command === 'restore') {
+  const archive = process.argv[3]
+  if (!archive) {
+    console.error('用法：node packages/server/main.ts restore <备份文件.tar.gz>')
+    process.exit(1)
+  }
+  const res = restoreDataDir(archive, config.dataDir)
+  console.log(`恢复成功：${res.restoredDir}`)
+  if (res.previousBackupDir) console.log(`原数据已安全保留至：${res.previousBackupDir}`)
+  process.exit(0)
+}
 
 if (command === 'pair' || command === 'sessions' || command === 'revoke-session') {
   const db = openDatabase(config.dataDir)

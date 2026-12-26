@@ -284,6 +284,14 @@ export function useServer() {
           const index = current.jobs.findIndex(item => item.id === jobId)
           if (index < 0) return current
           const target = current.jobs[index]!
+          if (artifact.kind === 'deliverable') {
+            const existing = target.deliverables ?? []
+            if (existing.some(a => a.id === artifact.id)) return current
+            return {
+              ...current,
+              jobs: current.jobs.with(index, { ...target, deliverables: [...existing, artifact] }),
+            }
+          }
           const existing = target.mediaArtifacts ?? []
           if (existing.some(a => a.id === artifact.id)) return current
           return {

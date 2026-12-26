@@ -9,6 +9,8 @@ const {
   buildInstallCommand,
   buildAgentDeployPrompt,
   isAllowedAppRequestUrl,
+  isAllowedDownloadUrl,
+  classifyProbeFailure,
   canInvokeSetupIpc,
 } = require('./connect.cjs')
 const { createComputerGuard } = require('./computer-guard.cjs')
@@ -44,19 +46,20 @@ async function probeServer(origin) {
       signal: AbortSignal.timeout(6000),
       cache: 'no-store',
     })
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, stage: 'auth', error: `访问被拒绝（HTTP ${res.status}）：私网身份未授权或 Host/Origin 不匹配。` }
+    }
     if (!res.ok) {
-      return { ok: false, error: `服务器返回异常状态 HTTP ${res.status}，请确认 Dao 服务正常运行或私网身份已授权。` }
+      return { ok: false, stage: 'http', error: `服务器返回异常状态 HTTP ${res.status}，请确认 Dao 服务正常运行。` }
     }
     const data = await res.json()
     if (!data || data.service !== 'dao' || !data.ok) {
-      return { ok: false, error: '目标地址不是有效的 Dao 服务端（/api/health 校验未通过）。' }
+      return { ok: false, stage: 'not_dao', error: '目标地址不是有效的 Dao 服务端（/api/health 校验未通过）。' }
     }
-    return { ok: true, health: data }
-  } catch {
-    return {
-      ok: false,
-      error: `无法连接 ${origin}。请确认本机已接入自建私网（或本机服务已启动），且服务器防火墙已放行对应端口。`,
-    }
+    return { ok: true, stage: 'ok', health: data }
+  } catch (err) {
+    const classified = classifyProbeFailure(origin, err)
+    return { ok: false, ...classified }
   }
 }
 
@@ -331,7 +334,12 @@ function startDesktop() {
   // Allow sanitized clipboard write & same-origin notifications; deny all other permissions.
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'clipboard-sanitized-write' || permission === 'notifications')
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'clipboard-sanitized-write' || permission === 'notifications'))
-  session.defaultSession.on('will-download', event => event.preventDefault())
+  // Allow explicit task deliverable downloads strictly from same-origin /api/artifacts/<uuid>/download; block all other downloads.
+  session.defaultSession.on('will-download', (event, item) => {
+    if (!isAllowedDownloadUrl(item?.getURL?.(), activeOrigin)) {
+      event.preventDefault()
+    }
+  })
   session.defaultSession.webRequest.onBeforeRequest((details, done) => {
     if (setupWindow && !setupWindow.isDestroyed() && details.webContentsId === setupWindow.webContents.id) {
       return done({ cancel: !canInvokeSetupIpc(details.url, onboardingFileUrl) && !details.url.startsWith('data:') })

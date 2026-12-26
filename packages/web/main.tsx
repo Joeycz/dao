@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  ArrowRight, ArrowUp, Brain, CalendarDays, Check, Clock, CornerDownRight, Cpu, Eye, EyeOff,
+  ArrowRight, ArrowUp, Brain, Check, Clock, CornerDownRight, Cpu, Eye, EyeOff,
   FilePenLine, Globe, KeyRound, Laptop, ListChecks, MessageSquare, PanelRight, Plug, Settings, ShieldCheck, WifiOff, X,
 } from 'lucide-react'
 import type { ProviderStatus } from '../shared/protocol.ts'
@@ -295,9 +295,11 @@ function ModelSetup({ state, post, applyProvider, onClose }: {
 }
 
 const starters = [
-  { Icon: CalendarDays, title: '规划一周', prompt: '帮我制定一份可执行的周计划。先问我本周的重点和时间安排。' },
-  { Icon: ListChecks, title: '整理会议纪要', prompt: '请将以下会议记录整理成结论和待办清单，标注负责人和截止时间。\n' },
-  { Icon: FilePenLine, title: '起草工作总结', prompt: '帮我起草一份工作总结，并保存为工作总结.md。以下是我的工作内容。\n' },
+  { Icon: Clock, title: '每日关注整理', prompt: '帮我创建一个每天早上 9 点的定时任务，定期整理我关注的行业动态并汇总成简报。先问我关注哪些方向。' },
+  { Icon: Globe, title: '持续监控网页', prompt: '帮我持续监控一个网页，当内容有重要变化时主动通知我。先问我需要监控的网址和关注点。' },
+  { Icon: ListChecks, title: '产品对比调研', prompt: '帮我调研几个同类产品并整理成一份对比报告文档交付给我。先问我需要对比的产品和维度。' },
+  { Icon: ShieldCheck, title: '协助登录业务系统', prompt: '帮我打开一个需要登录的业务系统办理事务，遇到扫码或验证码时随时通知我接管。先问我目标网站和具体任务。' },
+  { Icon: FilePenLine, title: '整理资料生成文档', prompt: '帮我整理工作区里的资料，提炼核心结论并生成一份可下载的正式文档。' },
 ]
 
 type Pending = { prompt: string; key: string; providerId?: string }
@@ -423,23 +425,19 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenB
         <div className="toolbar">
           <span role="status">
             {pending ? (!online || retrying ? '待发送 · 恢复连接后自动重试' : '发送中…')
-              : <>
-                <Cpu size={16} />
-                {enabledProviders.length > 1 ? (
-                  <select
-                    aria-label="选择模型"
-                    className="provider-select"
-                    value={selectedProviderId}
-                    onChange={e => setSelectedProviderId(e.target.value)}
-                  >
-                    <option value="">自动路由（{state.model}）</option>
-                    {enabledProviders.map(p => (
-                      <option key={p.id} value={p.id}>{p.name} · {p.model}</option>
-                    ))}
-                  </select>
-                ) : `${state.executor} · ${state.model}`}
-                <span>· {state.executionMode === 'autonomous' ? '工位自主' : '写前审批'}</span>
-              </>}
+              : enabledProviders.length > 1 ? (
+                <select
+                  aria-label="选择模型"
+                  className="provider-select"
+                  value={selectedProviderId}
+                  onChange={e => setSelectedProviderId(e.target.value)}
+                >
+                  <option value="">智能选择模型</option>
+                  {enabledProviders.map(p => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </select>
+              ) : (state.executionMode === 'confirm-writes' ? '写前确认已开启' : '准备就绪')}
           </span>
           <div className="toolbar-actions">
             {runningJob && (
@@ -646,9 +644,6 @@ function App() {
         <div className="stage-header">
           <div className="stage-title">
             <strong>{editingModel ? '主模型配置' : VIEW_TITLES[activeView]}</strong>
-            {activeView === 'chat' && !editingModel && (
-              <span className="stage-pill">{state.model}</span>
-            )}
           </div>
           <div className="stage-actions">
             {state.browserConfigured && (

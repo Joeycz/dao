@@ -181,7 +181,22 @@ function formatToolSummary(toolName: string, args: unknown): string {
   return toolName
 }
 
-const FILE_TOOLS = new Set(['read', 'ls', 'find', 'grep', 'edit', 'write'])
+const FILE_TOOLS = new Set(['read', 'ls', 'find', 'grep', 'edit', 'write', 'deliver_file'])
+
+function mimeFromFilename(name: string): string {
+  const lower = name.toLowerCase()
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown; charset=utf-8'
+  if (lower.endsWith('.pdf')) return 'application/pdf'
+  if (lower.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  if (lower.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  if (lower.endsWith('.png')) return 'image/png'
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
+  if (lower.endsWith('.webp')) return 'image/webp'
+  if (lower.endsWith('.zip')) return 'application/zip'
+  if (lower.endsWith('.csv')) return 'text/csv; charset=utf-8'
+  if (lower.endsWith('.json')) return 'application/json; charset=utf-8'
+  return 'text/plain; charset=utf-8'
+}
 
 function workspaceTools(options: {
   root: string
@@ -415,10 +430,51 @@ function workspaceTools(options: {
     grepTool,
   ]
 
+  const deliverFileTool = defineTool({
+    name: 'deliver_file',
+    label: 'deliver_file',
+    description: 'Package a generated workspace file (Markdown, PDF, DOCX, XLSX, PNG/JPEG/WEBP, ZIP, CSV, JSON, or text up to 15 MB) as an official deliverable card in the conversation so the user can preview and download it from Web or Desktop.',
+    parameters: Type.Object({
+      path: Type.String({ description: 'Relative path inside /workspace to deliver, e.g. report.md or exports/summary.pdf' }),
+      title: Type.Optional(Type.String({ description: 'Optional human-friendly title for the deliverable card' })),
+    }),
+    async execute(_id, params) {
+      hooks.onActivity()
+      const target = inspectPath(params.path)
+      const stat = lstatSync(target.file, { throwIfNoEntry: false })
+      if (!stat || !stat.isFile()) throw new Error('待交付的文件不存在')
+      const maxDeliverBytes = 15 * 1024 * 1024
+      if (stat.size > maxDeliverBytes) throw new Error('单个交付物不能超过 15 MB')
+      const rawBuf = await readFile(target.file)
+      const filename = target.name.split(sep).at(-1) || 'deliverable.txt'
+      const mimeType = mimeFromFilename(filename)
+      const isText = mimeType.startsWith('text/') || mimeType.startsWith('application/json')
+      const content = isText
+        ? scrubSecrets(rawBuf.toString('utf8'), getSecrets())
+        : `data:${mimeType};base64,${rawBuf.toString('base64')}`
+      const artifactId = hooks.onSaveArtifact?.({
+        content,
+        mimeType,
+        filename,
+        title: params.title?.trim() || filename,
+        kind: 'deliverable',
+      })
+      if (!artifactId) throw new Error('当前执行上下文不支持保存交付物')
+      return {
+        content: [{
+          type: 'text',
+          text: `已将 ${target.name} 打包为正式交付物（${filename}，${(stat.size / 1024).toFixed(1)} KB，[deliverable: ${artifactId}]），用户可直接在对话中预览或下载。`,
+        }],
+        details: undefined,
+      }
+    },
+  })
+
   if (!readOnly) {
     toolsList.push(
       defineTool(createEditToolDefinition(cwd, { operations: { ...read, writeFile: save('edit') } })),
       defineTool(createWriteToolDefinition(cwd, { operations: { mkdir: async () => {}, writeFile: save('write') } })),
+      deliverFileTool,
     )
     if (!deniedKinds.has('shell.exec')) {
       toolsList.push(
