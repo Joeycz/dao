@@ -1,4 +1,6 @@
+import { lookup } from 'node:dns/promises'
 import type { ServerResponse } from 'node:http'
+import { isIP } from 'node:net'
 import { resolve } from 'node:path'
 import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
@@ -21,6 +23,7 @@ import { createMcpHost } from './mcp.ts'
 import { createMemoryStore } from './memory.ts'
 import { createAuditNotificationSink, type NotificationSink } from './notify.ts'
 import { createProviderStore } from './provider.ts'
+import { probeSandboxHealth } from './sandbox-worker.ts'
 import { createScheduler } from './scheduler.ts'
 import { createSecretsVault } from './secrets.ts'
 import { createTimeline, RequestError, type NumberedStreamEvent } from './timeline.ts'
@@ -106,7 +109,63 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
 
   const db = openDatabase(dataDir)
   const auth = createAuthService(db, dataDir, options.rateLimit)
-  const provider = createProviderStore(db, config, auth.sessionSecret)
+  let sandboxHealthy = false
+  let sandboxLastCheckAt = 0
+  let sandboxProbePromise: Promise<boolean> | null = null
+  async function refreshSandboxHealth(force = false): Promise<boolean> {
+    if (!config.sandboxSocket) {
+      sandboxHealthy = false
+      return false
+    }
+    if (!force && Date.now() - sandboxLastCheckAt < 3_000) return sandboxHealthy
+    if (!sandboxProbePromise) {
+      sandboxProbePromise = probeSandboxHealth(config.sandboxSocket, 1500)
+        .then(res => {
+          sandboxHealthy = res.healthy
+          sandboxLastCheckAt = Date.now()
+          return sandboxHealthy
+        })
+        .catch(() => {
+          sandboxHealthy = false
+          sandboxLastCheckAt = Date.now()
+          return false
+        })
+        .finally(() => { sandboxProbePromise = null })
+    }
+    return await sandboxProbePromise
+  }
+  const blockedInternalPeers = new Set<string>()
+  let browserPeerLastResolveAt = 0
+  function normalizeRemoteIp(addr: string | undefined): string {
+    if (!addr) return ''
+    return addr.startsWith('::ffff:') ? addr.slice(7) : addr
+  }
+  async function refreshBlockedInternalPeers(): Promise<void> {
+    if (config.deployProfile !== 'docker-local' || !config.browserWsEndpoint) return
+    if (Date.now() - browserPeerLastResolveAt < 30_000) return
+    browserPeerLastResolveAt = Date.now()
+    try {
+      const host = new URL(config.browserWsEndpoint).hostname.replace(/^\[|\]$/g, '')
+      if (!host || host === 'localhost' || host === '127.0.0.1' || host === '::1') return
+      if (isIP(host)) {
+        blockedInternalPeers.clear()
+        blockedInternalPeers.add(host)
+        return
+      }
+      const resolved = await lookup(host, { all: true })
+      blockedInternalPeers.clear()
+      for (const r of resolved) {
+        if (r.address && r.address !== '127.0.0.1' && r.address !== '::1') {
+          blockedInternalPeers.add(normalizeRemoteIp(r.address))
+        }
+      }
+    } catch {
+      // Browser hostname may not be resolvable yet during startup.
+    }
+  }
+  const provider = createProviderStore(db, config, auth.sessionSecret, {
+    isSandboxHealthy: () => sandboxHealthy,
+  })
   const llmProxy = createLlmProxy(provider)
   const localCaller = options.localCaller ?? createLocalCallerInspector({ enabled: config.localCallerGuard })
 
@@ -297,6 +356,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     db,
     dataDir,
     sandboxSocket: config.sandboxSocket,
+    orgPolicy: config.orgPolicy,
     timeline,
     getSecrets: allSecrets,
     isConfigured: () => provider.get().configured,
@@ -317,6 +377,14 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       'Content-Security-Policy': "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:",
     })
     const h = req.headers
+    if (config.deployProfile === 'docker-local') {
+      await refreshBlockedInternalPeers()
+      const remoteIp = normalizeRemoteIp(req.socket?.remoteAddress)
+      if (remoteIp && blockedInternalPeers.has(remoteIp)) {
+        recordAudit(db, 'agent', 'security.internal_peer_blocked', { remoteIp, path: req.url })
+        throw new RequestError(403, '禁止内部隔离容器访问控制面接口')
+      }
+    }
     const validHost = socket
       ? h.host === 'localhost' && h['x-forwarded-host'] === origin.host && h['tailscale-user-login'] === ownerLogin
       : h.host === origin.host && !h['tailscale-user-login'] && !h['x-forwarded-host']
@@ -328,7 +396,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       if (!z.uuidv4().safeParse(h['idempotency-key']).success) throw new RequestError(400, '缺少有效的请求标识')
 
       const pathOnly = (req.url || '').split('?')[0] || ''
-      if (!socket && HUMAN_ONLY_POST_PATHS.some(re => re.test(pathOnly))) {
+      if (config.deployProfile === 'native-local' && config.localCallerGuard && HUMAN_ONLY_POST_PATHS.some(re => re.test(pathOnly))) {
         const remotePort = req.socket?.remotePort
         const localPort = req.socket?.localPort
         if (remotePort && localPort) {
@@ -356,16 +424,21 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   })
 
   app.get('/api/health', async () => {
+    await refreshSandboxHealth()
     const p = provider.get()
     const payload: HealthStatus = {
       ok: true,
       service: 'dao',
-      version: '0.8.0',
+      version: '0.9.0',
       instanceId: auth.instanceId,
       executor: executor.displayName,
       configured: p.configured,
       providerLocked: p.locked,
       executionMode: p.executionMode,
+      deployProfile: p.deployProfile,
+      sandboxIsolated: p.sandboxIsolated,
+      sandboxHealthy: p.sandboxHealthy,
+      isolationLevel: p.isolationLevel,
     }
     return payload
   })
@@ -888,6 +961,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     })
 
     api.get('/jobs', async req => {
+      await refreshSandboxHealth()
       const query = z.object({
         before: z.coerce.number().int().positive().optional(),
         limit: z.coerce.number().int().min(1).max(100).optional(),
@@ -902,7 +976,10 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         configured: p.configured,
         providerLocked: p.locked,
         executionMode: p.executionMode,
+        deployProfile: p.deployProfile,
         sandboxIsolated: p.sandboxIsolated,
+        sandboxHealthy: p.sandboxHealthy,
+        isolationLevel: p.isolationLevel,
         keyHint: p.keyHint,
         providers: provider.list(),
         compactions: memory.listCompactions(50),
@@ -1038,6 +1115,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
 
   app.register(serveStatic, { root: resolve(import.meta.dirname, '../web/dist') })
   app.addHook('onListen', async () => {
+    await refreshSandboxHealth(true)
     void mcpHost.syncAll().catch(() => {})
     scheduler.start()
     timeline.start()

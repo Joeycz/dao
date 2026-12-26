@@ -1,4 +1,5 @@
-FROM node:24-bookworm-slim AS builder
+ARG NODE_IMAGE=node:24-bookworm-slim
+FROM ${NODE_IMAGE} AS builder
 WORKDIR /app
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 COPY package.json package-lock.json ./
@@ -7,13 +8,13 @@ COPY packages/web packages/web
 COPY packages/shared packages/shared
 RUN npm run build && npm prune --omit=dev --no-audit --no-fund --ignore-scripts
 
-FROM node:24-bookworm-slim
+FROM ${NODE_IMAGE}
 WORKDIR /app
-ENV NODE_ENV=production DAO_HOME=/data
+ENV NODE_ENV=production DAO_HOME=/data DAO_CONTAINER=1
 # Fixed shared group (GID 1001) lets gateway reach 0660 Unix socket without CAP_DAC_OVERRIDE.
 RUN groupadd -g 1001 dao-sock \
  && usermod -aG dao-sock node \
- && mkdir -p /data/run /data/workspace /run/sandbox \
+ && mkdir -p /data/run /data/workspace /run/sandbox /etc/dao \
  && chown node:node /data /data/workspace \
  && chown node:dao-sock /data/run /run/sandbox \
  && chmod 700 /data /data/workspace \

@@ -151,16 +151,19 @@ test('Kernel local-caller guard blocks Dao-spawned bash child process from calli
   assert.equal(auditRow?.event_type, 'security.agent_caller_blocked')
 })
 
-test('POST /api/execution-mode toggles autonomous vs confirm-writes and respects orgPolicy lock', async t => {
+test('POST /api/execution-mode defaults safely in native-local, supports sandbox mode, and respects orgPolicy lock', async t => {
   const home = mkdtempSync(join(tmpdir(), 'dao-mode-'))
   const policyPath = join(home, 'org-policy.json')
   writeFileSync(policyPath, JSON.stringify({ requireWriteApproval: true }))
 
-  // 1. Unlocked personal server can switch live between autonomous and confirm-writes.
+  // 1. Fresh native-local install without isolated sandbox defaults to confirm-writes (never silently autonomous).
   const cfg1 = configuration({ DAO_HOME: join(home, 'personal'), DEEPSEEK_API_KEY: 'k' })
+  assert.equal(cfg1.deployProfile, 'native-local')
+  assert.equal(cfg1.executionMode, 'confirm-writes')
   const app1 = createApp(cfg1)
   t.after(async () => { await app1.close() })
-  assert.equal(app1.dao.provider.get().executionMode, 'autonomous')
+  assert.equal(app1.dao.provider.get().executionMode, 'confirm-writes')
+  assert.equal(app1.dao.provider.get().isolationLevel, 'native-local')
 
   const p1 = await app1.inject({
     method: 'POST',
@@ -174,13 +177,50 @@ test('POST /api/execution-mode toggles autonomous vs confirm-writes and respects
     method: 'POST',
     url: '/api/execution-mode',
     headers: { ...auth1, 'idempotency-key': randomUUID() },
-    payload: { mode: 'confirm-writes' },
+    payload: { mode: 'autonomous' },
   })
   assert.equal(toggleRes.statusCode, 200)
-  assert.equal(toggleRes.json().provider.executionMode, 'confirm-writes')
+  assert.equal(toggleRes.json().provider.executionMode, 'autonomous')
 
-  // 2. Enterprise orgPolicy with requireWriteApproval=true forces confirm-writes and blocks weakening.
-  const cfg2 = configuration({ DAO_HOME: join(home, 'corp'), DEEPSEEK_API_KEY: 'k', DAO_ORG_POLICY_PATH: policyPath })
+  // 2. Sandbox-backed docker-local defaults to autonomous, reports live sandbox health, and allows host pairing without Linux /proc PID lookup!
+  const sbxDir = join(home, 'sbx')
+  const sbxSock = join(sbxDir, 'exec.sock')
+  const worker = await startSandboxWorker({ socketPath: sbxSock, workspaceRoot: join(sbxDir, 'workspace') })
+  t.after(async () => { await worker.close() })
+  const cfgDocker = configuration({
+    DAO_HOME: join(home, 'docker'),
+    DEEPSEEK_API_KEY: 'k',
+    DAO_SANDBOX_SOCKET: sbxSock,
+  }, ['node', 'main.ts', '--container'])
+  assert.equal(cfgDocker.deployProfile, 'docker-local')
+  assert.equal(cfgDocker.executionMode, 'autonomous')
+  assert.equal(cfgDocker.localCallerGuard, false)
+  const appDocker = createApp(cfgDocker)
+  t.after(async () => { await appDocker.close() })
+  await appDocker.listen({ host: '127.0.0.1', port: 0 })
+  const dAddr = appDocker.server.address()
+  assert(dAddr && typeof dAddr !== 'string')
+  cfgDocker.origin.port = String(dAddr.port)
+  const dHealth = await (await fetch(`${cfgDocker.origin.origin}/api/health`)).json() as {
+    deployProfile: string; sandboxHealthy: boolean; isolationLevel: string
+  }
+  assert.equal(dHealth.deployProfile, 'docker-local')
+  assert.equal(dHealth.sandboxHealthy, true)
+  assert.equal(dHealth.isolationLevel, 'container-sandbox')
+  const dPair = await fetch(`${cfgDocker.origin.origin}/api/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Dao-Client': 'web', 'Idempotency-Key': randomUUID() },
+    body: JSON.stringify({ token: appDocker.dao.auth.bootstrapCode!, mode: 'bearer' }),
+  })
+  assert.equal(dPair.status, 200)
+
+  // When sandbox worker goes down, sandboxHealthy flips false and remote bash refuses fallback to host shell!
+  await worker.close()
+  const brokenOps = createRemoteSandboxBashOperations({ socketPath: sbxSock, jobId: 'broken-1' })
+  await assert.rejects(() => brokenOps.exec('echo hi', '/workspace', { onData: () => {} }), /独立执行沙箱不可用/)
+
+  // 3. Enterprise orgPolicy with requireWriteApproval=true forces confirm-writes even with sandbox and blocks weakening.
+  const cfg2 = configuration({ DAO_HOME: join(home, 'corp'), DEEPSEEK_API_KEY: 'k', DAO_SANDBOX_SOCKET: sbxSock, DAO_ORG_POLICY_PATH: policyPath })
   const app2 = createApp(cfg2)
   t.after(async () => {
     await app2.close()

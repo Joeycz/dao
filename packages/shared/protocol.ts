@@ -8,6 +8,8 @@ export type ActionKind =
   | 'computer.action'
 
 export type ExecutionMode = 'autonomous' | 'confirm-writes'
+export type DeployProfile = 'native-local' | 'docker-local' | 'private-mesh'
+export type IsolationLevel = 'container-sandbox' | 'sandbox-unavailable' | 'native-local'
 
 export type AccessLevel = 'auto' | 'ask' | 'never'
 
@@ -199,7 +201,10 @@ export type JobsPage = {
   configured: boolean
   providerLocked: boolean
   executionMode: ExecutionMode
+  deployProfile: DeployProfile
   sandboxIsolated: boolean
+  sandboxHealthy: boolean
+  isolationLevel: IsolationLevel
   keyHint: string | null
   providers: ProviderEntry[]
   compactions: CompactionRecord[]
@@ -219,7 +224,10 @@ export type ProviderStatus = {
   configured: boolean
   locked: boolean
   executionMode: ExecutionMode
+  deployProfile: DeployProfile
   sandboxIsolated: boolean
+  sandboxHealthy: boolean
+  isolationLevel: IsolationLevel
   keyHint: string | null
   providers: ProviderEntry[]
 }
@@ -233,6 +241,10 @@ export type HealthStatus = {
   configured: boolean
   providerLocked: boolean
   executionMode: ExecutionMode
+  deployProfile: DeployProfile
+  sandboxIsolated: boolean
+  sandboxHealthy: boolean
+  isolationLevel: IsolationLevel
 }
 
 export type ArtifactPayload = {

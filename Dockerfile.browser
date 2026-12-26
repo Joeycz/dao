@@ -1,10 +1,15 @@
-FROM debian:bookworm-slim
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+FROM ${DEBIAN_IMAGE}
+ARG APT_MIRROR=
 
 # Isolated cloud Chromium container for Dao Browser Use (CDP + Live Takeover Screencast + Blind Fill).
-# - Default: Xvfb headed Chromium (DAO_BROWSER_HEADED=1) with SwiftShader WebGL, clean desktop UA,
+# - Default: Xvfb headed Chromium (DAO_BROWSER_HEADED=1) with SwiftShader WebGL, matching desktop UA,
 #   and --disable-blink-features=AutomationControlled (can switch to --headless=new via DAO_BROWSER_HEADED=0).
 # - Zero access to /data, dao.db, /workspace, or any LLM/vault API keys.
-RUN apt-get update \
+RUN if [ -n "$APT_MIRROR" ]; then \
+      sed -i "s|deb.debian.org|$APT_MIRROR|g; s|security.debian.org|$APT_MIRROR|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    fi \
+ && apt-get update \
  && apt-get install -y --no-install-recommends \
       chromium fonts-noto-cjk fonts-noto-color-emoji ca-certificates xvfb xauth \
  && rm -rf /var/lib/apt/lists/* \
@@ -13,21 +18,23 @@ RUN apt-get update \
  && chown -R dao-browser:dao-browser /profile \
  && chmod 1777 /tmp/.X11-unix
 
-ENV DAO_BROWSER_HEADED=1 \
-    DAO_BROWSER_UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+ENV DAO_BROWSER_HEADED=1
 
 USER dao-browser
 EXPOSE 9222
 
 CMD ["/bin/sh", "-c", "\
   rm -f /profile/SingletonLock /profile/SingletonSocket /profile/SingletonCookie; \
-  COMMON_ARGS='--no-sandbox --disable-dev-shm-usage --no-first-run --no-default-browser-check --password-store=basic --disable-background-networking --disable-sync --disable-smooth-scrolling --disable-blink-features=AutomationControlled --use-angle=swiftshader --enable-unsafe-swiftshader --window-size=1280,800 --user-data-dir=/profile --remote-debugging-address=0.0.0.0 --remote-debugging-port=9222'; \
+  VER=$(chromium --version 2>/dev/null | sed -n 's/.*Chromium \\([0-9]*\\)\\..*/\\1/p'); \
+  VER=${VER:-136}; \
+  UA=${DAO_BROWSER_UA:-\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${VER}.0.0.0 Safari/537.36\"}; \
+  COMMON_ARGS='--no-sandbox --disable-dev-shm-usage --no-first-run --no-default-browser-check --password-store=basic --disable-background-networking --disable-sync --disable-smooth-scrolling --disable-blink-features=AutomationControlled --use-angle=swiftshader --enable-unsafe-swiftshader --window-size=1280,800 --user-data-dir=/profile --remote-debugging-address=0.0.0.0 --remote-debugging-port=9222 --remote-allow-origins=*'; \
   if [ \"${DAO_BROWSER_HEADED:-1}\" = '1' ] && command -v Xvfb >/dev/null 2>&1; then \
     Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 & \
     export DISPLAY=:99; \
     sleep 0.6; \
-    exec chromium $COMMON_ARGS --hide-scrollbars --disable-infobars --disable-background-timer-throttling --disable-renderer-backgrounding --user-agent=\"$DAO_BROWSER_UA\" about:blank; \
+    exec chromium $COMMON_ARGS --hide-scrollbars --disable-infobars --disable-background-timer-throttling --disable-renderer-backgrounding --user-agent=\"$UA\" about:blank; \
   else \
-    exec chromium --headless=new --disable-gpu $COMMON_ARGS --user-agent=\"$DAO_BROWSER_UA\" about:blank; \
+    exec chromium --headless=new --disable-gpu $COMMON_ARGS --user-agent=\"$UA\" about:blank; \
   fi \
 "]

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import { z } from 'zod'
-import type { ActionKind, ExecutionMode } from '../shared/protocol.ts'
+import type { ActionKind, DeployProfile, ExecutionMode } from '../shared/protocol.ts'
 
 const orgPolicySchema = z.object({
   maxFileBytes: z.number().int().positive().max(2 * 1024 * 1024).optional(),
@@ -44,12 +44,30 @@ function loadOrgPolicy(path?: string): OrgPolicy {
   }
 }
 
-export function configuration(env: NodeJS.ProcessEnv) {
+export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
   const socket = env.DAO_SOCKET || undefined
   const sandboxSocket = env.DAO_SANDBOX_SOCKET || undefined
   if (sandboxSocket && !isAbsolute(sandboxSocket)) {
     throw new Error('DAO_SANDBOX_SOCKET 必须为绝对路径')
   }
+  const rawProfile = env.DAO_DEPLOY_PROFILE?.trim()
+  let deployProfile: DeployProfile
+  if (rawProfile) {
+    if (rawProfile !== 'native-local' && rawProfile !== 'docker-local' && rawProfile !== 'private-mesh') {
+      throw new Error('DAO_DEPLOY_PROFILE 必须为 native-local、docker-local 或 private-mesh')
+    }
+    deployProfile = rawProfile
+  } else if (socket) {
+    deployProfile = 'private-mesh'
+  } else if (env.DAO_CONTAINER === '1' || env.DAO_CONTAINER === 'true' || argv.includes('--container')) {
+    deployProfile = 'docker-local'
+  } else {
+    deployProfile = 'native-local'
+  }
+  if (deployProfile === 'private-mesh' && !socket) {
+    throw new Error('private-mesh 部署模式必须配置绝对路径 DAO_SOCKET')
+  }
+
   const port = Number(env.DAO_PORT || 5370)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('DAO_PORT 无效')
   const origin = new URL(socket ? env.DAO_ORIGIN || '' : `http://127.0.0.1:${port}`)
@@ -62,21 +80,30 @@ export function configuration(env: NodeJS.ProcessEnv) {
   if (!ownerLogin) throw new Error('DAO_OWNER_LOGIN 不能为空')
 
   const orgPolicy = loadOrgPolicy(env.DAO_ORG_POLICY_PATH)
-  const rawMode = (env.DAO_EXECUTION_MODE || 'autonomous').trim()
+  // Native local installs without an isolated container sandbox default to confirm-writes so fresh installs
+  // never silently run unconfirmed host shell commands. Container-sandboxed deployments default to autonomous.
+  const defaultMode: ExecutionMode = sandboxSocket ? 'autonomous' : 'confirm-writes'
+  const rawMode = (env.DAO_EXECUTION_MODE || defaultMode).trim()
   if (rawMode !== 'autonomous' && rawMode !== 'confirm-writes') {
     throw new Error('DAO_EXECUTION_MODE 必须为 autonomous 或 confirm-writes')
   }
   const executionMode: ExecutionMode = orgPolicy.requireWriteApproval ? 'confirm-writes' : rawMode
 
+  // Kernel PID caller verification is only meaningful in shared-PID native-local deployments;
+  // docker-local relies on container network segmentation (sandbox has no network route to dao:5370),
+  // and private-mesh relies on the trusted Unix socket + mesh identity header.
+  const localCallerGuard = deployProfile === 'native-local' && env.DAO_LOCAL_CALLERS !== 'off' && env.DAO_LOCAL_CALLERS !== '0'
+
   return {
     dataDir,
     socket,
     sandboxSocket,
+    deployProfile,
     origin,
     port,
     ownerLogin,
     executionMode,
-    localCallerGuard: env.DAO_LOCAL_CALLERS !== 'off' && env.DAO_LOCAL_CALLERS !== '0',
+    localCallerGuard,
     providerLocked: env.DAO_LOCK_PROVIDER === '1' || env.DAO_LOCK_PROVIDER === 'true',
     apiKey: env.DEEPSEEK_API_KEY?.trim() || '',
     model: env.DAO_MODEL || 'deepseek-flash',

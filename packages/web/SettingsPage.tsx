@@ -165,7 +165,8 @@ export function SettingsPage({
               <dt>执行器</dt><dd>{state.executor}</dd>
               <dt>主模型</dt><dd><code>{state.model}</code></dd>
               <dt>密钥状态</dt><dd>{state.configured ? (state.keyHint || '已加密保存') : '未配置'}</dd>
-              <dt>沙箱隔离</dt><dd>{state.sandboxIsolated ? '独立 dao-sandbox 开发工位容器' : '受限工作区 + 内核进程防伪'}</dd>
+              <dt>部署模式</dt><dd>{state.deployProfile === 'private-mesh' ? '自建私网 (Private Mesh)' : state.deployProfile === 'docker-local' ? 'Docker 本地容器' : '本机开发模式'}</dd>
+              <dt>沙箱隔离</dt><dd>{state.isolationLevel === 'container-sandbox' ? '独立容器沙箱（健康）' : state.isolationLevel === 'sandbox-unavailable' ? '独立容器沙箱不可用（已阻断 Shell）' : '本机非隔离模式（默认写前确认）'}</dd>
             </dl>
           </section>
 

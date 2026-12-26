@@ -201,11 +201,44 @@ export function createRemoteSandboxBashOperations(options: {
           }
         })
 
-        socket.on('error', err => finish(() => reject(err)))
-        socket.on('close', () => finish(() => resolvePromise({ exitCode: 1 })))
+        socket.on('error', err => finish(() => reject(new Error(`独立执行沙箱不可用，已拒绝退回本机执行：${err.message}`))))
+        socket.on('close', () => finish(() => reject(new Error('独立执行沙箱连接异常中断'))))
       })
     },
   }
+}
+
+export function probeSandboxHealth(socketPath: string, timeoutMs = 1500): Promise<{ healthy: boolean; error?: string }> {
+  return new Promise(resolvePromise => {
+    let settled = false
+    const done = (res: { healthy: boolean; error?: string }) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      resolvePromise(res)
+    }
+    const socket = createConnection({ path: socketPath })
+    let buffer = ''
+    const timer = setTimeout(() => done({ healthy: false, error: '沙箱健康检查超时' }), timeoutMs)
+    timer.unref?.()
+
+    socket.on('connect', () => {
+      socket.write(JSON.stringify({ type: 'ping' }) + '\n')
+    })
+    socket.on('data', chunk => {
+      buffer += chunk.toString('utf8')
+      const nl = buffer.indexOf('\n')
+      if (nl < 0) return
+      try {
+        const msg = JSON.parse(buffer.slice(0, nl).trim()) as { type?: string }
+        if (msg.type === 'pong') return done({ healthy: true })
+      } catch { /* ignore */ }
+      done({ healthy: false, error: '沙箱返回无效健康响应' })
+    })
+    socket.on('error', err => done({ healthy: false, error: err.message }))
+    socket.on('close', () => done({ healthy: false, error: '沙箱连接提前关闭' }))
+  })
 }
 
 export async function startSandboxWorker(options: {
@@ -234,7 +267,13 @@ export async function startSandboxWorker(options: {
       const line = raw.slice(0, nl).trim()
       void (async () => {
         try {
-          const req = JSON.parse(line) as { command?: string; jobId?: string; timeoutMs?: number }
+          const req = JSON.parse(line) as { type?: string; command?: string; jobId?: string; timeoutMs?: number }
+          if (req.type === 'ping') {
+            if (!socket.destroyed) {
+              socket.end(JSON.stringify({ type: 'pong', workspace: workspaceRoot, pid: process.pid }) + '\n')
+            }
+            return
+          }
           if (typeof req.command !== 'string' || !req.command.trim()) {
             socket.end(JSON.stringify({ type: 'error', message: 'empty-command' }) + '\n')
             return

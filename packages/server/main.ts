@@ -6,7 +6,7 @@ import { configuration } from './config.ts'
 import { openDatabase } from './db.ts'
 
 process.umask(0o077)
-const config = configuration(process.env)
+const config = configuration(process.env, process.argv)
 const command = process.argv[2]
 
 if (command === 'pair' || command === 'sessions' || command === 'revoke-session') {

@@ -1,15 +1,25 @@
+name: dao
+
 services:
   sandbox:
     build:
       context: .
       dockerfile: Dockerfile.sandbox
+      args:
+        NODE_IMAGE: ${DAO_NODE_IMAGE:-node:24-bookworm-slim}
+        APT_MIRROR: ${DAO_APT_MIRROR:-}
     restart: unless-stopped
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    cpus: ${DAO_SANDBOX_CPUS:-2.0}
     pids_limit: 1024
     mem_limit: 4g
-    # Isolated developer workstation container: writable /workspace + persistent /home/node for npm/pip/venv,
-    # while keeping ZERO access to /data, dao.db, or model/vault API keys.
+    tmpfs:
+      - /tmp:size=512m,noexec
+    # Strictly isolated on sandbox-net: ZERO network route to dao:5370 or browser:9222.
+    # Communicates with control plane solely over the shared sandbox-sock Unix socket volume.
+    networks:
+      - sandbox-net
     volumes:
       - workspace:/workspace
       - sandbox-home:/home/node
@@ -23,15 +33,21 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.browser
+      args:
+        DEBIAN_IMAGE: ${DAO_DEBIAN_IMAGE:-debian:bookworm-slim}
+        APT_MIRROR: ${DAO_APT_MIRROR:-}
     restart: unless-stopped
     shm_size: 2gb
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    cpus: ${DAO_BROWSER_CPUS:-2.0}
     pids_limit: 512
     mem_limit: 2g
     environment:
       - DAO_BROWSER_HEADED=${DAO_BROWSER_HEADED:-1}
-    # Isolated cloud Chromium (Xvfb headed + CDP Live Takeover + Blind Fill): zero access to /data or secrets.
+    # Isolated on browser-net (only dao + browser share this network; sandbox cannot reach CDP 9222).
+    networks:
+      - browser-net
     volumes:
       - browser-profile:/profile
     healthcheck:
@@ -43,13 +59,17 @@ services:
     build:
       context: .
       args:
+        NODE_IMAGE: ${DAO_NODE_IMAGE:-node:24-bookworm-slim}
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
     depends_on:
       sandbox: { condition: service_healthy }
       browser: { condition: service_healthy }
     restart: unless-stopped
     ports:
-      - "127.0.0.1:5370:5370"
+      - "127.0.0.1:${DAO_PORT:-5370}:5370"
+    networks:
+      - host-net
+      - browser-net
     environment:
       - DEEPSEEK_API_KEY
       - DAO_MODEL
@@ -59,14 +79,23 @@ services:
       - DAO_LOCK_PROVIDER
       - DAO_SEARCH_URL
       - DAO_SENSITIVE_SITES
+      - DAO_BROWSER_AUTO_SCRUB
       - DAO_SILENCE_TIMEOUT_MS
       - DAO_APPROVAL_TTL_MS
+      - DAO_SHUTDOWN_GRACE_MS
+      - DAO_MAX_SSE_PER_SESSION
+      - DAO_COMPACT_THRESHOLD_BYTES
+      - DAO_LOCAL_CALLERS
+      - DAO_DEPLOY_PROFILE=${DAO_DEPLOY_PROFILE:-docker-local}
+      - DAO_CONTAINER=1
+      - DAO_ORG_POLICY_PATH=/etc/dao/org-policy.json
       - DAO_SANDBOX_SOCKET=/run/sandbox/exec.sock
       - DAO_BROWSER_WS_ENDPOINT=http://browser:9222
     volumes:
       - data:/data
       - workspace:/data/workspace
       - sandbox-sock:/run/sandbox
+      - ${DAO_ORG_POLICY_HOST_PATH:-./deploy/org-policy.default.json}:/etc/dao/org-policy.json:ro
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
@@ -75,6 +104,11 @@ services:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:5370/api/health').then(r=>process.exit(r.ok?0:1))"]
       interval: 5s
       retries: 12
+
+networks:
+  host-net:
+  sandbox-net:
+  browser-net:
 
 volumes:
   data:

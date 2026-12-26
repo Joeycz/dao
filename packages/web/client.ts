@@ -7,7 +7,9 @@ import type {
   BlindInputRequest,
   BrowserTakeoverRequest,
   CompactionRecord,
+  DeployProfile,
   ExecutionMode,
+  IsolationLevel,
   Job,
   JobMediaArtifact,
   JobsPage,
@@ -48,7 +50,10 @@ export interface ClientState {
   configured: boolean
   providerLocked: boolean
   executionMode: ExecutionMode
+  deployProfile: DeployProfile
   sandboxIsolated: boolean
+  sandboxHealthy: boolean
+  isolationLevel: IsolationLevel
   keyHint: string | null
   providers: ProviderEntry[]
   compactions: CompactionRecord[]
@@ -137,7 +142,10 @@ export function useServer() {
         configured: page.configured,
         providerLocked: page.providerLocked,
         executionMode: page.executionMode,
+        deployProfile: page.deployProfile,
         sandboxIsolated: page.sandboxIsolated,
+        sandboxHealthy: page.sandboxHealthy,
+        isolationLevel: page.isolationLevel,
         keyHint: page.keyHint,
         providers: page.providers ?? [],
         compactions: page.compactions ?? [],
@@ -519,7 +527,10 @@ export function useServer() {
       configured: p.configured,
       providerLocked: p.locked,
       executionMode: p.executionMode,
+      deployProfile: p.deployProfile,
       sandboxIsolated: p.sandboxIsolated,
+      sandboxHealthy: p.sandboxHealthy,
+      isolationLevel: p.isolationLevel,
       keyHint: p.keyHint,
       providers: p.providers ?? current.providers,
     } : current)

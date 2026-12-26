@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { ExecutionMode, ProviderEntry, ProviderRole, ProviderStatus } from '../shared/protocol.ts'
+import type { DeployProfile, ExecutionMode, IsolationLevel, ProviderEntry, ProviderRole, ProviderStatus } from '../shared/protocol.ts'
 import type { Config } from './config.ts'
 import { recordAudit } from './db.ts'
 
@@ -22,7 +22,10 @@ export interface RuntimeProvider {
   configured: boolean
   locked: boolean
   executionMode: ExecutionMode
+  deployProfile: DeployProfile
   sandboxIsolated: boolean
+  sandboxHealthy: boolean
+  isolationLevel: IsolationLevel
   keyHint: string | null
 }
 
@@ -62,7 +65,12 @@ function normalizeRoles(roles: ProviderRole[] | undefined): ProviderRole[] {
   return valid.length ? Array.from(new Set(valid)) : ['primary']
 }
 
-export function createProviderStore(db: DatabaseSync, config: Config, sessionSecret: string) {
+export function createProviderStore(
+  db: DatabaseSync,
+  config: Config,
+  sessionSecret: string,
+  options: { isSandboxHealthy?: () => boolean } = {},
+) {
   const encKey = Buffer.from(
     hkdfSync('sha256', Buffer.from(sessionSecret, 'hex'), Buffer.from('dao-provider-v1'), Buffer.from('aes-256-gcm'), 32),
   )
@@ -243,6 +251,11 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
 
   function get(): RuntimeProvider {
     const primary = resolveRole('primary')[0]
+    const sandboxConfigured = !!config.sandboxSocket
+    const sandboxHealthy = sandboxConfigured ? (options.isSandboxHealthy ? options.isSandboxHealthy() : true) : false
+    const isolationLevel: IsolationLevel = sandboxConfigured
+      ? (sandboxHealthy ? 'container-sandbox' : 'sandbox-unavailable')
+      : 'native-local'
     return {
       id: primary?.id ?? 'unconfigured',
       apiKey: primary?.apiKey ?? '',
@@ -251,7 +264,10 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
       configured: !!primary?.apiKey,
       locked: config.providerLocked,
       executionMode: config.orgPolicy.requireWriteApproval ? 'confirm-writes' : currentMode,
-      sandboxIsolated: !!config.sandboxSocket,
+      deployProfile: config.deployProfile,
+      sandboxIsolated: sandboxConfigured && sandboxHealthy,
+      sandboxHealthy,
+      isolationLevel,
       keyHint: primary ? maskKey(primary.apiKey) : null,
     }
   }
@@ -265,7 +281,10 @@ export function createProviderStore(db: DatabaseSync, config: Config, sessionSec
       configured: p.configured,
       locked: p.locked,
       executionMode: p.executionMode,
+      deployProfile: p.deployProfile,
       sandboxIsolated: p.sandboxIsolated,
+      sandboxHealthy: p.sandboxHealthy,
+      isolationLevel: p.isolationLevel,
       keyHint: p.keyHint,
       providers: list(),
     }

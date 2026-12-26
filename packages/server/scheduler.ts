@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ScheduleEntry } from '../shared/protocol.ts'
+import type { OrgPolicy } from './config.ts'
 import { recordAudit } from './db.ts'
 import { createLocalSandboxedBashOperations, createRemoteSandboxBashOperations } from './sandbox-worker.ts'
 import type { Timeline } from './timeline.ts'
@@ -118,11 +119,12 @@ export function createScheduler(options: {
   db: DatabaseSync
   dataDir: string
   sandboxSocket?: string
+  orgPolicy?: OrgPolicy
   timeline: Timeline
   getSecrets: () => string[]
   isConfigured: () => boolean
 }) {
-  const { db, dataDir, sandboxSocket, timeline, getSecrets, isConfigured } = options
+  const { db, dataDir, sandboxSocket, orgPolicy, timeline, getSecrets, isConfigured } = options
   const workspaceRoot = resolve(dataDir, 'workspace')
   let timer: NodeJS.Timeout | undefined
   let lastCheckedMinute = -1
@@ -179,6 +181,9 @@ export function createScheduler(options: {
   }
 
   async function evaluateGate(scheduleId: string, command: string): Promise<{ shouldTrigger: boolean; output: string; exitCode: number | null }> {
+    if (orgPolicy?.denyActionKinds.includes('shell.exec')) {
+      throw new Error('组织策略禁止执行 Shell Cheap Gate 命令')
+    }
     const ops = sandboxSocket
       ? createRemoteSandboxBashOperations({ socketPath: sandboxSocket, jobId: `gate-${scheduleId}`, getSecrets })
       : createLocalSandboxedBashOperations({ workspaceRoot, jobId: `gate-${scheduleId}`, getSecrets })

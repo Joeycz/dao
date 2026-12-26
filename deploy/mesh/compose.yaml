@@ -1,8 +1,12 @@
-name: dao-mesh
+# Private Mesh Overlay on top of root compose.yaml (shares the exact same `name: dao` and business volumes!):
+# Usage:
+#   docker compose -f compose.yaml -f deploy/mesh/compose.yaml up -d --build --wait
+#   (or via ./deploy/mesh/mesh.sh up <domain>)
+name: dao
 
 services:
   headscale:
-    image: headscale/headscale:0.29.8
+    image: ${DAO_HEADSCALE_IMAGE:-headscale/headscale:0.29.8}
     command: serve
     restart: unless-stopped
     read_only: true
@@ -12,7 +16,7 @@ services:
       HEADSCALE_SERVER_URL: https://${DAO_MESH_HOST:?Set DAO_MESH_HOST}
       HEADSCALE_TLS_LETSENCRYPT_HOSTNAME: ${DAO_MESH_HOST}
     networks:
-      default:
+      mesh-net:
         aliases: [ "${DAO_MESH_HOST}" ]
     volumes:
       - ./headscale:/etc/headscale:ro
@@ -26,75 +30,14 @@ services:
       interval: 5s
       retries: 12
 
-  sandbox:
-    build:
-      context: ../..
-      dockerfile: Dockerfile.sandbox
-    restart: unless-stopped
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    pids_limit: 1024
-    mem_limit: 4g
-    # Isolated developer workstation container: writable /workspace + persistent /home/node,
-    # zero access to /data, dao.db, or secrets.
-    volumes:
-      - workspace:/workspace
-      - sandbox-home:/home/node
-      - sandbox-sock:/run/sandbox
-    healthcheck:
-      test: [CMD, node, -e, "process.exit(require('fs').statSync('/run/sandbox/exec.sock').isSocket() ? 0 : 1)"]
-      interval: 3s
-      retries: 15
-
-  browser:
-    build:
-      context: ../..
-      dockerfile: Dockerfile.browser
-    restart: unless-stopped
-    shm_size: 2gb
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    pids_limit: 512
-    mem_limit: 2g
-    environment:
-      - DAO_BROWSER_HEADED=${DAO_BROWSER_HEADED:-1}
-    volumes:
-      - browser-profile:/profile
-    healthcheck:
-      test: [CMD-SHELL, "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9222'"]
-      interval: 5s
-      retries: 15
-
   dao:
-    build: ../..
-    depends_on:
-      sandbox: { condition: service_healthy }
-      browser: { condition: service_healthy }
-    restart: unless-stopped
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
+    ports: !override []
     environment:
-      - DEEPSEEK_API_KEY
-      - DAO_MODEL
-      - DAO_BASE_URL
-      - DAO_OWNER_LOGIN
-      - DAO_EXECUTION_MODE
-      - DAO_LOCK_PROVIDER
-      - DAO_SEARCH_URL
-      - DAO_SENSITIVE_SITES
-      - DAO_SILENCE_TIMEOUT_MS
-      - DAO_APPROVAL_TTL_MS
+      - DAO_DEPLOY_PROFILE=private-mesh
       - DAO_HOME=/data
       - DAO_SOCKET=/data/run/http.sock
-      - DAO_SANDBOX_SOCKET=/run/sandbox/exec.sock
-      - DAO_BROWSER_WS_ENDPOINT=http://browser:9222
       - DAO_ORIGIN=${DAO_ORIGIN:-http://dao.mesh.internal}
     volumes:
-      - data:/data
-      - workspace:/data/workspace
-      - sandbox-sock:/run/sandbox
       - socket:/data/run
     healthcheck:
       test: [CMD, node, -e, "process.exit(require('fs').statSync(process.env.DAO_SOCKET).isSocket() ? 0 : 1)"]
@@ -102,7 +45,7 @@ services:
       retries: 12
 
   gateway:
-    image: tailscale/tailscale:v1.106.4
+    image: ${DAO_TAILSCALE_IMAGE:-tailscale/tailscale:v1.106.4}
     depends_on:
       headscale: { condition: service_healthy }
       dao: { condition: service_healthy }
@@ -116,6 +59,8 @@ services:
     # Shared GID 1001 accesses 0660 Unix socket cleanly without CAP_DAC_OVERRIDE.
     group_add: ["1001"]
     security_opt: [no-new-privileges:true]
+    networks:
+      - mesh-net
     volumes:
       - node:/var/lib/tailscale
       - socket:/run/dao:ro
@@ -124,12 +69,10 @@ services:
       interval: 2s
       retries: 15
 
+networks:
+  mesh-net:
+
 volumes:
   control:
-  data:
-  workspace:
-  sandbox-home:
-  sandbox-sock:
-  browser-profile:
   socket:
   node:

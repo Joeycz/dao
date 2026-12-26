@@ -1,3 +1,5 @@
+import { lookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
 import type { DatabaseSync } from 'node:sqlite'
 import type { BlindInputField } from '../../shared/protocol.ts'
 import { recordAudit } from '../db.ts'
@@ -259,17 +261,43 @@ export function createCdpBrowserManager(options: {
   async function resolveWsUrl(): Promise<string> {
     if (!endpoint) throw new Error('未配置云端浏览器（DAO_BROWSER_WS_ENDPOINT）')
     if (endpoint.startsWith('ws://') || endpoint.startsWith('wss://')) return endpoint
-    const base = endpoint.replace(/\/+$/, '')
+    const parsed = new URL(endpoint.replace(/\/+$/, ''))
+    const rawHost = parsed.hostname.replace(/^\[|\]$/g, '')
+    let resolvedHost = rawHost
+    if (rawHost !== 'localhost' && !isIP(rawHost)) {
+      try {
+        const addr = await lookup(rawHost, { family: 4 }).catch(() => lookup(rawHost))
+        if (addr?.address) {
+          resolvedHost = addr.address
+          parsed.hostname = addr.address.includes(':') ? `[${addr.address}]` : addr.address
+        }
+      } catch {
+        // Keep original hostname if DNS lookup fails; fetch will surface the real error.
+      }
+    }
+    const base = parsed.toString().replace(/\/+$/, '')
+    const normalizeReturnedWs = (wsUrl: string): string => {
+      try {
+        const u = new URL(wsUrl)
+        if (resolvedHost && resolvedHost !== '127.0.0.1' && resolvedHost !== 'localhost') {
+          u.hostname = resolvedHost.includes(':') ? `[${resolvedHost}]` : resolvedHost
+          if (parsed.port) u.port = parsed.port
+        }
+        return u.toString()
+      } catch {
+        return wsUrl
+      }
+    }
     const listRes = await fetch(`${base}/json/list`, { signal: AbortSignal.timeout(5_000) })
     if (listRes.ok) {
       const targets = await listRes.json() as Array<{ type?: string; webSocketDebuggerUrl?: string }>
       const page = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
-      if (page?.webSocketDebuggerUrl) return page.webSocketDebuggerUrl
+      if (page?.webSocketDebuggerUrl) return normalizeReturnedWs(page.webSocketDebuggerUrl)
     }
     const newRes = await fetch(`${base}/json/new`, { method: 'PUT', signal: AbortSignal.timeout(5_000) })
     if (newRes.ok) {
       const created = await newRes.json() as { webSocketDebuggerUrl?: string }
-      if (created.webSocketDebuggerUrl) return created.webSocketDebuggerUrl
+      if (created.webSocketDebuggerUrl) return normalizeReturnedWs(created.webSocketDebuggerUrl)
     }
     throw new Error('无法从 Chrome DevTools 接口获取页面 WebSocket 地址')
   }

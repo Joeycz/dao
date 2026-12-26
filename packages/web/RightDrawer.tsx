@@ -246,7 +246,8 @@ export function RightDrawer({
           <dt>主模型</dt><dd><code>{state.model}</code></dd>
           <dt>可用模型源</dt><dd>{state.providers.length} 个</dd>
           <dt>权限模式</dt><dd>{state.executionMode === 'autonomous' ? '工位全自主' : '写前逐次审批'}</dd>
-          <dt>执行隔离</dt><dd>{state.sandboxIsolated ? 'dao-sandbox 容器' : '本机进程防伪'}</dd>
+          <dt>部署环境</dt><dd>{state.deployProfile === 'private-mesh' ? '自建私网' : state.deployProfile === 'docker-local' ? 'Docker 容器' : '本机模式'}</dd>
+          <dt>执行隔离</dt><dd>{state.isolationLevel === 'container-sandbox' ? '独立容器沙箱（健康）' : state.isolationLevel === 'sandbox-unavailable' ? '沙箱异常（已阻断）' : '本机非隔离（写前确认）'}</dd>
           <dt>云端浏览器</dt><dd>{state.browserConfigured ? '已接入 CDP' : '未配置'}</dd>
           <dt>当前对话轮次</dt><dd>{state.jobs.length} 轮</dd>
           <dt>历史压缩归档</dt><dd>{state.compactions.length} 次</dd>
