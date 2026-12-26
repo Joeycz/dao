@@ -1,6 +1,9 @@
 *
 !package.json
 !package-lock.json
+!deploy/
+deploy/*
+!deploy/worker-entrypoint.sh
 !packages/
 packages/*
 !packages/server/
