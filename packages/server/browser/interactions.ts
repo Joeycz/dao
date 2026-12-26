@@ -210,23 +210,36 @@ export function createBrowserInteractions(options: {
       browser.setSensitiveRetention(input.retainLoginMinutes * 60 * 1000)
     }
 
-    const fillResult = await browser.blindFillInIsolatedWorld({
-      expectedOrigin: current.request.origin,
-      fields: current.request.fields,
-      values,
-      submitTarget: current.request.submitTarget,
-      submit: input.submit ?? current.request.autoSubmit ?? true,
-    })
+    let fillResult: BlindFillResult
+    try {
+      fillResult = await browser.blindFillInIsolatedWorld({
+        expectedOrigin: current.request.origin,
+        fields: current.request.fields,
+        values,
+        submitTarget: current.request.submitTarget,
+        submit: input.submit ?? current.request.autoSubmit ?? true,
+      })
+    } catch (err) {
+      fillResult = {
+        ok: false,
+        origin: current.request.origin,
+        filledFields: [],
+        submitted: false,
+        error: err instanceof Error ? err.message : '盲填执行异常，请重试或切换人工接管',
+      }
+    }
 
-    // Never log plaintext values; record only field names & authoritative origin.
-    recordAudit(db, actor, 'browser.blind_input_filled', {
+    // Never log plaintext values; record only field names, authoritative origin, and sanitized failure reason.
+    const status = fillResult.ok ? 'filled' : 'failed'
+    recordAudit(db, actor, fillResult.ok ? 'browser.blind_input_filled' : 'browser.blind_input_failed', {
       id,
       origin: fillResult.origin,
       filledFields: fillResult.filledFields,
       submitted: fillResult.submitted,
       savedToVault: savedSecretNames,
+      ...(fillResult.error ? { error: fillResult.error.slice(0, 200) } : {}),
     }, { jobId: current.request.jobId })
-    emit({ type: 'browser.blind_input.resolved', data: { id, jobId: current.request.jobId, status: 'filled' } })
+    emit({ type: 'browser.blind_input.resolved', data: { id, jobId: current.request.jobId, status } })
     current.resolve({ cancelled: false, fillResult, savedSecretNames })
     return { ok: true, result: fillResult }
   }
@@ -234,6 +247,11 @@ export function createBrowserInteractions(options: {
   return {
     getPendingTakeover: () => activeTakeover?.request ?? null,
     getPendingBlindInput: () => activeBlindInput?.request ?? null,
+    isHumanControlActive: () => {
+      if (activeTakeover) return { active: true as const, kind: 'takeover' as const }
+      if (activeBlindInput) return { active: true as const, kind: 'blind_input' as const }
+      return { active: false as const, kind: null }
+    },
     requestTakeover,
     resolveTakeover,
     requestBlindInput,

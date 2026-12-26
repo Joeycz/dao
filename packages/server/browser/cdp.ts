@@ -225,12 +225,14 @@ export function createCdpBrowserManager(options: {
   db?: DatabaseSync
   sensitiveSites?: string[]
   idleScrubMs?: number
+  autoScrubMode?: 'critical' | 'all' | 'off'
   autoScrubSensitive?: boolean
 }) {
   const endpoint = options.endpoint?.trim() || ''
   const sensitiveSites = options.sensitiveSites ?? []
   const idleScrubMs = options.idleScrubMs ?? 30 * 60 * 1000
-  const autoScrubSensitive = options.autoScrubSensitive === true
+  const autoScrubMode: 'critical' | 'all' | 'off' = options.autoScrubMode
+    ?? (options.autoScrubSensitive === true ? 'all' : options.autoScrubSensitive === false ? 'off' : 'critical')
 
   let ws: WebSocket | null = null
   let nextId = 1
@@ -240,6 +242,7 @@ export function createCdpBrowserManager(options: {
   let lastActivityAt: number | null = null
   let retainUntil: number | null = null
   const sensitiveOrigins = new Set<string>()
+  const criticalOrigins = new Set<string>()
   const ephemeralSecrets = new Set<string>()
   const refMap = new Map<string, AriaRefEntry>()
   const screencastListeners = new Set<(frame: ScreencastFrameEvent) => void>()
@@ -250,10 +253,11 @@ export function createCdpBrowserManager(options: {
   const refreshTimers = new Set<NodeJS.Timeout>()
 
   const idleTimer = setInterval(() => {
-    if (!autoScrubSensitive || !lastActivityAt || !ws) return
+    if (autoScrubMode === 'off' || !lastActivityAt || !ws) return
     if (retainUntil && Date.now() < retainUntil) return
-    if (Date.now() - lastActivityAt >= idleScrubMs && sensitiveOrigins.size > 0) {
-      void scrubSensitiveState('idle-timeout').catch(() => {})
+    const targetSet = autoScrubMode === 'all' ? sensitiveOrigins : criticalOrigins
+    if (Date.now() - lastActivityAt >= idleScrubMs && targetSet.size > 0) {
+      void scrubSensitiveState('idle-timeout', autoScrubMode === 'all' ? 'all' : 'critical').catch(() => {})
     }
   }, Math.min(60_000, Math.max(5_000, Math.floor(idleScrubMs / 4))))
   idleTimer.unref?.()
@@ -481,7 +485,10 @@ export function createCdpBrowserManager(options: {
     await ensureConnected()
     const prevUrl = currentUrl
     const check = classifySensitiveUrl(url, sensitiveSites)
-    if (check.sensitive) sensitiveOrigins.add(check.origin)
+    if (check.sensitive) {
+      sensitiveOrigins.add(check.origin)
+      if (check.tier === 'critical') criticalOrigins.add(check.origin)
+    }
 
     const loadWait = waitForLoadEvent(10_000)
     await send('Page.navigate', { url })
@@ -522,8 +529,11 @@ export function createCdpBrowserManager(options: {
     const finalUrl = meta.url || url
     const afterCheck = /^https?:\/\//i.test(finalUrl)
       ? classifySensitiveUrl(finalUrl, sensitiveSites)
-      : { sensitive: false, origin: '' }
-    if (afterCheck.sensitive && afterCheck.origin) sensitiveOrigins.add(afterCheck.origin)
+      : { sensitive: false, tier: 'normal' as const, origin: '' }
+    if (afterCheck.sensitive && afterCheck.origin) {
+      sensitiveOrigins.add(afterCheck.origin)
+      if (afterCheck.tier === 'critical') criticalOrigins.add(afterCheck.origin)
+    }
     refMap.clear()
     if (screencastListeners.size > 0) schedulePostInputFrames([80, 450])
     return { url: finalUrl, title: meta.title, sensitive: check.sensitive || afterCheck.sensitive }
@@ -794,12 +804,16 @@ export function createCdpBrowserManager(options: {
         submit: !!input.submit && !(input.submitTarget && refMap.has(input.submitTarget)),
         submitSelector: input.submitTarget && !input.submitTarget.startsWith('@e') ? input.submitTarget : undefined,
       }
-      // Prefer CDP Isolated World so page JS cannot inspect the injection code.
+      // Strictly require a CDP Isolated World so page scripts cannot inspect or hook the blind-fill code.
+      // Fail closed if an Isolated World cannot be established; NEVER downgrade to the page main world.
       let executionContextId: number | undefined
+      let isolatedErr = ''
       try {
         const tree = await send('Page.getFrameTree')
         const frameId = (tree.frameTree as { frame?: { id?: string } } | undefined)?.frame?.id
-        if (frameId) {
+        if (!frameId) {
+          isolatedErr = '未获取到主页面 Frame ID'
+        } else {
           const world = await send('Page.createIsolatedWorld', {
             frameId,
             worldName: 'dao-blind-fill',
@@ -807,13 +821,33 @@ export function createCdpBrowserManager(options: {
           })
           if (typeof world.executionContextId === 'number') {
             executionContextId = world.executionContextId
+          } else {
+            isolatedErr = '未返回有效的隔离执行上下文 ID'
           }
         }
-      } catch { /* fallback to standard evaluate if CDP server doesn't expose isolated worlds */ }
+      } catch (err) {
+        isolatedErr = err instanceof Error ? err.message : String(err)
+      }
+
+      if (executionContextId === undefined) {
+        if (options.db) {
+          recordAudit(options.db, 'system', 'browser.blind_fill_isolated_world_failed', {
+            origin: meta.origin || input.expectedOrigin,
+            error: isolatedErr.slice(0, 200),
+          })
+        }
+        return {
+          ok: false,
+          origin: meta.origin || input.expectedOrigin,
+          filledFields: [...filledViaRef],
+          submitted: false,
+          error: `无法建立可信的 CDP Isolated World 隔离环境（${isolatedErr || '未知错误'}），已中止盲填。请重试或切换人工接管。`,
+        }
+      }
 
       const evalRes = await send('Runtime.evaluate', {
         expression: `(${ISOLATED_BLIND_FILL_SCRIPT})(${JSON.stringify(payload)})`,
-        ...(executionContextId !== undefined ? { contextId: executionContextId } : {}),
+        contextId: executionContextId,
         returnByValue: true,
       })
       const val = (evalRes.result as { value?: BlindFillResult } | undefined)?.value
@@ -1004,34 +1038,106 @@ export function createCdpBrowserManager(options: {
     }
   }
 
-  async function scrubSensitiveState(reason = 'turn-end'): Promise<{ scrubbedOrigins: string[] }> {
-    const origins = Array.from(sensitiveOrigins)
+  async function scrubSensitiveState(
+    reason = 'turn-end',
+    scope: 'all' | 'critical' = 'all',
+  ): Promise<{ ok: boolean; scrubbedOrigins: string[]; failedOrigins: string[]; error?: string }> {
+    const targetOrigins = Array.from(scope === 'critical' ? criticalOrigins : sensitiveOrigins)
     retainUntil = null
     ephemeralSecrets.clear()
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      sensitiveOrigins.clear()
-      return { scrubbedOrigins: origins }
-    }
-    try {
-      await send('Network.clearBrowserCookies').catch(() => {})
-      for (const origin of origins) {
-        await send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' }).catch(() => {})
+      if (targetOrigins.length === 0) {
+        return { ok: true, scrubbedOrigins: [], failedOrigins: [] }
       }
-      sensitiveOrigins.clear()
+      const errMsg = '浏览器 CDP 未连接，无法确认敏感登录态已清理'
       if (options.db) {
-        recordAudit(options.db, 'system', 'browser.sensitive_scrubbed', { reason, origins })
+        recordAudit(options.db, 'system', 'browser.sensitive_scrub_failed', { reason, scope, origins: targetOrigins, error: errMsg })
       }
-    } catch { /* ignore teardown failures */ }
-    return { scrubbedOrigins: origins }
+      return { ok: false, scrubbedOrigins: [], failedOrigins: targetOrigins, error: errMsg }
+    }
+
+    const errors: string[] = []
+    const scrubbedOrigins: string[] = []
+    const failedOrigins: string[] = []
+
+    // Clear cookies: full wipe for manual/all scope, origin-scoped cookie deletion for critical-only tier
+    // so cleaning a bank/cloud console never logs the user out of normal websites.
+    let cookiesCleared = false
+    if (scope === 'critical' && targetOrigins.length > 0 && !reason.startsWith('manual:')) {
+      try {
+        const res = await send('Network.getCookies', { urls: targetOrigins })
+        const cookies = Array.isArray(res.cookies)
+          ? res.cookies as Array<{ name?: string; domain?: string; path?: string }>
+          : null
+        if (cookies) {
+          for (const c of cookies) {
+            if (!c.name) continue
+            await send('Network.deleteCookies', {
+              name: c.name,
+              ...(c.domain ? { domain: c.domain } : {}),
+              ...(c.path ? { path: c.path } : {}),
+            })
+          }
+          cookiesCleared = true
+        }
+      } catch {
+        // Fallback to full cookie clear if Network.getCookies isn't supported by target CDP.
+      }
+    }
+
+    if (!cookiesCleared) {
+      try {
+        await send('Network.clearBrowserCookies')
+        cookiesCleared = true
+      } catch (err) {
+        errors.push(`cookies: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    for (const origin of targetOrigins) {
+      try {
+        await send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' })
+        scrubbedOrigins.push(origin)
+        criticalOrigins.delete(origin)
+        if (scope === 'all' || !sensitiveOrigins.has(origin) || reason.startsWith('manual:')) {
+          sensitiveOrigins.delete(origin)
+        } else {
+          sensitiveOrigins.delete(origin)
+        }
+      } catch (err) {
+        failedOrigins.push(origin)
+        errors.push(`storage(${origin}): ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    const ok = cookiesCleared && failedOrigins.length === 0
+    if (options.db) {
+      recordAudit(
+        options.db,
+        'system',
+        ok ? 'browser.sensitive_scrubbed' : 'browser.sensitive_scrub_failed',
+        ok
+          ? { reason, scope, origins: scrubbedOrigins }
+          : { reason, scope, scrubbedOrigins, failedOrigins, error: errors.join('; ').slice(0, 300) },
+      )
+    }
+    return {
+      ok,
+      scrubbedOrigins,
+      failedOrigins,
+      ...(errors.length ? { error: errors.join('; ') } : {}),
+    }
   }
 
   async function onTurnFinished() {
     // Always wipe turn-scoped blind-fill ephemeral secrets from memory at end of turn!
     ephemeralSecrets.clear()
-    if (!autoScrubSensitive) return
+    if (autoScrubMode === 'off') return
     if (retainUntil && Date.now() < retainUntil) return
-    if (sensitiveOrigins.size > 0) {
-      await scrubSensitiveState('turn-end')
+    if (autoScrubMode === 'all') {
+      if (sensitiveOrigins.size > 0) await scrubSensitiveState('turn-end', 'all')
+    } else if (criticalOrigins.size > 0) {
+      await scrubSensitiveState('turn-end', 'critical')
     }
   }
 
@@ -1060,8 +1166,10 @@ export function createCdpBrowserManager(options: {
     screencastListeners.clear()
     screencastActive = false
     ephemeralSecrets.clear()
-    if (autoScrubSensitive && sensitiveOrigins.size > 0) {
-      await scrubSensitiveState('shutdown').catch(() => {})
+    if (autoScrubMode === 'all' && sensitiveOrigins.size > 0) {
+      await scrubSensitiveState('shutdown', 'all').catch(() => {})
+    } else if (autoScrubMode === 'critical' && criticalOrigins.size > 0) {
+      await scrubSensitiveState('shutdown', 'critical').catch(() => {})
     }
     rejectAllInflight('浏览器管理器已关闭')
     if (ws) {

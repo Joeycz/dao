@@ -180,6 +180,7 @@ export type BlindInputRequest = {
   autoSubmit?: boolean
   allowSaveToVault?: boolean
   createdAt: number
+  expiresAt?: number
 }
 
 export type BrowserTakeoverRequest = {
@@ -191,6 +192,7 @@ export type BrowserTakeoverRequest = {
   title: string
   sensitive: boolean
   createdAt: number
+  expiresAt?: number
 }
 
 export type JobsPage = {
@@ -291,6 +293,6 @@ export type StreamEventPayload =
   | { type: 'compaction.created'; data: CompactionRecord }
   | { type: 'grants.updated'; data: { count: number } }
   | { type: 'browser.takeover.requested'; data: BrowserTakeoverRequest }
-  | { type: 'browser.takeover.resolved'; data: { id: string; jobId: string; status: 'completed' | 'cancelled' } }
+  | { type: 'browser.takeover.resolved'; data: { id: string; jobId: string; status: 'completed' | 'cancelled' | 'timeout' } }
   | { type: 'browser.blind_input.requested'; data: BlindInputRequest }
-  | { type: 'browser.blind_input.resolved'; data: { id: string; jobId: string; status: 'filled' | 'cancelled' } }
+  | { type: 'browser.blind_input.resolved'; data: { id: string; jobId: string; status: 'filled' | 'cancelled' | 'failed' | 'timeout' } }

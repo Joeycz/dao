@@ -14,9 +14,16 @@ const DEFAULT_SENSITIVE_PATTERNS: { pattern: RegExp; reason: string }[] = [
   { pattern: /(^|\.)(1password\.com|bitwarden\.com|lastpass\.com|okta\.com|auth0\.com)$/i, reason: '密码库或身份认证中心' },
 ]
 
-const SENSITIVE_PATH_PATTERNS: { host: RegExp; path: RegExp; reason: string }[] = [
-  { host: /(^|\.)github\.com$/i, path: /^\/(login|sessions|settings\/(tokens|keys|security|billing))/i, reason: 'GitHub 账号安全与令牌设置' },
-  { host: /.*/, path: /\/(checkout|payment|billing|transfer|withdraw|oauth\/authorize|login|signin)/i, reason: '登录、授权或支付结算页面' },
+export type SensitivityTier = 'critical' | 'auth' | 'normal'
+
+const CRITICAL_PATH_PATTERNS: { host: RegExp; path: RegExp; reason: string }[] = [
+  { host: /(^|\.)github\.com$/i, path: /^\/settings\/(tokens|keys|security|billing)/i, reason: 'GitHub 安全与账单设置' },
+  { host: /.*/, path: /\/(checkout|payment|billing|transfer|withdraw)\b/i, reason: '支付与资金结算页面' },
+]
+
+const AUTH_PATH_PATTERNS: { host: RegExp; path: RegExp; reason: string }[] = [
+  { host: /(^|\.)github\.com$/i, path: /^\/(login|sessions)/i, reason: 'GitHub 账号登录与会话管理' },
+  { host: /.*/, path: /\/(oauth\/authorize|login|signin)/i, reason: '账号登录或 OAuth 授权页面' },
 ]
 
 const HIGH_RISK_ACTION_RE = /(支付|付款|转账|提现|确认购买|提交订单|立即购买|删除|销毁|注销账号|清空数据|生产部署|授权登录|pay\b|purchase|checkout|transfer|withdraw|delete|destroy|terminate|submit\s+order|confirm\s+payment|authorize)/i
@@ -24,7 +31,7 @@ const HIGH_RISK_ACTION_RE = /(支付|付款|转账|提现|确认购买|提交订
 export function classifySensitiveUrl(
   rawUrl: string,
   extraPatterns: string[] = [],
-): { sensitive: boolean; reason: string | null; origin: string; hostname: string } {
+): { sensitive: boolean; tier: SensitivityTier; reason: string | null; origin: string; hostname: string } {
   const parsed = new URL(rawUrl)
   const hostname = parsed.hostname.toLowerCase()
   const origin = parsed.origin
@@ -33,23 +40,29 @@ export function classifySensitiveUrl(
     const clean = extra.trim().toLowerCase()
     if (!clean) continue
     if (hostname === clean || hostname.endsWith('.' + clean)) {
-      return { sensitive: true, reason: `命中自定义敏感站点策略（${clean}）`, origin, hostname }
+      return { sensitive: true, tier: 'critical', reason: `命中自定义敏感站点策略（${clean}）`, origin, hostname }
     }
   }
 
   for (const rule of DEFAULT_SENSITIVE_PATTERNS) {
     if (rule.pattern.test(hostname)) {
-      return { sensitive: true, reason: rule.reason, origin, hostname }
+      return { sensitive: true, tier: 'critical', reason: rule.reason, origin, hostname }
     }
   }
 
-  for (const rule of SENSITIVE_PATH_PATTERNS) {
+  for (const rule of CRITICAL_PATH_PATTERNS) {
     if (rule.host.test(hostname) && rule.path.test(parsed.pathname)) {
-      return { sensitive: true, reason: rule.reason, origin, hostname }
+      return { sensitive: true, tier: 'critical', reason: rule.reason, origin, hostname }
     }
   }
 
-  return { sensitive: false, reason: null, origin, hostname }
+  for (const rule of AUTH_PATH_PATTERNS) {
+    if (rule.host.test(hostname) && rule.path.test(parsed.pathname)) {
+      return { sensitive: true, tier: 'auth', reason: rule.reason, origin, hostname }
+    }
+  }
+
+  return { sensitive: false, tier: 'normal', reason: null, origin, hostname }
 }
 
 export function isHighRiskBrowserAction(text: string): boolean {

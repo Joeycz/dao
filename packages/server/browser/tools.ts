@@ -408,6 +408,16 @@ export function createBrowserTools(options: {
     return rawTools.map(tool => ({
       ...tool,
       execute: (id, params, signal, onUpdate, extCtx) => {
+        if (tool.name !== 'browser_request_takeover' && tool.name !== 'browser_request_secret_input') {
+          const lock = options.interactions.isHumanControlActive()
+          if (lock.active) {
+            throw new Error(
+              lock.kind === 'takeover'
+                ? '当前正由用户人工接管远程浏览器，智能体已暂停操作浏览器直至用户交还控制权'
+                : '当前正在等待用户完成隐私盲填输入，智能体已暂停操作浏览器',
+            )
+          }
+        }
         options.onBrowserTouched?.(ctx.jobId)
         return tool.execute(id, params, signal, onUpdate, extCtx)
       },

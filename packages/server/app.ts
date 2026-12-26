@@ -186,7 +186,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     endpoint: config.browserWsEndpoint,
     db,
     sensitiveSites: config.sensitiveSites,
-    autoScrubSensitive: config.browserAutoScrub,
+    autoScrubMode: config.browserAutoScrubMode,
   })
   const allSecrets = () => [
     ...provider.allSecrets(),
@@ -907,8 +907,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
 
     api.post('/browser/scrub', async req => {
       const session = reqSessions.get(req)!
-      const result = await browser.scrubSensitiveState(`manual:${session.deviceName}`)
-      return { ok: true, ...result }
+      const result = await browser.scrubSensitiveState(`manual:${session.deviceName}`, 'all')
+      return result
     })
 
     // --- Desktop Computer Use Reverse Channel & Remote Kill Switch ---

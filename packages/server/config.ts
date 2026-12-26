@@ -116,7 +116,13 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
     retryDelaysMs: [2000, 5000, 10000],
     searchEndpoint: env.DAO_SEARCH_URL?.trim() || undefined,
     browserWsEndpoint: env.DAO_BROWSER_WS_ENDPOINT?.trim() || undefined,
-    browserAutoScrub: env.DAO_BROWSER_AUTO_SCRUB === '1' || env.DAO_BROWSER_AUTO_SCRUB === 'true',
+    browserAutoScrubMode: (() => {
+      const raw = (env.DAO_BROWSER_AUTO_SCRUB ?? 'critical').trim().toLowerCase()
+      if (raw === '0' || raw === 'false' || raw === 'off') return 'off' as const
+      if (raw === '1' || raw === 'true' || raw === 'all') return 'all' as const
+      return 'critical' as const
+    })(),
+    browserAutoScrub: !['0', 'false', 'off'].includes((env.DAO_BROWSER_AUTO_SCRUB ?? 'critical').trim().toLowerCase()),
     sensitiveSites: (env.DAO_SENSITIVE_SITES || '').split(',').map(s => s.trim()).filter(Boolean),
     orgPolicy,
   }
