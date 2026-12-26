@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { lookup } from 'node:dns/promises'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { arch, platform, tmpdir, totalmem } from 'node:os'
 import { basename, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -95,7 +97,15 @@ async function probeBrowserReachable(endpoint: string | undefined): Promise<{ re
     })
   }
   try {
-    const base = endpoint.replace(/\/+$/, '')
+    const parsed = new URL(endpoint.replace(/\/+$/, ''))
+    const rawHost = parsed.hostname.replace(/^\[|\]$/g, '')
+    let resolvedHost = rawHost
+    // Chromium rejects non-IP / non-localhost Host headers (e.g. `Host: browser:9222`); resolve container DNS to IP first.
+    if (rawHost !== 'localhost' && isIP(rawHost) === 0) {
+      const { address } = await lookup(rawHost, { family: 4 })
+      resolvedHost = address
+    }
+    const base = `${parsed.protocol}//${resolvedHost}${parsed.port ? `:${parsed.port}` : ''}`
     const res = await fetch(`${base}/json/version`, { signal: AbortSignal.timeout(2_500) })
     if (!res.ok) return { reachable: false, detail: `CDP 返回 HTTP ${res.status}` }
     const info = await res.json() as { Browser?: string }

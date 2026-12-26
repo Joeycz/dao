@@ -51,7 +51,7 @@ services:
     volumes:
       - browser-profile:/profile
     healthcheck:
-      test: [CMD-SHELL, "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9222'"]
+      test: [CMD-SHELL, "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9223 && exec 4<>/dev/tcp/127.0.0.1/9222'"]
       interval: 5s
       retries: 15
 
@@ -105,7 +105,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     healthcheck:
-      test: [CMD, node, -e, "fetch('http://127.0.0.1:5370/api/health').then(r=>process.exit(r.ok?0:1))"]
+      test: [CMD, node, -e, "const http=require('http');const h=new URL(process.env.DAO_ORIGIN||'http://127.0.0.1:5370').host;http.get({host:'127.0.0.1',port:5370,path:'/api/health',headers:{Host:h}},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
       interval: 5s
       retries: 12
 
