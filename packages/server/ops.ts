@@ -67,7 +67,32 @@ function dirSizeBytes(dirPath: string): number {
 async function probeBrowserReachable(endpoint: string | undefined): Promise<{ reachable: boolean; detail: string }> {
   if (!endpoint) return { reachable: false, detail: '未配置云端浏览器（DAO_BROWSER_WS_ENDPOINT）' }
   if (endpoint.startsWith('ws://') || endpoint.startsWith('wss://')) {
-    return { reachable: true, detail: '已配置直连 CDP WebSocket 端点' }
+    return await new Promise<{ reachable: boolean; detail: string }>(resolvePromise => {
+      let settled = false
+      const done = (reachable: boolean, detail: string) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolvePromise({ reachable, detail })
+      }
+      const timer = setTimeout(() => {
+        try { ws?.close() } catch { /* ignore */ }
+        done(false, 'CDP WebSocket 连接超时')
+      }, 2_500)
+      let ws: WebSocket | null = null
+      try {
+        ws = new WebSocket(endpoint)
+        ws.addEventListener('open', () => {
+          try { ws?.close() } catch { /* ignore */ }
+          done(true, 'CDP WebSocket 已连通')
+        }, { once: true })
+        ws.addEventListener('error', () => {
+          done(false, 'CDP WebSocket 无法连接')
+        }, { once: true })
+      } catch (err) {
+        done(false, err instanceof Error ? err.message : 'CDP WebSocket 地址无效')
+      }
+    })
   }
   try {
     const base = endpoint.replace(/\/+$/, '')
@@ -356,6 +381,7 @@ export function restoreDataDir(
       try {
         const res = rwDb.prepare('UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL').run(Date.now())
         revokedSessions = Number(res.changes ?? 0)
+        try { rwDb.prepare('DELETE FROM push_tokens').run() } catch { /* legacy schema */ }
       } finally {
         rwDb.close()
       }

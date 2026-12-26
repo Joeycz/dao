@@ -193,6 +193,7 @@ export function createAuthService(db: DatabaseSync, dataDir: string, options: {
     ).get(sessionIdOrPrefix, sessionIdOrPrefix + '%') as { id: string; device_name: string } | undefined
     if (!row) return null
     db.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ?').run(now, row.id)
+    try { db.prepare('DELETE FROM push_tokens WHERE session_id = ?').run(row.id) } catch { /* legacy table guard */ }
     recordAudit(db, actor, 'session.revoked', { sessionId: row.id.slice(0, 12), deviceName: row.device_name })
     return row.id
   }

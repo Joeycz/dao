@@ -78,6 +78,10 @@ async function probeDriver(cuaBin = process.env.CUA_DRIVER_PATH || 'cua-driver',
     detail += ` · ${platform} 平台尚未真机实测`
   } else if (accessibility === false || screenRecording === false) {
     detail += ' · 缺少 macOS 辅助功能或屏幕录制权限'
+  } else if (accessibility === null || screenRecording === null) {
+    detail += daemonRunning
+      ? ' · 权限状态未知，请确认已授予 macOS 辅助功能与屏幕录制权限'
+      : ' · 权限状态未知且守护进程未启动（请先运行 cua-driver start 并检查权限）'
   } else if (!daemonRunning) {
     detail += ' · 权限已就绪，但 Cua Driver 守护进程未启动（请先运行 cua-driver start）'
   } else {

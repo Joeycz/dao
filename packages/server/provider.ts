@@ -450,6 +450,10 @@ export function createProviderStore(
   // Backward-compatible single-provider update (updates the first/default primary entry).
   function update(input: { baseUrl: string; model: string; apiKey?: string; executionMode?: ExecutionMode }, actor = 'owner'): RuntimeProvider {
     if (config.providerLocked) throw new Error('LOCKED')
+    // Validate executionMode lock BEFORE mutating provider rows so rejected 403 requests never partially persist!
+    if (input.executionMode && config.orgPolicy.requireWriteApproval) {
+      throw new Error('LOCKED')
+    }
     const currentPrimary = loadDbRows()[0]
     const targetId = currentPrimary?.id ?? 'default'
     upsert({

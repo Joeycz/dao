@@ -64,6 +64,17 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
     try { options.pushToDesktop?.(notification) } catch { /* non-fatal */ }
   }
 
+  const approvalKindLabels: Record<string, string> = {
+    'file.write': '有一项文件写入操作正在等待确认',
+    'file.edit': '有一项文件修改操作正在等待确认',
+    'shell.exec': '有一项终端命令正在等待确认',
+    'browser.action': '有一项高风险网页操作正在等待确认',
+    'http.request': '有一项外部网络凭证请求正在等待确认',
+    'mcp.call': '有一项外部连接器调用正在等待确认',
+    'secret.use': '有一项凭证使用请求正在等待确认',
+    'computer.action': '有一项本机桌面操作正在等待确认',
+  }
+
   return {
     onApprovalCreated(approval) {
       recordAudit(db, 'system', 'notify.approval_pending', {
@@ -75,7 +86,8 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
         dedupeKey: `approval:${approval.id}`,
         category: 'approval.pending',
         title: 'Dao 需要你确认操作',
-        body: approval.title || '有一项高风险操作正在等待批准',
+        // Never leak raw file paths, URLs, or prompt details into OS/Web lock-screen notifications!
+        body: approvalKindLabels[approval.kind] ?? '有一项高风险操作正在等待批准，请打开 Dao 查看详情',
         jobId: approval.jobId,
         requiresAction: true,
       })

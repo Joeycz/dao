@@ -1335,6 +1335,13 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   }, { prefix: '/api' })
 
   app.register(serveStatic, { root: resolve(import.meta.dirname, '../web/dist') })
+  app.setNotFoundHandler((req, reply) => {
+    const pathname = (req.url || '').split('?')[0] || ''
+    if (pathname.startsWith('/api/')) {
+      return reply.code(404).send({ code: 'NOT_FOUND', error: '接口不存在' })
+    }
+    return reply.code(404).send({ error: 'Not Found' })
+  })
   app.addHook('onListen', async () => {
     await refreshSandboxHealth(true)
     void mcpHost.syncAll().catch(() => {})

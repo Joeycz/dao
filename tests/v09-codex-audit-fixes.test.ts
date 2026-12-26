@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { Duplex } from 'node:stream'
@@ -22,7 +23,7 @@ import { createWorkspaceTools } from '../packages/server/executors/workspace-too
 import { createMemoryStore, scrubSecrets } from '../packages/server/memory.ts'
 import { assertSafeOutboundUrl, isPrivateIp, safeFetchWithRedirects } from '../packages/server/net-guard.ts'
 import { createAuditNotificationSink } from '../packages/server/notify.ts'
-import { backupDataDir, restoreDataDir } from '../packages/server/ops.ts'
+import { backupDataDir, restoreDataDir, runDiagnostics } from '../packages/server/ops.ts'
 import { createProviderStore } from '../packages/server/provider.ts'
 import { createSecretsVault } from '../packages/server/secrets.ts'
 import { createTimeline } from '../packages/server/timeline.ts'
@@ -739,5 +740,85 @@ test('M11 & M12: Compose bind mounts resolve on disk, custom DAO_PORT propagates
     rmSync(dst, { recursive: true, force: true })
     rmSync(archive, { force: true })
     rmSync(tamperedArchive, { force: true })
+  }
+})
+
+test('C01-C06 (Codex session probes): atomic provider 403, push_token purge on logout, redacted approval notice, API 404 code, honest ws:// probe, unknown driver perms', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dao-c01-06-'))
+  const polPath = join(home, 'policy.json')
+  writeFileSync(polPath, JSON.stringify({ requireWriteApproval: true }))
+  const cfg = configuration({ DAO_HOME: home, DAO_LOCAL_CALLERS: '0', DAO_ORG_POLICY_PATH: polPath, DAO_EXECUTION_MODE: 'autonomous' })
+  const app = createApp(cfg)
+  try {
+    const host = '127.0.0.1:5370'
+    const post = (url: string, payload: Record<string, unknown>, extra: Record<string, string> = {}) => app.inject({
+      method: 'POST',
+      url,
+      headers: { host, 'x-dao-client': 'test', 'idempotency-key': randomUUID(), ...extra },
+      payload,
+    })
+    const pair = await post('/api/pair', { token: app.dao.auth.bootstrapCode!, mode: 'bearer' })
+    const authHdr = { authorization: `Bearer ${pair.json().accessToken}` }
+
+    // C01: POST /api/provider with forbidden executionMode returns 403 AND does NOT partially persist model!
+    const badUpdate = await post('/api/provider', {
+      baseUrl: 'https://inert.example.org/v1',
+      model: 'should-not-persist',
+      apiKey: 'sk-dummy-123456',
+      executionMode: 'autonomous',
+    }, authHdr)
+    assert.equal(badUpdate.statusCode, 403)
+    assert.notEqual(app.dao.provider.get().model, 'should-not-persist', 'rejected 403 must not partially persist provider config')
+
+    // C04: Unknown /api/* route returns unified machine-readable code: NOT_FOUND
+    const notFound = await app.inject({ method: 'GET', url: '/api/not-registered', headers: { host, ...authHdr } })
+    assert.equal(notFound.statusCode, 404)
+    assert.equal(notFound.json().code, 'NOT_FOUND')
+
+    // C02: Register push token, then logout -> push_tokens row MUST be purged!
+    const regPush = await post('/api/devices/push-token', { platform: 'ios', token: 'mock-token-1234567890' }, authHdr)
+    assert.equal(regPush.statusCode, 200)
+    assert.equal(Number((app.dao.db.prepare('SELECT COUNT(*) AS n FROM push_tokens').get() as { n: number }).n), 1)
+    const logoutRes = await post('/api/logout', {}, authHdr)
+    assert.equal(logoutRes.statusCode, 200)
+    assert.equal(Number((app.dao.db.prepare('SELECT COUNT(*) AS n FROM push_tokens').get() as { n: number }).n), 0)
+
+    // C03: Approval notification hides raw file path/title markers from OS/Web notification body!
+    const notices: Array<{ body: string }> = []
+    createAuditNotificationSink(app.dao.db, { pushToDesktop: n => notices.push(n) }).onApprovalCreated({
+      id: 'ap-1',
+      jobId: 'j-1',
+      kind: 'file.write',
+      title: '写入文件 private-title-marker.txt',
+      target: 'private-title-marker.txt',
+      summary: 'secret',
+      actionHash: 'a'.repeat(64),
+      artifactId: null,
+      decision: null,
+      createdAt: Date.now(),
+      decidedAt: null,
+      expiresAt: Date.now() + 60_000,
+    })
+    assert.equal(notices.length, 1)
+    assert.equal(notices[0]!.body.includes('private-title-marker'), false, 'notification body must not leak raw file title')
+
+    // C05: runDiagnostics probes ws:// endpoint instead of blindly reporting browserReachable=true
+    const diag = await runDiagnostics({ ...cfg, browserWsEndpoint: 'ws://127.0.0.1:1/dead' }, app.dao.db)
+    assert.equal(diag.runtime.browserReachable, false)
+
+    // C06: probeDriver does not report "权限已就绪" when permissions status is unknown
+    const require = createRequire(import.meta.url)
+    const { probeDriver } = require('../packages/desktop/computer-guard.cjs') as {
+      probeDriver: (bin: string, execFn: (b: string, a: string[]) => Promise<{ ok: boolean; stdout: string }>) => Promise<{ ready: boolean; detail: string }>
+    }
+    const drv = await probeDriver('fake', async (_b, a) => ({
+      ok: true,
+      stdout: a[0] === '--version' ? 'mock 0.77.0' : JSON.stringify({ status: 'unknown', daemon_running: false }),
+    }))
+    assert.equal(drv.ready, false)
+    assert.equal(drv.detail.includes('权限已就绪'), false, 'unknown permissions status must not claim 权限已就绪')
+  } finally {
+    await app.close()
+    rmSync(home, { recursive: true, force: true })
   }
 })
