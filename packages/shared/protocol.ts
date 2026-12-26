@@ -264,6 +264,45 @@ export type ProviderStatus = {
   providers: ProviderEntry[]
 }
 
+export type ApiErrorCode =
+  | 'BAD_REQUEST'
+  | 'UNAUTHORIZED'
+  | 'FORBIDDEN'
+  | 'NOT_FOUND'
+  | 'CONFLICT'
+  | 'PAYLOAD_MISMATCH'
+  | 'RATE_LIMITED'
+  | 'SERVICE_UNAVAILABLE'
+  | 'INTERNAL_ERROR'
+
+export type CapabilitiesResponse = {
+  apiVersion: '1.0'
+  serviceVersion: string
+  instanceId: string
+  deployProfile: DeployProfile
+  isolationLevel: IsolationLevel
+  executionMode: ExecutionMode
+  authModes: Array<'cookie' | 'bearer'>
+  sse: {
+    bootId: string
+    heartbeatMs: number
+    supportsCursorReplay: boolean
+    supportsBootResync: boolean
+  }
+  features: {
+    browser: boolean
+    browserTakeover: boolean
+    browserBlindInput: boolean
+    desktopComputerUse: boolean
+    deliverables: boolean
+    pushTokens: boolean
+    liveSteering: boolean
+    schedules: boolean
+    mcp: boolean
+    secretsVault: boolean
+  }
+}
+
 export type HealthStatus = {
   ok: true
   service: 'dao'

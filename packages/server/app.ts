@@ -6,7 +6,7 @@ import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
 import serveStatic from '@fastify/static'
 import { z } from 'zod'
-import type { AccessLevel, HealthStatus, JobsPage, MemoryCategory, ProviderRole } from '../shared/protocol.ts'
+import type { AccessLevel, ApiErrorCode, CapabilitiesResponse, HealthStatus, JobsPage, MemoryCategory, ProviderRole } from '../shared/protocol.ts'
 import { AuthError, createAuthService, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS } from './auth.ts'
 import type { Config } from './config.ts'
 import { listAuditEvents, openDatabase, recordAudit } from './db.ts'
@@ -462,13 +462,28 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     }
   })
 
+  function statusToErrorCode(status: number): ApiErrorCode {
+    if (status === 400) return 'BAD_REQUEST'
+    if (status === 401) return 'UNAUTHORIZED'
+    if (status === 403) return 'FORBIDDEN'
+    if (status === 404) return 'NOT_FOUND'
+    if (status === 409) return 'CONFLICT'
+    if (status === 422) return 'PAYLOAD_MISMATCH'
+    if (status === 429) return 'RATE_LIMITED'
+    if (status === 503) return 'SERVICE_UNAVAILABLE'
+    return 'INTERNAL_ERROR'
+  }
+
   app.setErrorHandler((error, _req, reply) => {
     if (error instanceof RequestError || error instanceof AuthError) {
-      return reply.code(error.statusCode).send({ error: error.message })
+      return reply.code(error.statusCode).send({ error: error.message, code: statusToErrorCode(error.statusCode) })
     }
-    if (error instanceof z.ZodError) return reply.code(400).send({ error: '请求参数无效' })
+    if (error instanceof z.ZodError) return reply.code(400).send({ error: '请求参数无效', code: 'BAD_REQUEST' as ApiErrorCode })
     const code = (error as { statusCode?: number }).statusCode ?? 500
-    return reply.code(code).send({ error: code < 500 ? '请求格式无效' : '服务端操作失败' })
+    return reply.code(code).send({
+      error: code < 500 ? '请求格式无效' : '服务端操作失败',
+      code: statusToErrorCode(code),
+    })
   })
 
   app.get('/api/health', async () => {
@@ -1130,6 +1145,39 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       await refreshSandboxHealth(true)
       const p = provider.get()
       return await runDiagnostics(config, db, { providerConfigured: p.configured, model: p.model })
+    })
+
+    api.get('/capabilities', async () => {
+      await refreshSandboxHealth()
+      const p = provider.get()
+      const payload: CapabilitiesResponse = {
+        apiVersion: '1.0',
+        serviceVersion: '0.9.0',
+        instanceId: auth.instanceId,
+        deployProfile: p.deployProfile,
+        isolationLevel: p.isolationLevel,
+        executionMode: p.executionMode,
+        authModes: ['cookie', 'bearer'],
+        sse: {
+          bootId: timeline.bootId,
+          heartbeatMs: SSE_HEARTBEAT_MS,
+          supportsCursorReplay: true,
+          supportsBootResync: true,
+        },
+        features: {
+          browser: browser.configured(),
+          browserTakeover: browser.configured(),
+          browserBlindInput: browser.configured(),
+          desktopComputerUse: deviceChannel.listDevices().length > 0,
+          deliverables: true,
+          pushTokens: true,
+          liveSteering: true,
+          schedules: true,
+          mcp: true,
+          secretsVault: true,
+        },
+      }
+      return payload
     })
 
     api.get('/audit', async req => {

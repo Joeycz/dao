@@ -9,57 +9,47 @@
 
 ## 为什么做 `dao`
 
-1. **终端 CLI 智能体太脆弱**：需要人实时盯着，合上笔记本即中断，缺乏后台队列、长期记忆与可审计的副作用门禁。
-2. **多会话 / 多 Bot 平台太重**：大量项目文件夹、多 Bot 交接与多端重壳带来极高的心智与维护成本，且容易在安全边界上妥协。
-3. **云端个人智能体不可私有化**：单 Bot + 单连续时间线 + 后台隔离执行 + Sentinel 审批卡已被验证是极简高信任范式，但闭源方案强绑定公有云。
+1. **终端 CLI 智能体太脆弱**：需要人实时盯着，合上笔记本即中断，缺乏后台队列、长期记忆、主动通知与可审计的副作用门禁。
+2. **多会话 / 多 Bot 平台太重**：大量项目文件夹、多 Bot 交接与重壳管理后台带来极高的心智与维护成本。
+3. **云端个人智能体不可私有化**：单 Bot + 单连续时间线 + 后台隔离执行 + 审批卡已被验证是极简高信任范式，但闭源方案强绑定公有云。
 
-`dao` 的目标很明确：**用极简的单会话交互范式，承载完整的长周期自主执行能力（多模型、长期记忆、子任务隔离、MCP 连接器、定时巡检、云端浏览器、受控桌面操控）与零信任纵深防御，做一套个人开箱即用、企业可按单元（Single-Cell → Multi-Cell）横向扩展的自部署方案。**
+`dao` 的目标是：**安装足够简单、部署完全自主、运行足够可靠、权限值得信任、交互足够自然**——任何个人或企业都能自部署的 Muse 式个人自主助理。
 
 ---
 
-## 核心能力矩阵（`v0.8.0` 已完整落地）
+## 核心能力矩阵（`v0.9.0` 工程收敛版）
 
 | 版本里程碑 | 核心能力 | 关键安全与工程机制 |
 | --- | --- | --- |
-| **`v0.1.0`** | 单会话内核、零信任私网与云端引导 | SQLite WAL + `user_version` 迁移、游标分页 + `artifacts` 懒加载、增量 SSE（`job.delta` / `Last-Event-ID`）、三权解耦一次性配对码、Desktop 云服务部署引导（阿里云/腾讯云/火山引擎/华为云/Docker + `dao://connect`） |
-| **`v0.2.0`** | 工位全自主 + 外围零信任纵深防御 | 完整 `ls / find / grep / read / write / edit / bash`、`dao-sandbox` 独立容器（零 `/data`、零 API Key）、控制面出境 LLM 代理（`llm-proxy.ts`）、本机内核调用者进程防伪（`localcaller.ts`） |
-| **`v0.3.0`** | 单会话长周期运行底座 | **多模型角色路由与自动降级**（`primary` / `fast` / `vision` + Token 用量统计）、**真长期记忆与 LLM 预压缩刷新**（`memory_search/save/list/forget` + `CompactionDivider`）、**`sub_run` 隔离上下文子任务**（原始产物落 `artifacts`）、**运行中实时插话纠偏**（Live Steering `POST /api/jobs/:id/steer`） |
-| **`v0.4.0`** | 外部连接器、凭证金库与主动巡检 | **标准 MCP Host**（`@modelcontextprotocol/sdk`，Stdio & Streamable HTTP）、内置 **`web_fetch` / `web_search`**、**三级凭证金库**（`auto` / `ask` / `never` + `credential://` 出站边界注入 + **Live Accesses 一键急停**）、**Cron 定时调度 + 确定性 Cheap Gate**（无变化 0 Token 跳过） |
-| **`v0.5.0`** | 云端隔离浏览器（Browser Use） | 独立 `dao-browser` 容器（`Dockerfile.browser` + `compose.browser.yaml`）、纯 Node 24 原生 WebSocket CDP 驱动 + **ARIA 无障碍元素树快照（`@eN`）**、敏感站点（云控制台/银行/支付/登录）强制审批与**每轮结束 / 30m 空闲自动清空 Cookies 与 Storage**、截图归档 `artifacts` 预览 |
-| **`v0.6.0`** | 本机桌面操控（Computer Use） | Desktop 反向控制通道（`DeviceChannel`）+ **`cua-driver` 无障碍树操控**、**Dreamshift 式本地硬开关守卫（Local Guard）**：默认关闭、仅人类在 Desktop 本地确认开启限时租约、**服务端永不可远程静默开启**、`Cmd/Ctrl+Shift+K` 与远端双向一键急停；高敏应用（钥匙串/系统设置/终端）二次审批；预留 `RealtimeStreamDriver` 接口以平滑对接未来 Skydive 类 WebRTC 实时视觉模型 |
-| **`v0.7.0`** | 可接管远程浏览器、隐私盲填与全能开发沙箱 | **Xvfb 有头云端浏览器容器**（SwiftShader WebGL、去 `HeadlessChrome` UA、`--disable-blink-features=AutomationControlled`、默认编排开箱即用）；**Agent 完整 12 项浏览器工具**（含 `press/scroll/wait/tabs` + 自主模式低打断，仅不可逆高危点击审批）；**隐私盲填弹框**（`browser_request_secret_input`，CDP Isolated World 校验权威域名直填、绝不入模入库、自动擦除页面回显、支持一键存金库）；**远程浏览器实时接管**（`browser_request_takeover` + 右上角随时接管，CDP Screencast 实时画面 + 鼠标/滚轮/中文 IME 转发 + 保留登录态 30m 选项）；**持久化开发工位沙箱**（`Dockerfile.sandbox` 开放 `/home/node` 自由装 `npm/pip/venv` 与常用研发工具链，仍保持零 `/data`/零密钥物理隔离）+ `deploy/cloud-init.yaml` 零 SSH 云主机初始化 |
-| **`v0.8.0`** | 克制三栏工作台、对话内嵌浏览器预览卡与独立设置页 | **左侧极窄图标导航栏**（仅保留真实已落地入口：对话 / 远程浏览器 / 长期记忆 / 连接与金库 / 定时巡检 / 批准记录 / 设置）；**对话时间线内嵌浏览器预览卡片**（`job.artifact` 实时推送截图缩略图，点「打开预览」在右侧边栏并排拉起实时远程浏览器）；**右侧可折叠工作抽屉**（默认收起，支持「批准记录 + 生效租约急停」「远程浏览器并排接管（支持一键全屏）」「运行态」三标签切换）；**独立完整设置页**（替代拥挤小弹窗，按常规与权限 / 多模型路由 / 设备与配对 / 浏览器与桌面分栏扩展） |
-
-- ✅ **自动化验证**：**34 项**覆盖存储迁移、配对限流、沙箱隔离、进程防伪、多模型故障转移、预压缩刷新、`sub_run`、实时插话、真实 Stdio MCP Server、三级金库与急停、Cheap Gate、CDP ARIA 浏览器、Isolated World 隐私盲填、实时 Screencast 接管与中文输入、Desktop Local Guard 及 Web 端到端的回归测试全部通过。
+| **`v0.1.0`** | 单会话内核、零信任私网与云端引导 | SQLite WAL + 版本化迁移、游标分页 + `artifacts` 懒加载、增量 SSE、三权解耦一次性配对码、Desktop 云服务引导 |
+| **`v0.2.0`** | 工位全自主 + 外围零信任纵深防御 | 完整工作区工具、`dao-sandbox` 独立容器（零 `/data`、零 API Key）、控制面出境 LLM 代理（`llm-proxy.ts`）、本机内核调用者防伪（`localcaller.ts`） |
+| **`v0.3.0`** | 单会话长周期运行底座 | 多模型角色路由与自动降级、真长期记忆与 LLM 预压缩刷新、`sub_run` 隔离上下文子任务、运行中实时插话纠偏 |
+| **`v0.4.0`** | 外部连接器、凭证金库与主动巡检 | 标准 MCP Host（Stdio & Streamable HTTP）、内置 `web_fetch` / `web_search`、三级凭证金库（`auto`/`ask`/`never` + 一键急停）、Cron + 确定性 Cheap Gate |
+| **`v0.5.0`–`v0.7.0`** | 可接管云端浏览器、隐私盲填与受控桌面操控 | Xvfb 有头浏览器容器、ARIA 树（`@eN`）、CDP Isolated World 隐私盲填、Screencast 实时接管与中文 IME、Desktop 反向通道 + Local Guard（`cua-driver`） |
+| **`v0.8.0`** | 克制三栏工作台与独立设置页 | 极窄图标导航栏、对话内嵌实时浏览器预览卡、可折叠抽屉、独立四栏设置页 |
+| **`v0.9.0`** | **工程稳定性、安全纵深加固与体验收敛** | **本机无沙箱默认 `confirm-writes` + 沙箱健康探测（故障不降级本机）**；**三部署 Profile（`native-local` / `docker-local` / `private-mesh`）+ 统一 `name: dao` Compose 数据卷 + 三网段容器隔离 + POSIX 兼容 `cloud-init.yaml`**；**全连接统一会话撤销（SSE / 浏览器流 / Desktop 通道）**；**Isolated World 失败严格拒绝降级 + 分级登录态清理（普通站点保留登录，银行/云控制台自动清理）+ 接管互斥锁**；**等待态独立超时与 `waitingReason` + SSE `bootId` 重启强同步 + 不可变积压合并**；**自有客户端主动通知（Desktop 系统原生通知 + Web 通知 + 移动端推送令牌接口）**；**SQLite v4（排队模型持久化、私有模型禁止静默外溢至公有云、尝试记录）+ 统一 SSRF DNS/重定向防护 + 按源隔离凭证租约 + 容器默认禁用控制面 Stdio MCP**；**`deliver_file` 统一交付物预览与下载（含 Desktop 安全放行）**；**`doctor / backup / restore / diagnostics` 运维闭环**；**`pi.ts` 模块化拆分与移动端 v1 协议能力发现（`/api/capabilities`）** |
 
 ---
 
-## 快速体验（开发与自部署）
+## 快速体验与自部署
 
-### 前置依赖
-- Node.js `>= 24.12.0`（或 Docker / Docker Compose）
-- DeepSeek API Key（或任意 OpenAI-compatible 端点，配对后亦可直接在 Web 界面热配置多模型）
+所有部署模式均自动内置官方 Pi SDK，无需提前安装独立 Agent CLI，默认配置国内镜像加速（npmmirror / Electron 镜像）。
 
-### 本机开发启动
+### 1. 本机快速体验（适合先试用，默认写前确认）
 ```bash
-cp .env.example .env
-./install.sh server
-# 生成新设备一次性配对码（默认 10 分钟有效，用完即焚）
-node packages/server/main.ts pair
+./install.sh local
 ```
 
-### Docker 三容器完整启动（控制面 + 开发工位沙箱 + Xvfb 云端浏览器）
+### 2. Docker 完整部署（推荐：含独立容器沙箱 + Xvfb 云端浏览器）
 ```bash
-# 默认一键拉起 dao 控制面 + dao-sandbox 持久化开发沙箱 + dao-browser (Xvfb 有头浏览器)
 ./install.sh docker
-
 # 新购 Ubuntu 24.04 云主机零 SSH 初始化：直接将 deploy/cloud-init.yaml 贴入云厂商 User Data
 ```
 
-### 自建 Headscale 零信任私网部署
+### 3. 自建 Headscale 零信任私网部署（与 Docker 单机版共享同一套业务数据卷）
 ```bash
 # 公网 443 自动签发证书模式
-./deploy/mesh/mesh.sh up mesh.example.com
+./install.sh mesh mesh.example.com
 
 # 国内云主机无 443 / 前置 Nginx·Caddy 反代模式
 DAO_MESH_TLS=proxy ./deploy/mesh/mesh.sh up mesh.example.com
@@ -69,7 +59,28 @@ DAO_MESH_TLS=proxy ./deploy/mesh/mesh.sh up mesh.example.com
 ./deploy/mesh/mesh.sh pair
 ```
 
-### 运行检查与测试
+### 4. 日常运维、在线备份与故障诊断
+```bash
+./install.sh status               # 查看运行状态
+./install.sh doctor               # 检查 SQLite / 沙箱 / 浏览器 / 模型 / 磁盘
+./install.sh backup               # SQLite VACUUM INTO 在线一致性备份（含工作区与记忆）
+./install.sh restore <备份.tar.gz> # 校验完整性并恢复（自动保留原数据以支持回滚）
+./install.sh update               # 自动备份并零丢失升级
+./install.sh pair [设备名]         # 签发新设备连接串
+```
+
+---
+
+## 安全边界诚实说明
+
+- **具备操作系统/容器级真实隔离**：Docker / Private Mesh 模式下，控制面（`dao`）、执行沙箱（`sandbox`）、云端浏览器（`browser`）运行在独立容器与分离网络中；`sandbox` 仅共享 Unix Socket 与 `/workspace`，无 `/data`、无 `dao.db`、无真实模型密钥，且无网络路由通向 `dao:5370` 或 `browser:9222`。
+- **依赖应用层策略与人工确认**：`native-local`（本机无容器沙箱）模式默认启用 `confirm-writes` 逐次确认，并结合本机内核调用者识别与高危命令拦截，但不等同于 OS 级强沙箱；生产或高自主场景请使用 Docker 独立沙箱模式。
+- **平台验证范围**：Server / Web / macOS Desktop 及 `cua-driver` CLI 已在 macOS 环境完成验证；Windows / Linux 桌面客户端的本机驱动权限尚未真机验收，详见 `docs/04-mobile-protocol-and-v09-architecture.md`。
+
+---
+
+## 检查与测试
+
 ```bash
 npm run check
 npm test
@@ -82,7 +93,8 @@ npm test
 - [01 — 竞品与标杆工程深度调研](docs/01-landscape-and-benchmark-research.md)
 - [02 — Dao 架构、执行器、私网与零信任安全设计方案](docs/02-architecture-and-security-design.md)
 - [03 — Dao 技术选型、工程清单与分阶段路线图](docs/03-tech-stack-and-phased-roadmap.md)
-- [architecture-diagram.html](docs/architecture-diagram.html) — 单文件可交互式 `v0.6.0` 架构设计图（浏览器打开即可查看分层拓扑、安全边界与 6 条核心链路动态演练）
+- [04 — v0.9 移动端协议 v1、长任务跨重启恢复与私网演进评估](docs/04-mobile-protocol-and-v09-architecture.md)
+- [architecture-diagram.html](docs/architecture-diagram.html) — 单文件可交互式架构设计图
 
 ---
 
