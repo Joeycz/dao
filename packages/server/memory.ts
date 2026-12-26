@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { CompactionRecord, MemoryCategory, MemoryItem, ProviderApi } from '../shared/protocol.ts'
 import { recordAudit } from './db.ts'
+import { resolveProviderEndpointUrl } from './provider.ts'
 
 const MAX_CORE_MEMORY_BYTES = 4096
 
@@ -86,6 +87,29 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     db.prepare('INSERT INTO memory_fts (slug, content) VALUES (?, ?)').run(slug, content)
   }
 
+  function rebuildCoreMemory() {
+    const rows = db.prepare(`
+      SELECT slug, category, content
+      FROM memory_entries
+      WHERE deleted_at IS NULL AND category IN ('user', 'decision', 'project', 'archive')
+      ORDER BY updated_at ASC
+    `).all() as Array<{ slug: string; category: MemoryCategory; content: string }>
+    const blocks = rows
+      .map(r => {
+        const clean = scrubSecrets(r.content, getExtraSecrets()).trim()
+        if (!clean) return ''
+        if (r.category === 'archive') return clean
+        return `- [${r.category}] (${r.slug}) ${clean.replace(/\s+/g, ' ').slice(0, 220)}`
+      })
+      .filter(Boolean)
+    if (blocks.length === 0) {
+      writeFileSync(corePath, '', { mode: 0o600 })
+      return
+    }
+    const bounded = truncateUtf8(blocks.join('\n'), MAX_CORE_MEMORY_BYTES)
+    writeFileSync(corePath, bounded + '\n', { mode: 0o600 })
+  }
+
   function loadCoreMemory(): string {
     if (!existsSync(corePath)) return ''
     return truncateUtf8(readFileSync(corePath, 'utf8').trim(), MAX_CORE_MEMORY_BYTES)
@@ -94,11 +118,8 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
   function appendCoreMemory(entry: string, slug = 'core', category: MemoryCategory = 'archive') {
     const safe = scrubSecrets(entry, getExtraSecrets()).trim()
     if (!safe) return
-    const existing = loadCoreMemory()
-    const combined = existing ? `${existing}\n${safe}` : safe
-    const bounded = truncateUtf8(combined, MAX_CORE_MEMORY_BYTES)
-    writeFileSync(corePath, bounded + '\n', { mode: 0o600 })
     indexEntry(slug, safe, category)
+    rebuildCoreMemory()
   }
 
   function saveMemory(input: { slug: string; content: string; category?: MemoryCategory }): MemoryItem {
@@ -110,8 +131,8 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     const md = `---\nslug: ${slug}\ncategory: ${category}\nupdated: ${new Date().toISOString()}\n---\n\n${safe}\n`
     writeFileSync(filePath, md, { mode: 0o600 })
     indexEntry(slug, safe, category)
-    if (category === 'user' || category === 'decision' || category === 'project') {
-      appendCoreMemory(`- [${category}] (${slug}) ${safe.replace(/\s+/g, ' ').slice(0, 220)}`, slug, category)
+    if (category === 'user' || category === 'decision' || category === 'project' || category === 'archive') {
+      rebuildCoreMemory()
     }
     recordAudit(db, 'memory', 'memory.saved', { slug, category, bytes: Buffer.byteLength(safe, 'utf8') })
     return { slug, category, content: safe, updatedAt: Date.now() }
@@ -127,6 +148,8 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
       renameSync(filePath, join(trashDir, `${slug}-${now}.md`))
     }
     if (res.changes > 0) {
+      // Rebuild MEMORY.md from active entries so forgotten facts & archives NEVER leak back into prompts!
+      rebuildCoreMemory()
       recordAudit(db, 'memory', 'memory.forgotten', { slug })
       return true
     }
@@ -196,12 +219,11 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
   }
 
   async function summarizeWithFastLlm(transcript: string, target: CompactionLlmTarget): Promise<string | null> {
-    const base = target.baseUrl.replace(/\/+$/, '')
     const systemPrompt = '你是记忆压缩助手。请将对话记录提炼为简洁的中文要点（不超过 300 字），按「用户偏好 / 关键进展与文件 / 待办与决策」分条输出；绝不要包含任何密钥、Token 或密码。'
     const userContent = scrubSecrets(transcript, getExtraSecrets()).slice(0, 6000)
     try {
       if (target.api === 'anthropic-messages') {
-        const url = base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`
+        const url = resolveProviderEndpointUrl(target.baseUrl, '/v1/messages')
         const res = await fetch(url, {
           method: 'POST',
           headers: {
@@ -216,8 +238,13 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
             system: systemPrompt,
             messages: [{ role: 'user', content: userContent }],
           }),
-          signal: AbortSignal.timeout(12_000),
+          redirect: 'manual',
+          signal: AbortSignal.timeout(8_000),
         })
+        if (res.status >= 300 && res.status < 400) {
+          res.body?.cancel().catch(() => {})
+          return null
+        }
         if (!res.ok) return null
         const json = await res.json() as { content?: Array<{ type?: string; text?: string }> }
         const text = (json.content ?? [])
@@ -228,7 +255,7 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
         return text ? scrubSecrets(text, getExtraSecrets()) : null
       }
 
-      const url = base.endsWith('/v1') ? `${base}/chat/completions` : `${base}/v1/chat/completions`
+      const url = resolveProviderEndpointUrl(target.baseUrl, '/v1/chat/completions')
       const res = await fetch(url, {
         method: 'POST',
         headers: {
@@ -244,8 +271,13 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
             { role: 'user', content: userContent },
           ],
         }),
-        signal: AbortSignal.timeout(12_000),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(8_000),
       })
+      if (res.status >= 300 && res.status < 400) {
+        res.body?.cancel().catch(() => {})
+        return null
+      }
       if (!res.ok) return null
       const json = await res.json() as { choices?: Array<{ message?: { content?: string } }> }
       const text = json.choices?.[0]?.message?.content?.trim()
@@ -278,7 +310,9 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     const archivePath = mainSessionPath.replace(/main\.jsonl$/, archiveFile)
     renameSync(mainSessionPath, archivePath)
 
-    const seqRow = db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM jobs').get() as { max_seq: number }
+    const seqRow = db.prepare(
+      "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM jobs WHERE status IN ('completed', 'failed', 'cancelled')",
+    ).get() as { max_seq: number }
     const afterJobSeq = options.afterJobSeq ?? Number(seqRow.max_seq)
     const inserted = db.prepare(
       'INSERT INTO compactions (after_job_seq, summary, archive_file, created_at) VALUES (?, ?, ?, ?)',

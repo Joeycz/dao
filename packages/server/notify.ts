@@ -137,8 +137,8 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
       dispatch({
         dedupeKey: `schedule:${info.scheduleId}:${info.jobId}`,
         category: 'schedule.triggered',
-        title: `定时任务已触发 · ${info.name}`,
-        body: '已自动开始执行，请留意后续结果',
+        title: 'Dao 定时任务已触发',
+        body: '后台定时任务已开始执行，请打开 Dao 查看进展',
         jobId: info.jobId,
         requiresAction: false,
       })
@@ -153,10 +153,10 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
       dispatch({
         dedupeKey: `schedule:failed:${info.scheduleId}:${info.jobId || info.consecutiveFailures}`,
         category: 'schedule.failed',
-        title: info.autoPaused ? `定时任务已自动暂停 · ${info.name}` : `定时任务执行失败 · ${info.name}`,
+        title: info.autoPaused ? 'Dao 定时任务已自动暂停' : 'Dao 定时任务执行失败',
         body: info.autoPaused
-          ? `已连续失败 ${info.consecutiveFailures} 次，为避免无效重试已自动暂停，请打开定时任务列表检查后重新开启`
-          : '本次定时执行失败，请打开 Dao 查看失败原因（如登录状态过期或网络异常）',
+          ? `任务已连续失败 ${info.consecutiveFailures} 次并自动暂停，请打开「定时任务」检查后重新开启`
+          : '本次定时执行失败，请打开 Dao 查看失败原因（如登录态过期或网络异常）',
         jobId: info.jobId ?? null,
         requiresAction: true,
       })
@@ -170,7 +170,7 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
       dispatch({
         dedupeKey: `schedule:missed:${info.scheduleId}:${info.scheduledFor}`,
         category: 'schedule.missed',
-        title: `定时任务已跳过过期计划 · ${info.name}`,
+        title: 'Dao 定时任务已跳过过期计划',
         body: '服务恢复时已超过计划窗口，已自动顺延至下一次计划时间',
         jobId: null,
         requiresAction: false,

@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { InMemoryCredentialStore } from '@earendil-works/pi-ai'
 import {
@@ -180,6 +180,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     jobId: string
     mode: ExecutionMode
     parentCandidate: ResolvedProvider
+    timeZone?: string
     hooks: ExecutorHooks
     onSideEffect: () => void
   }): ToolDefinition {
@@ -213,7 +214,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         })
         let outputText = ''
         try {
-          const activeTz = config.getTimeZone?.() ?? undefined
+          const activeTz = options.timeZone ?? config.getTimeZone?.() ?? undefined
           const subTools: ToolDefinition[] = [
             ...createWorkspaceTools({
               root: options.workspaceRoot,
@@ -302,13 +303,27 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     const workspaceRoot = resolve(config.dataDir, 'workspace')
     const main = join(dir, 'main.jsonl')
     const pending = join(dir, 'pending.jsonl')
+    const localityMarker = join(dir, 'main.locality')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
 
-    // Pre-compaction flush: inherit parent candidate's private locality boundary so private transcripts
+    const sessionLocality = existsSync(localityMarker) ? readFileSync(localityMarker, 'utf8').trim() : 'external'
+    let isolatedPrivateHistory = false
+    if (sessionLocality === 'private' && candidate.locality === 'external') {
+      // Cross-turn private boundary protection: never replay private session transcripts to an external public provider.
+      if (existsSync(main)) {
+        renameSync(main, join(dir, `archive-private-${Date.now()}.jsonl`))
+      }
+      rmSync(localityMarker, { force: true })
+      isolatedPrivateHistory = true
+      logError({ event: 'private_session_isolated', jobId: input.jobId, toProvider: candidate.id, toModel: candidate.model })
+    }
+
+    // Pre-compaction flush: inherit both active session and candidate private locality boundaries so private transcripts
     // NEVER leak to an external public fast model!
-    if (config.memory) {
-      const restrictToPrivate = candidate.locality === 'private'
-      const fastTarget = resolveCandidates('fast', undefined, { restrictToPrivate })[0] ?? candidate
+    if (config.memory && existsSync(main)) {
+      const restrictToPrivate = candidate.locality === 'private' || sessionLocality === 'private'
+      const fastTarget = resolveCandidates('fast', undefined, { restrictToPrivate })[0]
+        ?? (restrictToPrivate && candidate.locality !== 'private' ? undefined : candidate)
       const compactLease = fastTarget && config.llmProxy
         ? await config.llmProxy.issueLease({ baseUrl: fastTarget.baseUrl, apiKey: fastTarget.apiKey, api: fastTarget.api })
         : null
@@ -343,7 +358,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       rmSync(pending, { force: true })
       if (existsSync(main)) copyFileSync(main, pending)
       const getSecrets = () => collectSecrets([candidate.apiKey])
-      const activeTz = config.getTimeZone?.() ?? undefined
+      const activeTz = input.timeZone ?? config.getTimeZone?.() ?? undefined
       const customTools: ToolDefinition[] = [
         ...createWorkspaceTools({
           root: workspaceRoot,
@@ -358,7 +373,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           onSideEffect,
         }),
         ...(config.memory ? createMemoryTools(config.memory, hooks, false, onSideEffect) : []),
-        createSubRunTool({ workspaceRoot, sessionsDir: dir, jobId: input.jobId, mode, parentCandidate: candidate, hooks, onSideEffect }),
+        createSubRunTool({ workspaceRoot, sessionsDir: dir, jobId: input.jobId, mode, parentCandidate: candidate, timeZone: activeTz, hooks, onSideEffect }),
       ]
       if (config.extraTools) {
         const extras = await config.extraTools({
@@ -374,7 +389,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       const tools = customTools.map(tool => tool.name)
       const hasBrowser = tools.includes('browser_open')
       const hasScheduler = tools.includes('schedule_upsert')
-      const appendPrompt = config.memory?.buildPromptAppendix() ?? []
+      const appendPrompt = isolatedPrivateHistory ? [] : (config.memory?.buildPromptAppendix() ?? [])
 
       const { session } = await createAgentSession({
         cwd: WORKSPACE_CWD,
@@ -479,13 +494,6 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         await session.prompt(input.prompt, { expandPromptTemplates: false })
         signal.throwIfAborted()
 
-        // If the final assistant turn produced no visible text after folding earlier narration (e.g. ended right
-        // after a trailing tool call), restore the last substantive text so the reply bubble is never blank.
-        if (!textInCurrentMsg.trim() && lastPromotedText) {
-          onTextEmitted()
-          hooks.onText(lastPromotedText)
-        }
-
         const newMessages = session.state.messages.slice(beforeMsgCount)
         let inputTokens = 0
         let outputTokens = 0
@@ -498,6 +506,17 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         const last = session.state.messages.findLast(message => message.role === 'assistant')
         if (last?.stopReason !== 'stop') throw new Error(last?.errorMessage || '模型未正常结束回复')
 
+        // Only synthesize fallback visible text AFTER confirming stopReason === 'stop',
+        // covering both trailing-tool-call narration and pure-thinking / silent tool completion.
+        if (!textInCurrentMsg.trim()) {
+          const fallbackText = lastPromotedText
+            || (toolSummaries.size > 0
+              ? `已完成 ${toolSummaries.size} 项操作（可展开上方思考过程查看执行详情）。`
+              : '已完成处理（可展开上方思考过程查看详情）。')
+          onTextEmitted()
+          hooks.onText(fallbackText)
+        }
+
         hooks.onUsage?.({
           providerId: candidate.id,
           model: candidate.model,
@@ -506,6 +525,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           durationMs: Math.max(0, Date.now() - turnStartedAt),
         })
         renameSync(pending, main)
+        if (candidate.locality === 'private') {
+          writeFileSync(localityMarker, 'private\n', { mode: 0o600 })
+        }
         config.memory?.clearPendingCheckpoints()
         return { inputTokens, outputTokens }
       } finally {

@@ -16,7 +16,7 @@ import { createProviderStore } from '../packages/server/provider.ts'
 
 test('Anthropic Messages API: provider probe, llmProxy x-api-key injection, Pi SDK streaming, and memory compaction', async () => {
   const realKey = 'sk-ant-real-secret-987654321'
-  const seenRequests: Array<{ method: string; url: string; xApiKey: string; auth: string; version: string }> = []
+  const seenRequests: Array<{ method: string; url: string; xApiKey: string; auth: string; version: string; body: string }> = []
 
   const upstream = createServer(async (req, res) => {
     let body = ''
@@ -28,6 +28,7 @@ test('Anthropic Messages API: provider probe, llmProxy x-api-key injection, Pi S
       xApiKey: String(req.headers['x-api-key'] || ''),
       auth: String(req.headers.authorization || ''),
       version: String(req.headers['anthropic-version'] || ''),
+      body,
     })
 
     if (pathname === '/v1/models') {
@@ -146,7 +147,7 @@ test('Anthropic Messages API: provider probe, llmProxy x-api-key injection, Pi S
     const memory = createMemoryStore(db, home, () => [realKey])
     mkdirSync(join(home, 'workspace'), { recursive: true })
     mkdirSync(join(home, 'sessions'), { recursive: true })
-    writeFileSync(join(home, 'sessions', 'main.jsonl'), `${JSON.stringify({ message: { role: 'user', content: 'old context line' } })}\n`)
+    writeFileSync(join(home, 'sessions', 'main.jsonl'), `${JSON.stringify({ type: 'message', message: { role: 'user', content: 'old context line from prior turn' } })}\n`)
 
     const adapter = createPiAdapter({
       dataDir: home,
@@ -182,6 +183,10 @@ test('Anthropic Messages API: provider probe, llmProxy x-api-key injection, Pi S
 
     const msgCalls = seenRequests.filter(r => r.url === '/v1/messages')
     assert.ok(msgCalls.length >= 2, 'expected both compaction and Pi streaming POST /v1/messages calls')
+    assert.ok(
+      msgCalls.some(c => c.body.includes('old context line from prior turn')),
+      'compaction prompt must include real archived message text rather than fallback placeholder',
+    )
     for (const c of msgCalls) {
       assert.equal(c.xApiKey, realKey, 'llmProxy must inject real x-api-key')
       assert.equal(c.auth, '', 'Anthropic requests must not send Bearer auth header')

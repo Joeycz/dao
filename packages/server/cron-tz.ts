@@ -38,13 +38,15 @@ function getFormatter(tz: string): Intl.DateTimeFormat {
   return fmt
 }
 
-/** Validates an IANA timezone name via Intl and returns its canonical form, or null if invalid. */
+/** Validates an IANA timezone name via Intl and ensures POSIX env.TZ compatibility (rejects raw numeric offsets like "+05:30"). */
 export function zoneOrNull(tz: unknown): string | null {
   if (typeof tz !== 'string') return null
   const trimmed = tz.trim()
-  if (!trimmed || trimmed.length > 64) return null
+  if (!trimmed || trimmed.length > 64 || !ZONE_NAME_RE.test(trimmed)) return null
   try {
-    return new Intl.DateTimeFormat('en-US', { timeZone: trimmed }).resolvedOptions().timeZone
+    const resolved = new Intl.DateTimeFormat('en-US', { timeZone: trimmed }).resolvedOptions().timeZone
+    if (!resolved || !ZONE_NAME_RE.test(resolved)) return null
+    return resolved
   } catch {
     return null
   }
@@ -265,21 +267,76 @@ export function previewNextCronRuns(expr: string, count = 3, fromMs = Date.now()
   return out
 }
 
-/** Checks if the minimum interval between the next two runs is shorter than `minGapMs` (guard against runaway agent crons). */
+/**
+ * Computes the true shortest interval (ms) between consecutive firings of a cron expression.
+ * Inspects both the intra-hour/adjacent-hour minute set directly and up to 64 upcoming wall-clock runs
+ * so asymmetric expressions like "0,10,20,21 * * * *" (1-min gap) are deterministically caught.
+ */
 export function shortestCronGapMs(expr: string, tz?: string | null, fromMs = Date.now()): number | null {
-  const runs = previewNextCronRuns(expr, 3, fromMs, tz)
-  if (runs.length < 2) return null
+  const parsed = parseCronExpression(expr)
   let minGap = Number.POSITIVE_INFINITY
-  for (let i = 1; i < runs.length; i++) {
-    minGap = Math.min(minGap, runs[i]! - runs[i - 1]!)
+
+  const sortedMins = Array.from(parsed.minutes).sort((a, b) => a - b)
+  if (sortedMins.length >= 2) {
+    for (let i = 1; i < sortedMins.length; i++) {
+      minGap = Math.min(minGap, (sortedMins[i]! - sortedMins[i - 1]!) * MINUTE_MS)
+    }
+  }
+  // Check hour-boundary wrap when consecutive hours (including 23 -> 0) are enabled.
+  if (sortedMins.length >= 1 && parsed.hours.size >= 2) {
+    const sortedHours = Array.from(parsed.hours).sort((a, b) => a - b)
+    const hasAdjacentHour = sortedHours.some((h, idx) => {
+      const next = sortedHours[(idx + 1) % sortedHours.length]!
+      return (h + 1) % 24 === next
+    })
+    if (hasAdjacentHour) {
+      const wrapMinGap = (60 - sortedMins[sortedMins.length - 1]!) + sortedMins[0]!
+      minGap = Math.min(minGap, wrapMinGap * MINUTE_MS)
+    }
+  }
+
+  let cursor = fromMs
+  let prev: number | null = null
+  for (let i = 0; i < 64; i++) {
+    const next = computeNextCron(expr, cursor, tz)
+    if (next === null) break
+    if (prev !== null) minGap = Math.min(minGap, next - prev)
+    prev = next
+    cursor = next
   }
   return Number.isFinite(minGap) ? minGap : null
+}
+
+function validateCalendarParts(y: number, mo: number, d: number, h: number, mi: number, s: number, raw: string) {
+  if (
+    !Number.isInteger(y) || y < 1970 || y > 2200
+    || !Number.isInteger(mo) || mo < 1 || mo > 12
+    || !Number.isInteger(d) || d < 1 || d > 31
+    || !Number.isInteger(h) || h < 0 || h > 23
+    || !Number.isInteger(mi) || mi < 0 || mi > 59
+    || !Number.isInteger(s) || s < 0 || s > 59
+  ) {
+    throw new Error(`无效的日期或时间：${raw}`)
+  }
+  const check = new Date(Date.UTC(y, mo - 1, d, h, mi, s))
+  if (
+    check.getUTCFullYear() !== y
+    || check.getUTCMonth() !== mo - 1
+    || check.getUTCDate() !== d
+    || check.getUTCHours() !== h
+    || check.getUTCMinutes() !== mi
+    || check.getUTCSeconds() !== s
+  ) {
+    throw new Error(`不存在的日历日期：${raw}`)
+  }
+  return check.getTime()
 }
 
 /**
  * Parses a one-shot target time into a UTC timestamp (ms):
  * - Explicit ISO timestamp with offset or Z (e.g. "2026-12-26T20:30:00+08:00")
  * - Local wall-clock string without offset (e.g. "2026-12-26 20:30" or "2026-12-26T20:30") interpreted in `tz`!
+ * Strictly rejects non-existent calendar dates such as "2027-02-29 09:00".
  */
 export function parseOneShotTime(input: string | number, tz?: string | null): number {
   if (typeof input === 'number') {
@@ -289,8 +346,11 @@ export function parseOneShotTime(input: string | number, tz?: string | null): nu
   const trimmed = input.trim()
   if (!trimmed) throw new Error('执行时间不能为空')
 
-  // If explicit timezone offset / Z is provided, trust standard Date.parse directly.
-  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+  // If explicit timezone offset / Z is provided, validate calendar date first so JS Date.parse cannot roll Feb 29 -> Mar 1.
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i)
+  if (isoMatch) {
+    const [, y, mo, d, h, mi, s] = isoMatch
+    validateCalendarParts(Number(y), Number(mo), Number(d), Number(h), Number(mi), Number(s ?? '0'), trimmed)
     const parsed = Date.parse(trimmed)
     if (!Number.isFinite(parsed)) throw new Error(`无效的时间格式：${trimmed}`)
     return parsed
@@ -302,7 +362,7 @@ export function parseOneShotTime(input: string | number, tz?: string | null): nu
     throw new Error(`无法解析时间：${trimmed}（请使用 YYYY-MM-DD HH:mm 或完整 ISO 时间）`)
   }
   const [, y, mo, d, h, mi, s] = m
-  const wall = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s ?? '0'))
+  const wall = validateCalendarParts(Number(y), Number(mo), Number(d), Number(h), Number(mi), Number(s ?? '0'), trimmed)
   const zone = zoneOrNull(tz) ?? undefined
   const instant = instantOf(wall, Number.NEGATIVE_INFINITY, zone)
   if (instant === null) throw new Error(`无效的本地时间：${trimmed}`)

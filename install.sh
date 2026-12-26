@@ -66,20 +66,7 @@ preflight_host() {
 }
 
 migrate_browser_profile_uid() {
-  # Upgrading from legacy 3-container (dao-browser UID 10001) to 2-container workstation (node UID 1000):
-  # stop legacy browser container and migrate dao_browser-profile ownership without losing logins.
-  if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq 'dao-browser-1'; then
-    info '检测到旧版独立 browser 容器，正在平滑迁移登录态至统一工作站容器...'
-    docker rm -f dao-browser-1 >/dev/null 2>&1 || true
-  fi
-  if docker volume inspect dao_browser-profile >/dev/null 2>&1; then
-    local uid
-    uid=$(docker run --rm -v dao_browser-profile:/profile:ro "${DAO_NODE_IMAGE:-node:24-bookworm-slim}" stat -c '%u' /profile 2>/dev/null || echo 1000)
-    if [[ "$uid" != "1000" ]]; then
-      info '正在将浏览器配置卷权限迁移至工作站用户（保留全部已登录会话）...'
-      docker run --rm -v dao_browser-profile:/profile "${DAO_NODE_IMAGE:-node:24-bookworm-slim}" chown -R 1000:1000 /profile
-    fi
-  fi
+  bash "$REPO_ROOT/deploy/migrate-browser-profile.sh"
 }
 
 check_port_free() {
@@ -180,7 +167,8 @@ case "$cmd" in
     ;;
   start)
     check_docker
-    dc up -d --wait
+    migrate_browser_profile_uid
+    dc up -d --wait --remove-orphans
     ;;
   stop)
     check_docker
@@ -242,21 +230,69 @@ case "$cmd" in
       tmp_restore=$(mktemp -d)
       trap 'rm -rf "$tmp_restore"' EXIT
       DAO_HOME="$tmp_restore/restored" node packages/server/main.ts restore "$archive"
+      # Atomic staged swap inside volumes: stage -> chown 1000:1000 -> verify SQLite integrity as node -> swap -> cleanup.
+      # Any failure during staging or swap automatically rolls back the previous live data untouched.
       docker run --rm \
         -v "$tmp_restore/restored:/src:ro" \
         -v dao_data:/dst_data \
         -v dao_workspace:/dst_ws \
-        alpine:3.20 sh -ec '
-          rm -rf /dst_data/dao.db /dst_data/dao.db-wal /dst_data/dao.db-shm /dst_data/memory /dst_data/sessions
-          cp -a /src/dao.db /dst_data/dao.db
-          [ -d /src/memory ] && cp -a /src/memory /dst_data/memory || true
-          [ -d /src/sessions ] && cp -a /src/sessions /dst_data/sessions || true
-          if [ -d /src/workspace ]; then
-            rm -rf /dst_ws/* /dst_ws/.[!.]* 2>/dev/null || true
-            cp -a /src/workspace/. /dst_ws/
-          fi
+        "${DAO_NODE_IMAGE:-node:24-bookworm-slim}" bash -euo pipefail -c '
+          STAMP="$$-$(date +%s)"
+          STAGE_DATA="/dst_data/.restore-stage-$STAMP"
+          OLD_DATA="/dst_data/.pre-restore-$STAMP"
+          STAGE_WS="/dst_ws/.restore-stage-$STAMP"
+          OLD_WS="/dst_ws/.pre-restore-$STAMP"
+          SWAPPED_DATA=0
+          SWAPPED_WS=0
+
+          rollback() {
+            if [ "$SWAPPED_WS" = "1" ] && [ -d "$OLD_WS" ]; then
+              find /dst_ws -mindepth 1 -maxdepth 1 ! -name ".pre-restore-$STAMP" -exec rm -rf {} + || true
+              find "$OLD_WS" -mindepth 1 -maxdepth 1 -exec mv {} /dst_ws/ \; || true
+              rmdir "$OLD_WS" 2>/dev/null || true
+            fi
+            if [ "$SWAPPED_DATA" = "1" ] && [ -d "$OLD_DATA" ]; then
+              rm -rf /dst_data/dao.db /dst_data/dao.db-wal /dst_data/dao.db-shm /dst_data/memory /dst_data/sessions || true
+              find "$OLD_DATA" -mindepth 1 -maxdepth 1 -exec mv {} /dst_data/ \; || true
+              rmdir "$OLD_DATA" 2>/dev/null || true
+            fi
+            rm -rf "$STAGE_DATA" "$STAGE_WS" 2>/dev/null || true
+          }
+          trap rollback ERR
+
+          # 1. Stage restored files strictly (no ignored copy failures)
+          mkdir -p "$STAGE_DATA" "$STAGE_WS"
+          cp -a /src/dao.db "$STAGE_DATA/dao.db"
+          if [ -d /src/memory ]; then cp -a /src/memory "$STAGE_DATA/memory"; fi
+          if [ -d /src/sessions ]; then cp -a /src/sessions "$STAGE_DATA/sessions"; fi
+          if [ -d /src/workspace ]; then cp -a /src/workspace/. "$STAGE_WS/"; fi
+
+          # 2. Align UID/GID with container runtime user (node 1000:1000) and verify DB integrity as node BEFORE touching live data
+          chown -R 1000:1000 "$STAGE_DATA" "$STAGE_WS"
+          su -s /bin/sh node -c "node -e '\''import { DatabaseSync } from \"node:sqlite\"; const d = new DatabaseSync(\"$STAGE_DATA/dao.db\"); const r = d.prepare(\"PRAGMA integrity_check\").get(); d.close(); if (!r || r.integrity_check !== \"ok\") process.exit(1);'\'' && touch \"$STAGE_DATA/.w\" && rm -f \"$STAGE_DATA/.w\" && touch \"$STAGE_WS/.w\" && rm -f \"$STAGE_WS/.w\""
+
+          # 3. Preserve existing live data on the same volume, then atomically swap staged data into place
+          mkdir -p "$OLD_DATA" "$OLD_WS"
+          for item in dao.db dao.db-wal dao.db-shm memory sessions; do
+            if [ -e "/dst_data/$item" ]; then mv "/dst_data/$item" "$OLD_DATA/"; fi
+          done
+          SWAPPED_DATA=1
+          mv "$STAGE_DATA/dao.db" /dst_data/dao.db
+          [ -d "$STAGE_DATA/memory" ] && mv "$STAGE_DATA/memory" /dst_data/memory
+          [ -d "$STAGE_DATA/sessions" ] && mv "$STAGE_DATA/sessions" /dst_data/sessions
+          rmdir "$STAGE_DATA"
+
+          find /dst_ws -mindepth 1 -maxdepth 1 ! -name ".restore-stage-$STAMP" ! -name ".pre-restore-$STAMP" -exec mv {} "$OLD_WS/" \;
+          SWAPPED_WS=1
+          find "$STAGE_WS" -mindepth 1 -maxdepth 1 -exec mv {} /dst_ws/ \;
+          rmdir "$STAGE_WS"
+
+          # 4. Final post-swap read-write check as runtime user, then remove pre-restore backup
+          su -s /bin/sh node -c "node -e '\''import { DatabaseSync } from \"node:sqlite\"; const d = new DatabaseSync(\"/dst_data/dao.db\"); const r = d.prepare(\"PRAGMA integrity_check\").get(); d.close(); if (!r || r.integrity_check !== \"ok\") process.exit(1);'\''"
+          trap - ERR
+          rm -rf "$OLD_DATA" "$OLD_WS"
         '
-      dc up -d --wait
+      dc up -d --wait --remove-orphans
       info 'Docker 数据卷恢复完成（旧设备会话已安全注销，请运行 ./install.sh pair 重新配对设备）。'
     else
       check_node

@@ -51,6 +51,7 @@ interface JobRow {
   requested_provider_id: string | null
   allow_failover: number
   execution_mode: ExecutionMode | null
+  time_zone?: string | null
   created_at: number
   updated_at: number
 }
@@ -128,8 +129,8 @@ export function createTimeline(options: {
   const { db, config, executor, memory, notify, isConfigured, getExecutionMode, onEvent, onJobDone } = options
 
   const insertJob = db.prepare(`
-    INSERT INTO jobs (id, prompt, status, output, error, executor, requested_provider_id, allow_failover, execution_mode, created_at, updated_at)
-    VALUES (?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?)
+    INSERT INTO jobs (id, prompt, status, output, error, executor, requested_provider_id, allow_failover, execution_mode, time_zone, created_at, updated_at)
+    VALUES (?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?)
   `)
   const selectJobById = db.prepare('SELECT * FROM jobs WHERE id = ?')
   const selectNextQueued = db.prepare("SELECT * FROM jobs WHERE status = 'queued' ORDER BY seq LIMIT 1")
@@ -177,6 +178,7 @@ export function createTimeline(options: {
     lastActivityAt: number
     watchdog: NodeJS.Timeout
     steerFn: ((note: string) => Promise<void>) | null
+    flushFinal?: () => void
   } | undefined
   let pumping = false
   let closing = false
@@ -407,11 +409,17 @@ export function createTimeline(options: {
         const job = hydrateJob(row)
         const providerId = row.requested_provider_id ?? undefined
         const allowFailover = row.allow_failover !== 0
+        const jobTimeZone = row.time_zone ?? undefined
         const controller = new AbortController()
         const { signal } = controller
         const checkIntervalMs = Math.min(1000, Math.max(25, Math.floor(config.silenceTimeoutMs / 4)))
 
         let timedOut = false
+        let deltaBuf = ''
+        let thinkingBuf = ''
+        let deltaTimer: NodeJS.Timeout | undefined
+        let lastPersistAt = Date.now()
+
         const state: NonNullable<typeof active> = {
           job,
           emittedOutput: job.output,
@@ -423,6 +431,7 @@ export function createTimeline(options: {
             if (signal.aborted || job.status === 'waiting') return
             if (Date.now() - state.lastActivityAt >= config.silenceTimeoutMs) {
               timedOut = true
+              state.flushFinal?.()
               recordAudit(db, 'system', 'job.silence_timeout', { silenceTimeoutMs: config.silenceTimeoutMs }, { jobId: job.id })
               controller.abort(new Error('silence-timeout'))
               transition(job, 'failed', '任务响应超时（静默看门狗已中止），请检查网络或模型状态后重试。')
@@ -430,28 +439,21 @@ export function createTimeline(options: {
           }, checkIntervalMs),
         }
         state.watchdog.unref?.()
-        active = state
-        transition(job, 'running', null)
 
-        let deltaBuf = ''
-        let thinkingBuf = ''
-        let deltaTimer: NodeJS.Timeout | undefined
-        let lastPersistAt = Date.now()
-
-        const flushDelta = (forcePersist = false) => {
+        const flushDelta = (forcePersist = false, allowWhenAborted = false) => {
           if (deltaTimer) {
             clearTimeout(deltaTimer)
             deltaTimer = undefined
           }
           const now = Date.now()
-          if (thinkingBuf && !signal.aborted) {
+          if (thinkingBuf && (allowWhenAborted || !signal.aborted)) {
             const chunk = thinkingBuf
             thinkingBuf = ''
             state.emittedThinking += chunk
             job.updatedAt = now
             emit({ type: 'job.thinking', data: { jobId: job.id, delta: chunk, updatedAt: now } })
           }
-          if (deltaBuf && !signal.aborted) {
+          if (deltaBuf && (allowWhenAborted || !signal.aborted)) {
             const chunk = deltaBuf
             deltaBuf = ''
             state.emittedOutput += chunk
@@ -463,9 +465,13 @@ export function createTimeline(options: {
             lastPersistAt = now
           }
         }
+        state.flushFinal = () => flushDelta(true, true)
+
+        active = state
+        transition(job, 'running', null)
 
         try {
-          await executor.run({ jobId: job.id, prompt: job.prompt, providerId, allowFailover }, {
+          await executor.run({ jobId: job.id, prompt: job.prompt, providerId, allowFailover, timeZone: jobTimeZone }, {
             signal,
             onActivity() {
               state.lastActivityAt = Date.now()
@@ -695,10 +701,28 @@ export function createTimeline(options: {
     const slice = hasMore ? rows.slice(0, limit) : rows
     slice.reverse()
     const jobs = slice.map(hydrateJob)
+    const nextBefore = hasMore && jobs.length > 0 ? jobs[0]!.seq : null
+
+    // On initial/reconnect page load, always include active running/waiting jobs even if > `limit` newer jobs are queued,
+    // so live SSE deltas and approval cards for the active job are never dropped by the client.
+    if (options.before === undefined) {
+      const presentIds = new Set(jobs.map(j => j.id))
+      const activeRows = db.prepare("SELECT * FROM jobs WHERE status IN ('running', 'waiting') ORDER BY seq ASC").all() as unknown as JobRow[]
+      let merged = false
+      for (const r of activeRows) {
+        if (!presentIds.has(r.id)) {
+          jobs.push(hydrateJob(r))
+          presentIds.add(r.id)
+          merged = true
+        }
+      }
+      if (merged) jobs.sort((a, b) => a.seq - b.seq)
+    }
+
     return {
       jobs,
       hasMore,
-      nextBefore: hasMore && jobs.length > 0 ? jobs[0]!.seq : null,
+      nextBefore,
     }
   }
 
@@ -732,7 +756,7 @@ export function createTimeline(options: {
     }
   }
 
-  function enqueue(id: string, prompt: string, providerId?: string, opts: { allowFailover?: boolean } = {}) {
+  function enqueue(id: string, prompt: string, providerId?: string, opts: { allowFailover?: boolean; timeZone?: string } = {}) {
     const existing = selectJobById.get(id) as unknown as JobRow | undefined
     if (existing) {
       if (existing.prompt !== prompt) throw new RequestError(422, '同一发送标识不能用于不同消息')
@@ -742,7 +766,7 @@ export function createTimeline(options: {
     const now = Date.now()
     const allowFailover = opts.allowFailover === false ? 0 : 1
     const execMode = getExecutionMode ? getExecutionMode() : config.executionMode
-    insertJob.run(id, prompt, 'queued', executor.id, providerId ?? null, allowFailover, execMode, now, now)
+    insertJob.run(id, prompt, 'queued', executor.id, providerId ?? null, allowFailover, execMode, opts.timeZone ?? null, now, now)
     const created = hydrateJob(selectJobById.get(id) as unknown as JobRow)
     emit({ type: 'job.created', data: created })
     start()
@@ -768,6 +792,8 @@ export function createTimeline(options: {
     const row = selectJobById.get(id) as unknown as JobRow | undefined
     if (!row) throw new RequestError(404, '任务不存在')
     if (active?.job.id === id) {
+      // Flush buffered 120ms text/thinking deltas BEFORE aborting so SSE stream matches DB snapshot cleanly.
+      active.flushFinal?.()
       active.controller.abort(new Error('user-cancelled'))
       transition(active.job, 'cancelled', null)
       recordAudit(db, actor, 'job.cancelled', {}, { jobId: id })
@@ -778,6 +804,9 @@ export function createTimeline(options: {
     if (job.status !== 'queued') throw new RequestError(409, '任务已经结束')
     transition(job, 'cancelled', null)
     recordAudit(db, actor, 'job.cancelled', {}, { jobId: id })
+    if (onJobDone) {
+      void Promise.resolve(onJobDone(job)).catch(() => {})
+    }
   }
 
   function decide(approvalId: string, decision: 'allow' | 'deny', actionHash: string, actor = 'owner') {

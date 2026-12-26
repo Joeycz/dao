@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -96,7 +96,9 @@ async function startUploadMockCdpServer() {
         } else if (msg.method === 'Runtime.callFunctionOn') {
           const fn = String(params.functionDeclaration || '')
           if (fn.includes('accept=')) {
-            result = { result: { value: 'input[type="file"] accept=image/* multiple' } }
+            result = { result: { value: JSON.stringify({ label: 'input[type="file"] accept=image/*,video/* multiple', multiple: true, accept: 'image/*,video/*', disabled: false }) } }
+          } else if (fn.includes('this.files ? this.files.length')) {
+            result = { result: { value: 2 } }
           } else if (fn.includes('IS_FILE_INPUT')) {
             result = { result: { value: fillReturnsFileInput ? 'IS_FILE_INPUT' : 'OK' } }
           }
@@ -135,8 +137,12 @@ test('browser workstation: auto download path, DOM.setFileInputFiles upload, pat
   const outsideFile = join(dir, 'outside-secret.txt')
   mkdirSync(join(workspaceRoot, 'img'), { recursive: true })
   mkdirSync(join(workspaceRoot, '.ssh'), { recursive: true })
+  mkdirSync(join(workspaceRoot, '.hidden'), { recursive: true })
   writeFileSync(join(workspaceRoot, 'img', 'cover.png'), Buffer.from('fake-png-bytes'))
   writeFileSync(join(workspaceRoot, 'img', 'clip.mp4'), Buffer.from('fake-mp4-bytes'))
+  writeFileSync(join(workspaceRoot, '.hidden', 'secret.png'), Buffer.from('hidden-png'))
+  writeFileSync(join(workspaceRoot, 'img', 'hard-orig.png'), Buffer.from('hard-bytes'))
+  linkSync(join(workspaceRoot, 'img', 'hard-orig.png'), join(workspaceRoot, 'img', 'hard-link.png'))
   writeFileSync(join(workspaceRoot, 'empty.png'), Buffer.alloc(0))
   writeFileSync(join(workspaceRoot, '.env'), 'SECRET=1\n')
   writeFileSync(join(workspaceRoot, 'private.key'), 'PRIVATE KEY\n')
@@ -201,11 +207,14 @@ test('browser workstation: auto download path, DOM.setFileInputFiles upload, pat
     assert.equal(dlCall.params.behavior, 'allow')
     assert.equal(dlCall.params.downloadPath, '/workspace/downloads')
 
-    // Verify DOM.setFileInputFiles received workstation /workspace paths + resolved backendNodeId.
+    // Verify DOM.setFileInputFiles received TOCTOU-staged /workspace/.dao-uploads/... paths + resolved backendNodeId.
     const setFilesCall = mock.calls.find(c => c.method === 'DOM.setFileInputFiles')
     assert.ok(setFilesCall, 'DOM.setFileInputFiles should be invoked')
     assert.equal(setFilesCall.params.backendNodeId, 777)
-    assert.deepEqual(setFilesCall.params.files, ['/workspace/img/cover.png', '/workspace/img/clip.mp4'])
+    const sentFiles = setFilesCall.params.files as string[]
+    assert.equal(sentFiles.length, 2)
+    assert.match(sentFiles[0]!, /^\/workspace\/\.dao-uploads\/[^/]+\/cover\.png$/)
+    assert.match(sentFiles[1]!, /^\/workspace\/\.dao-uploads\/[^/]+\/clip\.mp4$/)
 
     // 2. Download progress events are tracked cleanly.
     mock.emitEvent('Browser.downloadWillBegin', {
@@ -245,6 +254,14 @@ test('browser workstation: auto download path, DOM.setFileInputFiles upload, pat
       () => uploadTool.execute('call-7', { paths: ['empty.png'] } as never, undefined, undefined, undefined as never),
       /文件为空/,
     )
+    await assert.rejects(
+      () => uploadTool.execute('call-7b', { paths: ['.hidden/secret.png'] } as never, undefined, undefined, undefined as never),
+      /非隐藏文件/,
+    )
+    await assert.rejects(
+      () => uploadTool.execute('call-7c', { paths: ['img/hard-link.png'] } as never, undefined, undefined, undefined as never),
+      /硬链接/,
+    )
 
     // 4. browser_fill rejects <input type="file"> and points agent to browser_upload.
     mock.setFillReturnsFileInput(true)
@@ -257,7 +274,7 @@ test('browser workstation: auto download path, DOM.setFileInputFiles upload, pat
     mock.setHasFileInput(false)
     await assert.rejects(
       () => uploadTool.execute('call-9', { paths: ['img/cover.png'] } as never, undefined, undefined, undefined as never),
-      /未找到 <input type="file">/,
+      /未找到.*<input type="file">/,
     )
   } finally {
     await browser.close()

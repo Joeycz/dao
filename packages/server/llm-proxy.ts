@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { Readable } from 'node:stream'
 import type { ProviderApi } from '../shared/protocol.ts'
-import type { ProviderStore } from './provider.ts'
+import { resolveProviderEndpointUrl, type ProviderStore } from './provider.ts'
 
 export interface LlmProxyTarget {
   baseUrl: string
@@ -65,11 +65,7 @@ export function createLlmProxy(provider: ProviderStore): LlmProxy {
       }
 
       const incomingPath = req.url || '/'
-      const base = target.baseUrl.replace(/\/+$/, '')
-      const targetPath = base.endsWith('/v1') && incomingPath.startsWith('/v1/')
-        ? incomingPath.slice(3)
-        : incomingPath
-      const upstreamUrl = `${base}${targetPath}`
+      const upstreamUrl = resolveProviderEndpointUrl(target.baseUrl, incomingPath)
 
       const chunks: Buffer[] = []
       for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
@@ -101,8 +97,18 @@ export function createLlmProxy(provider: ProviderStore): LlmProxy {
           method: req.method || 'POST',
           headers: upstreamHeaders,
           body: req.method === 'GET' || req.method === 'HEAD' ? undefined : bodyBuf,
+          redirect: 'manual',
           signal: controller.signal,
         })
+
+        if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+          upstreamRes.body?.cancel().catch(() => {})
+          res.writeHead(502, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+            error: 'upstream-redirect-blocked',
+            message: '模型上游接口返回重定向，出于凭证安全保护已拒绝跟随重定向',
+          }))
+          return
+        }
 
         const outHeaders: Record<string, string> = {}
         const ct = upstreamRes.headers.get('content-type')

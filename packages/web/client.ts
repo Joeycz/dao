@@ -208,6 +208,13 @@ export function useServer() {
         setState(current => current ? { ...current, jobs: upsertJob(current.jobs, job) } : current)
       })
 
+      let unknownResyncPending = false
+      const triggerUnknownJobResync = () => {
+        if (unknownResyncPending) return
+        unknownResyncPending = true
+        refresh(v => v + 1)
+      }
+
       events.addEventListener('job.delta', event => {
         alive(event)
         const { jobId, delta, updatedAt } = JSON.parse((event as MessageEvent).data) as {
@@ -216,7 +223,10 @@ export function useServer() {
         setState(current => {
           if (!current) return current
           const index = current.jobs.findIndex(item => item.id === jobId)
-          if (index < 0) return current
+          if (index < 0) {
+            triggerUnknownJobResync()
+            return current
+          }
           const target = current.jobs[index]!
           return {
             ...current,
@@ -233,7 +243,10 @@ export function useServer() {
         setState(current => {
           if (!current) return current
           const index = current.jobs.findIndex(item => item.id === jobId)
-          if (index < 0) return current
+          if (index < 0) {
+            triggerUnknownJobResync()
+            return current
+          }
           const target = current.jobs[index]!
           return {
             ...current,
@@ -250,7 +263,10 @@ export function useServer() {
         setState(current => {
           if (!current) return current
           const index = current.jobs.findIndex(item => item.id === jobId)
-          if (index < 0) return current
+          if (index < 0) {
+            triggerUnknownJobResync()
+            return current
+          }
           const target = current.jobs[index]!
           return {
             ...current,

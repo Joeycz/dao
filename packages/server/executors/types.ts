@@ -34,6 +34,7 @@ export interface ExecutorRunInput {
   prompt: string
   providerId?: string
   allowFailover?: boolean
+  timeZone?: string
 }
 
 export interface ExecutorAdapter {

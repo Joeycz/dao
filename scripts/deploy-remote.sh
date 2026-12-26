@@ -2,6 +2,8 @@
 set -euo pipefail
 
 # Sync local Dao source tree to a remote Linux host via rsync and rebuild/restart Docker Compose services.
+# Preserves remote runtime state (.env, deploy/mesh/.env.mesh, .dao, backups) and automatically layers
+# Private Mesh overlays when deploy/mesh/.env.mesh is present on the remote host.
 # Usage:
 #   ./scripts/deploy-remote.sh <ssh-host> [remote-dir]
 # Example:
@@ -18,7 +20,7 @@ fi
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo ">>> [1/3] 同步本地源码到 ${HOST}:${REMOTE_DIR} ..."
+echo ">>> [1/3] 同步本地源码到 ${HOST}:${REMOTE_DIR}（保留远端 .env 与 Mesh 配置）..."
 rsync -az --delete \
   --exclude '.git' \
   --exclude 'node_modules' \
@@ -26,33 +28,37 @@ rsync -az --delete \
   --exclude 'packages/web/dist' \
   --exclude '.dao' \
   --exclude '.env' \
+  --exclude 'deploy/mesh/.env.mesh' \
   --exclude 'backups' \
   --exclude '*.tar.gz' \
   ./ "${HOST}:${REMOTE_DIR}/"
 
-echo ">>> [2/3] 在 ${HOST} 上构建并重启两容器服务（隔离控制面 + 统一工作站）..."
+echo ">>> [2/3] 在 ${HOST} 上构建并重启服务（自动保持 docker-local / private-mesh 模式）..."
 ssh "$HOST" "cd ${REMOTE_DIR} && \
-  D='docker'; DC='docker compose'; \
-  if ! docker info >/dev/null 2>&1; then D='sudo docker'; DC='sudo docker compose'; fi; \
-  ENV_ARGS=''; \
-  if [ -f .env ]; then ENV_ARGS='--env-file .env'; fi; \
-  if \$D ps -a --format '{{.Names}}' | grep -Fxq 'dao-browser-1'; then \
-    echo '>>> 迁移旧版独立 browser 容器登录态至统一工作站容器 ...'; \
-    \$D rm -f dao-browser-1 >/dev/null 2>&1 || true; \
+  DC='docker compose'; \
+  if ! docker info >/dev/null 2>&1; then DC='sudo docker compose'; fi; \
+  COMPOSE_ARGS=('-f' 'compose.yaml'); \
+  if [ -f deploy/mesh/.env.mesh ]; then \
+    MESH_HOST=\$(sed -n 's/^DAO_MESH_HOST=//p' deploy/mesh/.env.mesh); \
+    MESH_TLS=\$(sed -n 's/^DAO_MESH_TLS=//p' deploy/mesh/.env.mesh); \
+    export DAO_MESH_HOST=\"\${MESH_HOST:-mesh.invalid}\"; \
+    COMPOSE_ARGS+=('-f' 'deploy/mesh/compose.yaml'); \
+    if [ \"\${MESH_TLS:-acme}\" = 'proxy' ]; then COMPOSE_ARGS+=('-f' 'deploy/mesh/compose.proxy.yaml'); fi; \
   fi; \
-  if \$D volume inspect dao_browser-profile >/dev/null 2>&1; then \
-    CUR_UID=\$(\$D run --rm -v dao_browser-profile:/profile:ro node:24-bookworm-slim stat -c '%u' /profile 2>/dev/null || echo 1000); \
-    if [ \"\$CUR_UID\" != '1000' ]; then \
-      \$D run --rm -v dao_browser-profile:/profile node:24-bookworm-slim chown -R 1000:1000 /profile; \
-    fi; \
-  fi; \
-  \$DC \$ENV_ARGS up -d --build --wait --remove-orphans && \
-  \$DC \$ENV_ARGS ps"
+  if [ -f .env ]; then COMPOSE_ARGS+=('--env-file' '.env'); fi; \
+  bash deploy/migrate-browser-profile.sh && \
+  \$DC \"\${COMPOSE_ARGS[@]}\" up -d --build --wait --remove-orphans && \
+  \$DC \"\${COMPOSE_ARGS[@]}\" ps"
 
 echo ">>> [3/3] 运行远端容器自检 ..."
 ssh "$HOST" "cd ${REMOTE_DIR} && \
   DC='docker compose'; \
   if ! docker info >/dev/null 2>&1; then DC='sudo docker compose'; fi; \
-  ENV_ARGS=''; \
-  if [ -f .env ]; then ENV_ARGS='--env-file .env'; fi; \
-  \$DC \$ENV_ARGS exec -T dao node packages/server/main.ts doctor || true"
+  COMPOSE_ARGS=('-f' 'compose.yaml'); \
+  if [ -f deploy/mesh/.env.mesh ]; then \
+    MESH_HOST=\$(sed -n 's/^DAO_MESH_HOST=//p' deploy/mesh/.env.mesh); \
+    export DAO_MESH_HOST=\"\${MESH_HOST:-mesh.invalid}\"; \
+    COMPOSE_ARGS+=('-f' 'deploy/mesh/compose.yaml'); \
+  fi; \
+  if [ -f .env ]; then COMPOSE_ARGS+=('--env-file' '.env'); fi; \
+  \$DC \"\${COMPOSE_ARGS[@]}\" exec -T dao node packages/server/main.ts doctor"

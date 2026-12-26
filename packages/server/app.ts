@@ -2,6 +2,7 @@ import { lookup } from 'node:dns/promises'
 import { mkdirSync } from 'node:fs'
 import type { ServerResponse } from 'node:http'
 import { isIP } from 'node:net'
+import { networkInterfaces } from 'node:os'
 import { join, resolve } from 'node:path'
 import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
@@ -24,7 +25,7 @@ import { createMcpHost } from './mcp.ts'
 import { createMemoryStore } from './memory.ts'
 import { createAuditNotificationSink, type NotificationSink } from './notify.ts'
 import { runDiagnostics } from './ops.ts'
-import { createProviderStore } from './provider.ts'
+import { createProviderStore, inferProviderApi, normalizeProviderBaseUrl, resolveProviderEndpointUrl } from './provider.ts'
 import { probeSandboxHealth } from './sandbox-worker.ts'
 import { createScheduleTools } from './schedule-tools.ts'
 import { createScheduler, type Scheduler } from './scheduler.ts'
@@ -36,11 +37,15 @@ const ok = { ok: true }
 const SSE_DRAIN_TIMEOUT_MS = 5_000
 const SSE_HEARTBEAT_MS = 20_000
 
+type QueuedSseItem =
+  | { kind: 'event'; event: NumberedStreamEvent }
+  | { kind: 'raw'; raw: string }
+
 interface StreamClient {
   stream: ServerResponse
   sessionId: string
   expiresAt: number
-  backlog: NumberedStreamEvent[]
+  backlog: QueuedSseItem[]
   draining: boolean
   drainTimer?: NodeJS.Timeout
   heartbeat: NodeJS.Timeout
@@ -95,16 +100,25 @@ const HUMAN_ONLY_POST_PATHS = [
 ]
 
 async function probeProviderConnection(baseUrl: string, apiKey: string, api: 'openai-completions' | 'anthropic-messages' = 'openai-completions') {
-  const probeBase = baseUrl.replace(/\/+$/, '')
-  const probeUrl = probeBase.endsWith('/v1') ? `${probeBase}/models` : `${probeBase}/v1/models`
+  let probeUrl: string
+  try {
+    probeUrl = resolveProviderEndpointUrl(baseUrl, '/v1/models')
+  } catch (err) {
+    throw new RequestError(400, err instanceof Error ? err.message : '模型接口 Base URL 无效')
+  }
   const probeHeaders: Record<string, string> = api === 'anthropic-messages'
     ? { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
     : { Authorization: `Bearer ${apiKey}` }
   try {
     const probe = await fetch(probeUrl, {
       headers: probeHeaders,
+      redirect: 'manual',
       signal: AbortSignal.timeout(8_000),
     })
+    if (probe.status >= 300 && probe.status < 400) {
+      probe.body?.cancel().catch(() => {})
+      throw new RequestError(400, '模型接口返回重定向（HTTP 3xx），出于凭证保护已拒绝跟随重定向，请填写最终直连 Base URL')
+    }
     if (probe.status === 401 || probe.status === 403) {
       throw new RequestError(400, '模型密钥校验失败（401/403），请检查 API Key')
     }
@@ -149,6 +163,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     return await sandboxProbePromise
   }
   const blockedInternalPeers = new Set<string>()
+  const blockedWorkerSubnets: Array<{ net: number; mask: number }> = []
   let browserPeerLastResolveAt = 0
   let browserPeerLastFailedAt = 0
   let browserPeerResolvePromise: Promise<void> | null = null
@@ -156,11 +171,47 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     if (!addr) return ''
     return addr.startsWith('::ffff:') ? addr.slice(7) : addr
   }
-  async function refreshBlockedInternalPeers(): Promise<void> {
+  function ipv4ToInt(ip: string): number | null {
+    if (isIP(ip) !== 4) return null
+    const parts = ip.split('.').map(Number)
+    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null
+    return (((parts[0]! << 24) | (parts[1]! << 16) | (parts[2]! << 8) | parts[3]!) >>> 0)
+  }
+  function recordWorkerSubnetForPeer(peerIp: string) {
+    const peerInt = ipv4ToInt(peerIp)
+    if (peerInt === null) return
+    const ifaces = networkInterfaces()
+    for (const list of Object.values(ifaces)) {
+      for (const info of list ?? []) {
+        if (info.family !== 'IPv4' || info.internal) continue
+        const ifaceInt = ipv4ToInt(info.address)
+        const maskInt = ipv4ToInt(info.netmask)
+        if (ifaceInt === null || maskInt === null) continue
+        const net = (ifaceInt & maskInt) >>> 0
+        if (((peerInt & maskInt) >>> 0) === net) {
+          if (!blockedWorkerSubnets.some(s => s.net === net && s.mask === maskInt)) {
+            blockedWorkerSubnets.push({ net, mask: maskInt })
+          }
+        }
+      }
+    }
+  }
+  function isBlockedInternalPeerIp(remoteIp: string): boolean {
+    if (!remoteIp) return false
+    if (blockedInternalPeers.has(remoteIp)) return true
+    const ipInt = ipv4ToInt(remoteIp)
+    if (ipInt !== null) {
+      for (const sub of blockedWorkerSubnets) {
+        if (((ipInt & sub.mask) >>> 0) === sub.net) return true
+      }
+    }
+    return false
+  }
+  async function refreshBlockedInternalPeers(force = false): Promise<void> {
     if (config.deployProfile !== 'docker-local' || !config.browserWsEndpoint) return
     const now = Date.now()
-    if (browserPeerLastResolveAt > 0 && now - browserPeerLastResolveAt < 30_000) return
-    if (browserPeerLastResolveAt === 0 && now - browserPeerLastFailedAt < 2_000) return
+    if (!force && browserPeerLastResolveAt > 0 && now - browserPeerLastResolveAt < 10_000) return
+    if (!force && browserPeerLastResolveAt === 0 && now - browserPeerLastFailedAt < 1_000) return
     if (!browserPeerResolvePromise) {
       browserPeerResolvePromise = (async () => {
         try {
@@ -172,14 +223,17 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
           if (isIP(host)) {
             blockedInternalPeers.clear()
             blockedInternalPeers.add(host)
+            recordWorkerSubnetForPeer(host)
             browserPeerLastResolveAt = Date.now()
             return
           }
           const resolved = await lookup(host, { all: true })
           blockedInternalPeers.clear()
           for (const r of resolved) {
-            if (r.address && r.address !== '127.0.0.1' && r.address !== '::1') {
-              blockedInternalPeers.add(normalizeRemoteIp(r.address))
+            const norm = normalizeRemoteIp(r.address)
+            if (norm && norm !== '127.0.0.1' && norm !== '::1') {
+              blockedInternalPeers.add(norm)
+              recordWorkerSubnetForPeer(norm)
             }
           }
           if (blockedInternalPeers.size > 0) {
@@ -216,6 +270,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   const browser = createCdpBrowserManager({
     endpoint: config.browserWsEndpoint,
     downloadPath: config.browserDownloadDir ?? (config.browserWsEndpoint ? workspaceDownloadsDir : undefined),
+    hostDownloadDir: workspaceDownloadsDir,
     db,
     sensitiveSites: config.sensitiveSites,
     autoScrubMode: config.browserAutoScrubMode,
@@ -266,7 +321,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   const scheduleToolsFactory = createScheduleTools(() => {
     if (!schedulerRef) throw new Error('调度器尚未初始化')
     return schedulerRef
-  })
+  }, { orgPolicy: config.orgPolicy })
 
   const executor = options.executor ?? createPiAdapter({
     dataDir,
@@ -306,12 +361,53 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     }
   }
 
+  function scheduleDrain(client: StreamClient) {
+    if (client.closed || client.draining) return
+    client.draining = true
+    client.drainTimer = setTimeout(() => closeClient(client), SSE_DRAIN_TIMEOUT_MS)
+    client.drainTimer.unref?.()
+    client.stream.once('drain', () => drainClient(client))
+  }
+
+  function drainClient(client: StreamClient) {
+    if (client.closed) return
+    if (client.drainTimer) {
+      clearTimeout(client.drainTimer)
+      client.drainTimer = undefined
+    }
+    client.draining = false
+    while (client.backlog.length > 0 && !client.closed) {
+      const next = client.backlog.shift()!
+      const wire = next.kind === 'event' ? formatSse(next.event) : next.raw
+      const canContinue = client.stream.write(wire)
+      if (!canContinue) {
+        scheduleDrain(client)
+        return
+      }
+    }
+  }
+
+  function pushRawSse(client: StreamClient, raw: string) {
+    if (client.closed) return
+    if (client.expiresAt <= Date.now()) return closeClient(client)
+    if (client.draining || client.backlog.length > 0 || client.stream.writableNeedDrain) {
+      client.backlog.push({ kind: 'raw', raw })
+      if (client.backlog.length > 200) return closeClient(client)
+      scheduleDrain(client)
+      return
+    }
+    if (!client.stream.write(raw)) {
+      scheduleDrain(client)
+    }
+  }
+
   function pushToClient(client: StreamClient, event: NumberedStreamEvent) {
     if (client.closed) return
     if (client.expiresAt <= Date.now()) return closeClient(client)
 
-    if (client.draining || client.stream.writableNeedDrain) {
-      const prev = client.backlog.at(-1)
+    if (client.draining || client.backlog.length > 0 || client.stream.writableNeedDrain) {
+      const prevItem = client.backlog.at(-1)
+      const prev = prevItem?.kind === 'event' ? prevItem.event : undefined
       if (
         prev
         && (prev.type === 'job.delta' || prev.type === 'job.thinking')
@@ -322,59 +418,25 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         const nextData = event.data as { jobId: string; delta: string; updatedAt: number }
         // Clone rather than mutating prev in place so the shared timeline ring buffer is never corrupted for other clients.
         client.backlog[client.backlog.length - 1] = {
-          id: event.id,
-          type: event.type,
-          data: { jobId: prevData.jobId, delta: prevData.delta + nextData.delta, updatedAt: nextData.updatedAt },
+          kind: 'event',
+          event: {
+            id: event.id,
+            type: event.type,
+            data: { jobId: prevData.jobId, delta: prevData.delta + nextData.delta, updatedAt: nextData.updatedAt },
+          },
         }
       } else {
-        client.backlog.push(event)
+        client.backlog.push({ kind: 'event', event })
         if (client.backlog.length > 200) {
           return closeClient(client)
         }
       }
-      if (!client.draining) {
-        client.draining = true
-        client.drainTimer = setTimeout(() => closeClient(client), SSE_DRAIN_TIMEOUT_MS)
-        client.drainTimer.unref?.()
-        client.stream.once('drain', () => {
-          if (client.closed) return
-          if (client.drainTimer) {
-            clearTimeout(client.drainTimer)
-            client.drainTimer = undefined
-          }
-          client.draining = false
-          while (client.backlog.length && !client.closed) {
-            const next = client.backlog.shift()!
-            const canContinue = client.stream.write(formatSse(next))
-            if (!canContinue) {
-              client.draining = true
-              client.drainTimer = setTimeout(() => closeClient(client), SSE_DRAIN_TIMEOUT_MS)
-              client.drainTimer.unref?.()
-              return
-            }
-          }
-        })
-      }
+      scheduleDrain(client)
       return
     }
 
-    const canContinue = client.stream.write(formatSse(event))
-    if (!canContinue) {
-      client.draining = true
-      client.drainTimer = setTimeout(() => closeClient(client), SSE_DRAIN_TIMEOUT_MS)
-      client.drainTimer.unref?.()
-      client.stream.once('drain', () => {
-        if (client.closed) return
-        if (client.drainTimer) {
-          clearTimeout(client.drainTimer)
-          client.drainTimer = undefined
-        }
-        client.draining = false
-        while (client.backlog.length && !client.closed) {
-          const next = client.backlog.shift()!
-          if (!client.stream.write(formatSse(next))) break
-        }
-      })
+    if (!client.stream.write(formatSse(event))) {
+      scheduleDrain(client)
     }
   }
 
@@ -448,6 +510,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     timeline,
     getSecrets: allSecrets,
     isConfigured: () => provider.get().configured,
+    getExecutionMode: () => provider.get().executionMode,
+    isSandboxHealthy: () => (config.sandboxSocket ? sandboxHealthy : false),
   })
   schedulerRef = scheduler
 
@@ -467,9 +531,9 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     })
     const h = req.headers
     if (config.deployProfile === 'docker-local') {
-      await refreshBlockedInternalPeers()
       const remoteIp = normalizeRemoteIp(req.socket?.remoteAddress)
-      if (remoteIp && blockedInternalPeers.has(remoteIp)) {
+      await refreshBlockedInternalPeers(blockedInternalPeers.size === 0)
+      if (remoteIp && isBlockedInternalPeerIp(remoteIp)) {
         recordAudit(db, 'agent', 'security.internal_peer_blocked', { remoteIp, path: req.url })
         throw new RequestError(403, '禁止内部隔离容器访问控制面接口')
       }
@@ -626,6 +690,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         model: z.string().trim().min(1).max(128),
         api: z.enum(['openai-completions', 'anthropic-messages']).optional(),
         apiKey: z.string().trim().max(512).optional(),
+        locality: z.enum(['private', 'external']).optional(),
         executionMode: z.enum(['autonomous', 'confirm-writes']).optional(),
         testConnection: z.boolean().optional(),
       }).parse(req.body)
@@ -634,21 +699,35 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         throw new RequestError(403, '服务端已锁定模型配置，请联系管理员通过环境变量调整')
       }
 
+      let normalizedUrl: string
+      try {
+        normalizedUrl = normalizeProviderBaseUrl(body.baseUrl)
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : '模型接口 Base URL 无效')
+      }
+
       const currentProv = provider.get()
-      const nextOrigin = new URL(body.baseUrl).origin
-      const prevOrigin = currentProv.configured ? (() => { try { return new URL(currentProv.baseUrl).origin } catch { return '' } })() : ''
+      const boundTargetId = currentProv.id !== 'unconfigured' && currentProv.id !== 'env-default' && currentProv.id !== 'env-locked'
+        ? currentProv.id
+        : undefined
+      const boundRow = boundTargetId ? provider.getById(boundTargetId) : undefined
+      const nextOrigin = new URL(normalizedUrl).origin
+      const prevOrigin = boundRow
+        ? (() => { try { return new URL(boundRow.baseUrl).origin } catch { return '' } })()
+        : (currentProv.configured ? (() => { try { return new URL(currentProv.baseUrl).origin } catch { return '' } })() : '')
       const suppliedKey = body.apiKey?.trim() || ''
-      if (!suppliedKey && currentProv.configured && prevOrigin && nextOrigin !== prevOrigin) {
+      if (!suppliedKey && prevOrigin && nextOrigin !== prevOrigin) {
         throw new RequestError(400, '变更模型服务地址后请重新填写对应服务的 API Key，禁止将旧密钥发送至新域名')
       }
-      const effectiveKey = suppliedKey || currentProv.apiKey
+      const effectiveKey = suppliedKey || boundRow?.apiKey || currentProv.apiKey
       if (!effectiveKey) throw new RequestError(400, '请填写有效的 API Key')
-      const effectiveApi = body.api ?? currentProv.api
-      if (body.testConnection) await probeProviderConnection(body.baseUrl, effectiveKey, effectiveApi)
+      const effectiveApi = body.api
+        ?? (boundRow && boundRow.baseUrl === normalizedUrl ? boundRow.api : inferProviderApi(normalizedUrl))
+      if (body.testConnection) await probeProviderConnection(normalizedUrl, effectiveKey, effectiveApi)
 
       try {
         provider.update(
-          { baseUrl: body.baseUrl, model: body.model, api: body.api, apiKey: body.apiKey, executionMode: body.executionMode },
+          { targetId: boundTargetId, baseUrl: normalizedUrl, model: body.model, api: effectiveApi, apiKey: body.apiKey, locality: body.locality, executionMode: body.executionMode },
           session.deviceName,
         )
       } catch (err) {
@@ -684,8 +763,15 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
 
       if (provider.get().locked) throw new RequestError(403, '服务端已锁定模型配置')
 
-      const existingMatch = body.id ? provider.resolveRole('primary', body.id).find(p => p.id === body.id) : undefined
-      const nextOrigin = new URL(body.baseUrl).origin
+      let normalizedUrl: string
+      try {
+        normalizedUrl = normalizeProviderBaseUrl(body.baseUrl)
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : '模型接口 Base URL 无效')
+      }
+
+      const existingMatch = body.id ? provider.getById(body.id) : undefined
+      const nextOrigin = new URL(normalizedUrl).origin
       const suppliedKey = body.apiKey?.trim() || ''
       if (!suppliedKey) {
         const reuseSource = existingMatch
@@ -696,16 +782,17 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       }
       const effectiveKey = suppliedKey || existingMatch!.apiKey
       if (!effectiveKey) throw new RequestError(400, '请填写有效的 API Key')
-      const effectiveApi = body.api ?? existingMatch?.api ?? 'openai-completions'
-      if (body.testConnection) await probeProviderConnection(body.baseUrl, effectiveKey, effectiveApi)
+      const effectiveApi = body.api
+        ?? (existingMatch && existingMatch.baseUrl === normalizedUrl ? existingMatch.api : inferProviderApi(normalizedUrl))
+      if (body.testConnection) await probeProviderConnection(normalizedUrl, effectiveKey, effectiveApi)
 
       try {
         const saved = provider.upsert({
           id: body.id,
           name: body.name,
-          baseUrl: body.baseUrl,
+          baseUrl: normalizedUrl,
           model: body.model,
-          api: body.api,
+          api: effectiveApi,
           apiKey: body.apiKey,
           roles: body.roles as ProviderRole[] | undefined,
           locality: body.locality,
@@ -894,14 +981,20 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
 
     api.post('/schedules/:id/run', async req => {
       const session = reqSessions.get(req)!
+      const key = req.headers['idempotency-key'] as string
       const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
       const body = z.object({ bypassGate: z.boolean().optional() }).parse(req.body ?? {})
-      try {
-        const outcome = await scheduler.runSchedule(id, session.deviceName, { bypassGate: body.bypassGate })
-        return { ok: true, ...outcome }
-      } catch (err) {
-        throw new RequestError(404, err instanceof Error ? err.message : '定时任务执行失败')
-      }
+      const result = await timeline.runIdempotentAsync(`schedules:run:${id}`, key, { id, ...body }, async () => {
+        try {
+          const outcome = await scheduler.runSchedule(id, session.deviceName, { bypassGate: body.bypassGate })
+          return { ok: true, ...outcome }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '定时任务执行失败'
+          if (msg.includes('不存在')) throw new RequestError(404, msg)
+          throw new RequestError(409, msg)
+        }
+      })
+      return result.body
     })
 
     api.post('/schedules/:id/delete', async req => {
@@ -1319,8 +1412,8 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         heartbeat: setInterval(() => {
           if (client.closed) return
           if (client.expiresAt <= Date.now() || !auth.isSessionActive(client.sessionId)) return closeClient(client)
-          if (!client.draining && !stream.writableNeedDrain) {
-            stream.write('event: ping\ndata: {}\n\n')
+          if (!client.draining && client.backlog.length === 0 && !stream.writableNeedDrain) {
+            pushRawSse(client, 'event: ping\ndata: {}\n\n')
           }
         }, SSE_HEARTBEAT_MS),
       }
@@ -1330,20 +1423,20 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
 
       const currentEventId = timeline.lastEventId()
       if (bootMismatch) {
-        stream.write(`id: ${currentEventId}\nevent: resync\ndata: ${JSON.stringify({ lastEventId: currentEventId, bootId: timeline.bootId })}\n\n`)
+        pushRawSse(client, `id: ${currentEventId}\nevent: resync\ndata: ${JSON.stringify({ lastEventId: currentEventId, bootId: timeline.bootId })}\n\n`)
         return
       }
       if (afterId !== undefined) {
         const missed = timeline.eventsSince(afterId)
         if (missed === null) {
-          stream.write(`id: ${currentEventId}\nevent: resync\ndata: ${JSON.stringify({ lastEventId: currentEventId, bootId: timeline.bootId })}\n\n`)
+          pushRawSse(client, `id: ${currentEventId}\nevent: resync\ndata: ${JSON.stringify({ lastEventId: currentEventId, bootId: timeline.bootId })}\n\n`)
           return
         }
         for (const ev of missed) {
           pushToClient(client, ev)
         }
       }
-      stream.write(`id: ${currentEventId}\nevent: ready\ndata: ${JSON.stringify({ lastEventId: currentEventId, bootId: timeline.bootId })}\n\n`)
+      pushRawSse(client, `id: ${currentEventId}\nevent: ready\ndata: ${JSON.stringify({ lastEventId: currentEventId, bootId: timeline.bootId })}\n\n`)
     })
 
     api.post('/jobs', async req => {

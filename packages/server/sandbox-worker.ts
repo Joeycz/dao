@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs'
-import { createConnection, createServer, type Server } from 'node:net'
+import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { BashOperations } from '@earendil-works/pi-coding-agent'
@@ -266,13 +266,20 @@ export async function startSandboxWorker(options: {
   mkdirSync(dirname(socketPath), { recursive: true, mode: 0o750 })
   if (lstatSync(socketPath, { throwIfNoEntry: false })?.isSocket()) unlinkSync(socketPath)
 
+  const activeConnections = new Map<Socket, AbortController>()
+
   const server = createServer(socket => {
     let raw = ''
     let started = false
     const controller = new AbortController()
+    activeConnections.set(socket, controller)
 
-    socket.on('close', () => controller.abort())
-    socket.on('error', () => controller.abort())
+    const release = () => {
+      controller.abort()
+      activeConnections.delete(socket)
+    }
+    socket.on('close', release)
+    socket.on('error', release)
     socket.on('data', chunk => {
       if (started) return
       raw += chunk.toString('utf8')
@@ -330,7 +337,27 @@ export async function startSandboxWorker(options: {
   return {
     server,
     async close() {
-      await new Promise<void>(resolvePromise => server.close(() => resolvePromise()))
+      for (const [sock, ctrl] of Array.from(activeConnections.entries())) {
+        ctrl.abort(new Error('sandbox-worker-shutdown'))
+        sock.end()
+      }
+      await new Promise<void>(resolvePromise => {
+        let done = false
+        const finish = () => {
+          if (done) return
+          done = true
+          clearTimeout(forceTimer)
+          resolvePromise()
+        }
+        const forceTimer = setTimeout(() => {
+          for (const sock of Array.from(activeConnections.keys())) {
+            try { sock.destroy() } catch { /* ignore */ }
+          }
+          finish()
+        }, 2_000)
+        forceTimer.unref?.()
+        server.close(finish)
+      })
       if (lstatSync(socketPath, { throwIfNoEntry: false })?.isSocket()) unlinkSync(socketPath)
     },
   }

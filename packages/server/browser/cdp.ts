@@ -1,5 +1,7 @@
 import { lookup } from 'node:dns/promises'
+import { existsSync, readdirSync, statSync } from 'node:fs'
 import { isIP } from 'node:net'
+import { basename, extname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { BlindInputField } from '../../shared/protocol.ts'
 import { recordAudit } from '../db.ts'
@@ -51,8 +53,90 @@ export interface BrowserDownloadItem {
   filename: string
   url: string
   savedPath: string
+  verified: boolean
   state: 'inProgress' | 'completed' | 'canceled'
   updatedAt: number
+}
+
+export interface FileInputCandidate {
+  accept: string
+  multiple: boolean
+  disabled?: boolean
+  visible?: boolean
+  parentVisible?: boolean
+}
+
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'avif', 'svg'])
+const VIDEO_EXTS = new Set(['mp4', 'mov', 'webm', 'mkv', 'm4v', 'avi'])
+const AUDIO_EXTS = new Set(['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac'])
+
+function extToMimeCategory(ext: string): { category: 'image' | 'video' | 'audio' | 'other'; mime: string } {
+  if (IMAGE_EXTS.has(ext)) {
+    const sub = ext === 'jpg' ? 'jpeg' : ext === 'svg' ? 'svg+xml' : ext
+    return { category: 'image', mime: `image/${sub}` }
+  }
+  if (VIDEO_EXTS.has(ext)) {
+    const sub = ext === 'mov' ? 'quicktime' : ext === 'mkv' ? 'x-matroska' : ext
+    return { category: 'video', mime: `video/${sub}` }
+  }
+  if (AUDIO_EXTS.has(ext)) {
+    const sub = ext === 'mp3' ? 'mpeg' : ext
+    return { category: 'audio', mime: `audio/${sub}` }
+  }
+  if (ext === 'pdf') return { category: 'other', mime: 'application/pdf' }
+  if (ext === 'zip') return { category: 'other', mime: 'application/zip' }
+  if (ext === 'csv') return { category: 'other', mime: 'text/csv' }
+  if (ext === 'json') return { category: 'other', mime: 'application/json' }
+  return { category: 'other', mime: 'application/octet-stream' }
+}
+
+export function fileMatchesAccept(accept: string, filename: string): boolean {
+  const tokens = accept.split(',').map(t => t.trim().toLowerCase()).filter(Boolean)
+  if (tokens.length === 0) return true
+  const ext = (filename.split('.').pop() || '').toLowerCase()
+  const { category, mime } = extToMimeCategory(ext)
+  for (const tok of tokens) {
+    if (tok === '*/*') return true
+    if (tok.startsWith('.')) {
+      if (tok.slice(1) === ext) return true
+    } else if (tok.endsWith('/*')) {
+      if (tok.slice(0, -2) === category) return true
+    } else if (tok === mime) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Pure file-input matcher used both by tests and (mirrored) inside Chromium DOM selection:
+ * 1. Rejects disabled inputs.
+ * 2. Requires `multiple === true` when uploading > 1 file.
+ * 3. Requires EVERY file to match the input's `accept` attribute.
+ * 4. Ranks compatible inputs by specificity and container visibility.
+ */
+export function selectBestFileInputIndex(candidates: FileInputCandidate[], files: string[]): number {
+  const wantMulti = files.length > 1
+  let bestIdx = -1
+  let bestScore = Number.NEGATIVE_INFINITY
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i]!
+    if (c.disabled) continue
+    if (wantMulti && !c.multiple) continue
+    if (!files.every(f => fileMatchesAccept(c.accept || '', f))) continue
+    let score = 0
+    const acc = (c.accept || '').trim()
+    if (acc && acc !== '*/*') score += 30
+    else score += 10
+    if (wantMulti && c.multiple) score += 10
+    if (c.parentVisible) score += 6
+    if (c.visible) score += 4
+    if (score > bestScore) {
+      bestScore = score
+      bestIdx = i
+    }
+  }
+  return bestIdx
 }
 
 export interface BlindFillResult {
@@ -232,6 +316,7 @@ const ISOLATED_BLIND_FILL_SCRIPT = `function(payload) {
 export function createCdpBrowserManager(options: {
   endpoint?: string
   downloadPath?: string
+  hostDownloadDir?: string
   db?: DatabaseSync
   sensitiveSites?: string[]
   idleScrubMs?: number
@@ -240,6 +325,7 @@ export function createCdpBrowserManager(options: {
 }) {
   const endpoint = options.endpoint?.trim() || ''
   const downloadPath = options.downloadPath?.trim() || ''
+  const hostDownloadDir = options.hostDownloadDir?.trim() || ''
   const sensitiveSites = options.sensitiveSites ?? []
   const idleScrubMs = options.idleScrubMs ?? 30 * 60 * 1000
   const autoScrubMode: 'critical' | 'all' | 'off' = options.autoScrubMode
@@ -252,6 +338,8 @@ export function createCdpBrowserManager(options: {
   let currentTitle: string | null = null
   let lastActivityAt: number | null = null
   let retainUntil: number | null = null
+  let downloadConfigured = false
+  let downloadError: string | null = null
   const sensitiveOrigins = new Set<string>()
   const criticalOrigins = new Set<string>()
   const ephemeralSecrets = new Set<string>()
@@ -412,11 +500,12 @@ export function createCdpBrowserManager(options: {
           }
           if (msg.method === 'Browser.downloadWillBegin' && msg.params) {
             const guid = String(msg.params.guid || '')
-            const filename = String(msg.params.suggestedFilename || 'download')
+            const rawName = String(msg.params.suggestedFilename || 'download')
+            const safeName = basename(rawName.replace(/\\/g, '/')).replace(/[\0/\\]/g, '_') || 'download'
             const url = String(msg.params.url || '')
             if (guid) {
-              const savedPath = downloadPath ? `${downloadPath.replace(/\/+$/, '')}/${filename}` : filename
-              recentDownloads.push({ guid, filename, url, savedPath, state: 'inProgress', updatedAt: Date.now() })
+              const savedPath = downloadPath ? `${downloadPath.replace(/\/+$/, '')}/${safeName}` : safeName
+              recentDownloads.push({ guid, filename: safeName, url, savedPath, verified: false, state: 'inProgress', updatedAt: Date.now() })
               if (recentDownloads.length > 30) recentDownloads.splice(0, recentDownloads.length - 30)
             }
             return
@@ -428,6 +517,25 @@ export function createCdpBrowserManager(options: {
             if (entry && (state === 'inProgress' || state === 'completed' || state === 'canceled')) {
               entry.state = state
               entry.updatedAt = Date.now()
+              if (state === 'completed' && hostDownloadDir && existsSync(hostDownloadDir)) {
+                try {
+                  const ext = extname(entry.filename)
+                  const stem = ext ? entry.filename.slice(0, -ext.length) : entry.filename
+                  const candidates = readdirSync(hostDownloadDir)
+                    .filter(f => f === entry.filename || (f.startsWith(`${stem} (`) && f.endsWith(`)${ext}`)))
+                    .map(f => {
+                      const st = statSync(join(hostDownloadDir, f))
+                      return { name: f, mtimeMs: st.mtimeMs, isFile: st.isFile() }
+                    })
+                    .filter(c => c.isFile)
+                    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+                  if (candidates[0]) {
+                    entry.filename = candidates[0].name
+                    entry.savedPath = downloadPath ? `${downloadPath.replace(/\/+$/, '')}/${candidates[0].name}` : candidates[0].name
+                    entry.verified = true
+                  }
+                } catch { /* non-fatal disk verify */ }
+              }
             }
             return
           }
@@ -460,13 +568,27 @@ export function createCdpBrowserManager(options: {
     await send('Accessibility.enable').catch(() => {})
     await send('DOM.enable').catch(() => {})
     if (downloadPath) {
-      await send('Browser.setDownloadBehavior', {
-        behavior: 'allow',
-        downloadPath,
-        eventsEnabled: true,
-      }).catch(() =>
-        send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath }).catch(() => {}),
-      )
+      try {
+        await send('Browser.setDownloadBehavior', {
+          behavior: 'allow',
+          downloadPath,
+          eventsEnabled: true,
+        })
+        downloadConfigured = true
+        downloadError = null
+      } catch (err1) {
+        try {
+          await send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath })
+          downloadConfigured = true
+          downloadError = null
+        } catch (err2) {
+          downloadConfigured = false
+          downloadError = err2 instanceof Error ? err2.message : (err1 instanceof Error ? err1.message : 'download-config-failed')
+          if (options.db) {
+            recordAudit(options.db, 'system', 'browser.download_config_failed', { downloadPath, error: downloadError.slice(0, 200) })
+          }
+        }
+      }
     }
     await send('Emulation.setDeviceMetricsOverride', {
       width: 1280,
@@ -656,8 +778,15 @@ export function createCdpBrowserManager(options: {
           }`,
           returnByValue: true,
         })
-        if ((callRes.result as { value?: string } | undefined)?.value === 'IS_FILE_INPUT') {
+        if (callRes.exceptionDetails) {
+          throw new Error(`填写元素 ${target} 时页面脚本异常`)
+        }
+        const refOutcome = (callRes.result as { value?: string } | undefined)?.value
+        if (refOutcome === 'IS_FILE_INPUT') {
           throw new Error('目标元素为文件上传控件（<input type="file">），不能用 browser_fill 填路径，请改用 browser_upload 工具传入 /workspace 文件路径')
+        }
+        if (refOutcome !== 'OK') {
+          throw new Error(`未能确认元素 ${target} 填写成功（页面返回：${String(refOutcome ?? 'unknown')}）`)
         }
         return { filled: `${target} (${entry.role} "${entry.name}")` }
       }
@@ -679,6 +808,9 @@ export function createCdpBrowserManager(options: {
       })()`,
       returnByValue: true,
     })
+    if (res.exceptionDetails) {
+      throw new Error(`填写元素 ${target} 时页面脚本异常`)
+    }
     const outcome = (res.result as { value?: string } | undefined)?.value
     if (outcome === 'NOT_FOUND') {
       throw new Error(`找不到可输入元素：${target}`)
@@ -686,17 +818,26 @@ export function createCdpBrowserManager(options: {
     if (outcome === 'IS_FILE_INPUT') {
       throw new Error('目标元素为文件上传控件（<input type="file">），不能用 browser_fill 填路径，请改用 browser_upload 工具传入 /workspace 文件路径')
     }
+    if (outcome !== 'OK') {
+      throw new Error(`未能确认元素 ${target} 填写成功（页面返回：${String(outcome ?? 'unknown')}）`)
+    }
     return { filled: target }
   }
 
-  async function uploadFiles(target: string | undefined, files: string[]): Promise<{ matched: string; filesCount: number }> {
+  async function uploadFiles(
+    target: string | undefined,
+    files: string[],
+    opts: { expectedOrigin?: string } = {},
+  ): Promise<{ matched: string; filesCount: number }> {
     if (files.length === 0) throw new Error('至少需要提供一个待上传文件路径')
-    const exts = files.map(f => (f.split('.').pop() || '').toLowerCase())
-    const isImage = exts.every(e => ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'avif', 'svg'].includes(e))
-    const isVideo = exts.every(e => ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'avi'].includes(e))
-    const mediaHint = isImage ? 'image' : isVideo ? 'video' : 'any'
+    if (opts.expectedOrigin) {
+      const meta = await getPageMeta()
+      if (meta.origin && meta.origin !== opts.expectedOrigin) {
+        throw new Error(`页面已跳转至 ${meta.origin}，与上传确认时的来源 ${opts.expectedOrigin} 不一致，已中止上传`)
+      }
+    }
 
-    const describeElement = async (objectId: string): Promise<string> => {
+    const inspectInputEl = async (objectId: string): Promise<{ label: string; multiple: boolean; accept: string; disabled: boolean } | null> => {
       const info = await send('Runtime.callFunctionOn', {
         objectId,
         functionDeclaration: `function() {
@@ -705,11 +846,22 @@ export function createCdpBrowserManager(options: {
           if (this.id) parts.push('#' + this.id);
           if (this.accept) parts.push('accept=' + this.accept);
           if (this.multiple) parts.push('multiple');
-          return parts.join(' ');
+          return JSON.stringify({
+            label: parts.join(' '),
+            multiple: !!this.multiple,
+            accept: String(this.accept || ''),
+            disabled: !!this.disabled,
+          });
         }`,
         returnByValue: true,
       }).catch(() => null)
-      return String((info?.result as { value?: string } | undefined)?.value || 'input[type="file"]')
+      const raw = (info?.result as { value?: string } | undefined)?.value
+      if (!raw) return null
+      try {
+        return JSON.parse(raw) as { label: string; multiple: boolean; accept: string; disabled: boolean }
+      } catch {
+        return { label: String(raw), multiple: true, accept: '', disabled: false }
+      }
     }
 
     const resolveBackendIdFromObject = async (objectId: string): Promise<number | undefined> => {
@@ -747,7 +899,6 @@ export function createCdpBrowserManager(options: {
           if (foundObjId) {
             targetObjectId = foundObjId
             targetBackendNodeId = await resolveBackendIdFromObject(foundObjId) ?? entry.backendDOMNodeId
-            matchedLabel = `${target} -> ${await describeElement(foundObjId)}`
           }
         }
       } else {
@@ -764,14 +915,27 @@ export function createCdpBrowserManager(options: {
         if (foundObjId) {
           targetObjectId = foundObjId
           targetBackendNodeId = await resolveBackendIdFromObject(foundObjId)
-          matchedLabel = await describeElement(foundObjId)
         }
       }
       if (!targetObjectId && !targetBackendNodeId) {
         throw new Error(`未在 ${target} 附近找到 <input type="file"> 文件上传控件；可先点击页面的图片/视频上传按钮，或省略 target 让系统自动匹配。`)
       }
+      if (targetObjectId) {
+        const meta = await inspectInputEl(targetObjectId)
+        if (meta) {
+          if (meta.disabled) throw new Error(`目标文件上传控件（${meta.label}）已被禁用`)
+          if (files.length > 1 && !meta.multiple) {
+            throw new Error(`目标文件上传控件（${meta.label}）不支持多文件上传（缺少 multiple 属性），请改传单个文件或更换多图上传控件`)
+          }
+          if (meta.accept && !files.every(f => fileMatchesAccept(meta.accept, f))) {
+            throw new Error(`目标文件上传控件（${meta.label}）不接受所选文件类型，请检查 accept 属性或更换对应上传入口`)
+          }
+          matchedLabel = target.startsWith('@') ? `${target} -> ${meta.label}` : meta.label
+        }
+      }
     } else {
-      // Auto-select the best matching <input type="file"> across document + open Shadow DOMs.
+      // Auto-select the best strictly compatible <input type="file"> across document + open Shadow DOMs.
+      const fileNames = files.map(f => basename(f))
       const evalRes = await send('Runtime.evaluate', {
         expression: `(() => {
           const list = [];
@@ -786,23 +950,37 @@ export function createCdpBrowserManager(options: {
           };
           walk(document);
           if (!list.length) return null;
-          const hint = ${JSON.stringify(mediaHint)};
-          const wantMulti = ${files.length > 1 ? 'true' : 'false'};
+          const imgSet = new Set(['png','jpg','jpeg','gif','webp','bmp','avif','svg']);
+          const vidSet = new Set(['mp4','mov','webm','mkv','m4v','avi']);
+          const audSet = new Set(['mp3','wav','ogg','m4a','flac','aac']);
+          const extMime = (ext) => {
+            if (imgSet.has(ext)) return { cat: 'image', mime: 'image/' + (ext === 'jpg' ? 'jpeg' : ext === 'svg' ? 'svg+xml' : ext) };
+            if (vidSet.has(ext)) return { cat: 'video', mime: 'video/' + (ext === 'mov' ? 'quicktime' : ext === 'mkv' ? 'x-matroska' : ext) };
+            if (audSet.has(ext)) return { cat: 'audio', mime: 'audio/' + (ext === 'mp3' ? 'mpeg' : ext) };
+            if (ext === 'pdf') return { cat: 'other', mime: 'application/pdf' };
+            if (ext === 'zip') return { cat: 'other', mime: 'application/zip' };
+            if (ext === 'csv') return { cat: 'other', mime: 'text/csv' };
+            if (ext === 'json') return { cat: 'other', mime: 'application/json' };
+            return { cat: 'other', mime: 'application/octet-stream' };
+          };
+          const matchesAccept = (accept, fname) => {
+            const toks = String(accept || '').split(',').map(t => t.trim().toLowerCase()).filter(Boolean);
+            if (!toks.length) return true;
+            const ext = (fname.split('.').pop() || '').toLowerCase();
+            const info = extMime(ext);
+            return toks.some(t => t === '*/*' || (t.startsWith('.') ? t.slice(1) === ext : t.endsWith('/*') ? t.slice(0, -2) === info.cat : t === info.mime));
+          };
+          const fnames = ${JSON.stringify(fileNames)};
+          const wantMulti = fnames.length > 1;
+          const compatible = list.filter(el => {
+            if (wantMulti && !el.multiple) return false;
+            return fnames.every(fn => matchesAccept(el.accept, fn));
+          });
+          if (!compatible.length) return null;
           const score = (el) => {
             let s = 0;
-            const acc = String(el.accept || '').toLowerCase();
-            if (hint === 'image') {
-              if (acc.includes('image') || acc.includes('.png') || acc.includes('.jpg') || acc.includes('.jpeg')) s += 30;
-              else if (acc.includes('video') || acc.includes('audio')) s -= 25;
-              else if (!acc) s += 5;
-            } else if (hint === 'video') {
-              if (acc.includes('video') || acc.includes('.mp4') || acc.includes('.mov')) s += 30;
-              else if (acc.includes('image') && !acc.includes('video')) s -= 25;
-              else if (!acc) s += 5;
-            } else {
-              if (!acc) s += 20;
-              else if (!acc.includes('image') && !acc.includes('video')) s += 15;
-            }
+            const acc = String(el.accept || '').trim();
+            s += (acc && acc !== '*/*') ? 30 : 10;
             if (wantMulti && el.multiple) s += 10;
             const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
             if (rect.width > 0 || rect.height > 0) s += 4;
@@ -810,18 +988,23 @@ export function createCdpBrowserManager(options: {
             if (parentRect.width > 0 && parentRect.height > 0) s += 6;
             return s;
           };
-          list.sort((a, b) => score(b) - score(a));
-          return list[0];
+          compatible.sort((a, b) => score(b) - score(a));
+          return compatible[0];
         })()`,
         returnByValue: false,
       })
       const foundObjId = (evalRes.result as { objectId?: string } | undefined)?.objectId
       if (!foundObjId) {
-        throw new Error('当前页面未找到 <input type="file"> 文件上传控件。请先点击页面上的「图片 / 视频 / 上传」按钮展开控件后再调用 browser_upload。')
+        throw new Error(
+          files.length > 1
+            ? '当前页面未找到兼容所有所选文件类型且支持多选的 <input type="file"> 控件。请先点击上传按钮展开控件，或分批单次上传。'
+            : '当前页面未找到兼容该文件类型的 <input type="file"> 文件上传控件。请先点击页面上的「图片 / 视频 / 上传」按钮展开控件后再调用 browser_upload。',
+        )
       }
       targetObjectId = foundObjId
       targetBackendNodeId = await resolveBackendIdFromObject(foundObjId)
-      matchedLabel = await describeElement(foundObjId)
+      const meta = await inspectInputEl(foundObjId)
+      matchedLabel = meta?.label || 'input[type="file"]'
     }
 
     const setParams: Record<string, unknown> = { files }
@@ -829,8 +1012,23 @@ export function createCdpBrowserManager(options: {
     else if (targetObjectId) setParams.objectId = targetObjectId
 
     await send('DOM.setFileInputFiles', setParams)
+
+    let actualFilesCount = files.length
+    if (targetObjectId) {
+      const readback = await send('Runtime.callFunctionOn', {
+        objectId: targetObjectId,
+        functionDeclaration: 'function() { return this.files ? this.files.length : -1; }',
+        returnByValue: true,
+      }).catch(() => null)
+      const countVal = (readback?.result as { value?: unknown } | undefined)?.value
+      if (typeof countVal === 'number' && countVal >= 0) actualFilesCount = countVal
+    }
     if (screencastListeners.size > 0) schedulePostInputFrames([200, 800, 1600])
-    return { matched: matchedLabel, filesCount: files.length }
+    return { matched: matchedLabel, filesCount: actualFilesCount }
+  }
+
+  function getDownloadStatus() {
+    return { configured: downloadConfigured, path: downloadPath || null, error: downloadError }
   }
 
   function getRecentDownloads(): BrowserDownloadItem[] {
@@ -1483,6 +1681,7 @@ export function createCdpBrowserManager(options: {
     fill,
     uploadFiles,
     getRecentDownloads,
+    getDownloadStatus,
     pressKey,
     scroll,
     waitFor,

@@ -47,6 +47,7 @@ export function isPrivateHostnameLiteral(hostname: string): boolean {
   if (!lower) return true
   if (
     lower === 'localhost'
+    || !lower.includes('.')
     || lower.endsWith('.localhost')
     || lower.endsWith('.local')
     || lower.endsWith('.internal')

@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Unified Dao Workstation entrypoint:
-# Runs the isolated sandbox-worker (Unix socket exec) alongside the headed Xvfb Chromium
-# browser in a single non-root container sharing /workspace and /workspace/downloads.
+# Supervises sandbox-worker (Unix socket exec), Xvfb, socat CDP bridge, and Chromium
+# inside a single non-root container sharing /workspace and /workspace/downloads.
 
 mkdir -p /workspace/downloads /tmp/.X11-unix
 chmod 1777 /tmp/.X11-unix 2>/dev/null || true
@@ -14,26 +14,39 @@ VER=${VER:-136}
 UA=${DAO_BROWSER_UA:-"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${VER}.0.0.0 Safari/537.36"}
 
 STOPPING=0
-SOCAT_PID=""
-XVFB_PID=""
+CLEANED=0
+SOCAT_LOOP_PID=""
+XVFB_LOOP_PID=""
 CHROME_LOOP_PID=""
 WORKER_PID=""
 
 cleanup() {
+  if [ "$CLEANED" = "1" ]; then return; fi
+  CLEANED=1
   STOPPING=1
   [ -n "$WORKER_PID" ] && kill -TERM "$WORKER_PID" 2>/dev/null || true
   [ -n "$CHROME_LOOP_PID" ] && kill -TERM "$CHROME_LOOP_PID" 2>/dev/null || true
+  [ -n "$SOCAT_LOOP_PID" ] && kill -TERM "$SOCAT_LOOP_PID" 2>/dev/null || true
+  [ -n "$XVFB_LOOP_PID" ] && kill -TERM "$XVFB_LOOP_PID" 2>/dev/null || true
   pkill -TERM -f 'chromium.*--remote-debugging-port=9223' 2>/dev/null || true
-  [ -n "$SOCAT_PID" ] && kill -TERM "$SOCAT_PID" 2>/dev/null || true
-  [ -n "$XVFB_PID" ] && kill -TERM "$XVFB_PID" 2>/dev/null || true
+  pkill -TERM -f 'socat TCP-LISTEN:9222' 2>/dev/null || true
+  pkill -TERM -f 'Xvfb :99' 2>/dev/null || true
   wait 2>/dev/null || true
 }
-trap cleanup TERM INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 130' INT
+trap cleanup EXIT
 
 # Chromium 136+ hard-binds --remote-debugging-port to 127.0.0.1 even when --remote-debugging-address=0.0.0.0
-# is passed. Bridge worker-net 0.0.0.0:9222 -> 127.0.0.1:9223 via socat.
-socat TCP-LISTEN:9222,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:9223 >/dev/null 2>&1 &
-SOCAT_PID=$!
+# is passed. Supervise socat bridge 0.0.0.0:9222 -> 127.0.0.1:9223 so transient exits auto-recover.
+(
+  trap 'exit 0' TERM INT
+  while [ "$STOPPING" = "0" ]; do
+    socat TCP-LISTEN:9222,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:9223 >/dev/null 2>&1 || true
+    sleep 0.5
+  done
+) &
+SOCAT_LOOP_PID=$!
 
 COMMON_ARGS=(
   --no-sandbox
@@ -55,10 +68,17 @@ COMMON_ARGS=(
 )
 
 if [ "${DAO_BROWSER_HEADED:-1}" = "1" ] && command -v Xvfb >/dev/null 2>&1; then
-  Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
-  XVFB_PID=$!
+  (
+    trap 'exit 0' TERM INT
+    while [ "$STOPPING" = "0" ]; do
+      rm -f /tmp/.X99-lock
+      Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 || true
+      sleep 0.5
+    done
+  ) &
+  XVFB_LOOP_PID=$!
   export DISPLAY=:99
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     [ -S /tmp/.X11-unix/X99 ] && break
     sleep 0.2
   done
@@ -79,7 +99,9 @@ CHROME_LOOP_PID=$!
 
 node packages/server/sandbox-worker.ts &
 WORKER_PID=$!
+set +e
 wait "$WORKER_PID"
 EXIT_CODE=$?
+set -e
 cleanup
 exit "$EXIT_CODE"

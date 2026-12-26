@@ -51,13 +51,17 @@ interface ProviderRow {
 
 export function inferProviderApi(baseUrl: string): ProviderApi {
   try {
-    const host = new URL(baseUrl).hostname.toLowerCase()
-    if (host === 'api.anthropic.com' || host.endsWith('.anthropic.com')) return 'anthropic-messages'
+    const parsed = new URL(baseUrl)
+    const host = parsed.hostname.toLowerCase()
+    const pathname = parsed.pathname.toLowerCase().replace(/\/+$/, '')
+    if (host === 'api.anthropic.com' || host.endsWith('.anthropic.com') || pathname.endsWith('/messages')) {
+      return 'anthropic-messages'
+    }
   } catch { /* ignore */ }
   return 'openai-completions'
 }
 
-function normalizeProviderApi(raw: string | undefined, fallback: ProviderApi): ProviderApi {
+export function normalizeProviderApi(raw: string | undefined, fallback: ProviderApi): ProviderApi {
   if (raw === 'anthropic-messages' || raw === 'openai-completions') return raw
   return fallback
 }
@@ -78,12 +82,31 @@ function maskKey(key: string): string | null {
   return `${trimmed.slice(0, 3)}••••${trimmed.slice(-4)}`
 }
 
-function normalizeBaseUrl(raw: string): string {
+export function normalizeProviderBaseUrl(raw: string): string {
   const u = new URL(raw.trim())
   if (!['http:', 'https:'].includes(u.protocol)) {
     throw new Error('模型接口地址必须以 http:// 或 https:// 开头')
   }
-  return u.href.replace(/\/+$/, '')
+  if (u.search || u.hash) {
+    throw new Error('模型接口 Base URL 不应包含查询参数或锚点')
+  }
+  let cleanPath = u.pathname.replace(/\/+$/, '')
+  // Strip accidental full endpoint suffixes while keeping optional /v1 prefix clean.
+  cleanPath = cleanPath
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/messages$/i, '')
+    .replace(/\/models$/i, '')
+    .replace(/\/+$/, '')
+  return `${u.origin}${cleanPath}`
+}
+
+export function resolveProviderEndpointUrl(baseUrl: string, suffixPath: string): string {
+  const base = normalizeProviderBaseUrl(baseUrl)
+  const cleanSuffix = suffixPath.startsWith('/') ? suffixPath : `/${suffixPath}`
+  if (base.endsWith('/v1') && cleanSuffix.startsWith('/v1/')) {
+    return `${base}${cleanSuffix.slice(3)}`
+  }
+  return `${base}${cleanSuffix}`
 }
 
 function normalizeRoles(roles: ProviderRole[] | undefined): ProviderRole[] {
@@ -139,8 +162,8 @@ export function createProviderStore(
     }
   }
 
-  // One-time seamless migration of v1 single meta provider into v2 providers table.
-  if (!config.providerLocked) {
+  // One-time seamless migration of v1 single meta provider into v2 providers table (never resurrects after deletion).
+  if (!config.providerLocked && readMeta('providers_migrated_v2') !== '1') {
     const count = Number((db.prepare('SELECT COUNT(*) AS count FROM providers').get() as { count: number }).count)
     if (count === 0) {
       const legacyEnc = readMeta('provider_api_key_enc')
@@ -150,18 +173,72 @@ export function createProviderStore(
         try {
           const decrypted = decrypt(legacyEnc)
           const now = Date.now()
+          const legacyApi = inferProviderApi(legacyBaseUrl)
+          const legacyLocality = inferProviderLocality(legacyBaseUrl)
           db.prepare(`
-            INSERT INTO providers (id, name, base_url, model, api_key_enc, key_hint, roles_json, priority, enabled, created_at, updated_at)
-            VALUES ('default', '默认模型', ?, ?, ?, ?, '["primary","fast"]', 0, 1, ?, ?)
-          `).run(legacyBaseUrl, legacyModel, legacyEnc, maskKey(decrypted) || '****', now, now)
+            INSERT INTO providers (id, name, base_url, model, api, api_key_enc, key_hint, roles_json, locality, priority, enabled, created_at, updated_at)
+            VALUES ('default', '默认模型', ?, ?, ?, ?, ?, '["primary","fast"]', ?, 0, 1, ?, ?)
+          `).run(legacyBaseUrl, legacyModel, legacyApi, legacyEnc, maskKey(decrypted) || '****', legacyLocality, now, now)
         } catch { /* ignore corrupted legacy key */ }
       }
     }
+    writeMeta('providers_migrated_v2', '1')
   }
 
   function loadDbRows(): ProviderRow[] {
     if (config.providerLocked) return []
     return db.prepare('SELECT * FROM providers ORDER BY priority ASC, created_at ASC').all() as unknown as ProviderRow[]
+  }
+
+  function getById(id: string): ResolvedProvider | undefined {
+    if (config.providerLocked) {
+      if (id === 'env-locked' && config.apiKey) {
+        return {
+          id: 'env-locked',
+          name: '环境变量锁定配置',
+          apiKey: config.apiKey,
+          baseUrl: config.baseUrl,
+          model: config.model,
+          api: config.apiProtocol,
+          roles: ['primary', 'fast', 'vision'],
+          locality: inferProviderLocality(config.baseUrl),
+          priority: 0,
+        }
+      }
+      return undefined
+    }
+    const row = db.prepare('SELECT * FROM providers WHERE id = ?').get(id) as ProviderRow | undefined
+    if (!row) return undefined
+    try {
+      const apiKey = decrypt(row.api_key_enc)
+      if (!apiKey) return undefined
+      return {
+        id: row.id,
+        name: row.name,
+        apiKey,
+        baseUrl: row.base_url,
+        model: row.model,
+        api: normalizeProviderApi(row.api, inferProviderApi(row.base_url)),
+        roles: JSON.parse(row.roles_json) as ProviderRole[],
+        locality: row.locality === 'private' ? 'private' : inferProviderLocality(row.base_url),
+        priority: row.priority,
+      }
+    } catch {
+      return undefined
+    }
+  }
+
+  function resolvePrimaryDbRow(): ProviderRow | undefined {
+    const rows = loadDbRows()
+    if (rows.length === 0) return undefined
+    const resolved = resolveRole('primary')[0]
+    if (resolved) {
+      const exact = rows.find(r => r.id === resolved.id)
+      if (exact) return exact
+    }
+    return rows.find(r => {
+      try { return (JSON.parse(r.roles_json) as ProviderRole[]).includes('primary') } catch { return false }
+    }) ?? rows[0]
   }
 
   function list(): ProviderEntry[] {
@@ -388,9 +465,12 @@ export function createProviderStore(
     if (config.providerLocked) throw new Error('LOCKED')
     const id = (input.id?.trim() || randomUUID()).slice(0, 64)
     const existing = db.prepare('SELECT * FROM providers WHERE id = ?').get(id) as ProviderRow | undefined
-    const nextBaseUrl = normalizeBaseUrl(input.baseUrl)
+    const nextBaseUrl = normalizeProviderBaseUrl(input.baseUrl)
     const nextModel = input.model.trim()
     if (!nextModel) throw new Error('模型名称不能为空')
+
+    const nextOrigin = new URL(nextBaseUrl).origin
+    const prevOrigin = existing ? (() => { try { return new URL(existing.base_url).origin } catch { return '' } })() : ''
 
     let nextApiKeyEnc = existing?.api_key_enc ?? ''
     let nextKeyHint = existing?.key_hint ?? ''
@@ -398,9 +478,14 @@ export function createProviderStore(
       const clean = input.apiKey.trim()
       nextApiKeyEnc = encrypt(clean)
       nextKeyHint = maskKey(clean) || '****'
+    } else if (existing && prevOrigin && nextOrigin !== prevOrigin) {
+      throw new Error('变更模型服务地址后请重新填写对应服务的 API Key，禁止将旧密钥发送至新域名')
     } else if (!nextApiKeyEnc && config.apiKey) {
-      nextApiKeyEnc = encrypt(config.apiKey)
-      nextKeyHint = maskKey(config.apiKey) || '****'
+      const envOrigin = (() => { try { return new URL(config.baseUrl).origin } catch { return '' } })()
+      if (!envOrigin || envOrigin === nextOrigin) {
+        nextApiKeyEnc = encrypt(config.apiKey)
+        nextKeyHint = maskKey(config.apiKey) || '****'
+      }
     }
     if (!nextApiKeyEnc) throw new Error('请填写有效的 API Key')
 
@@ -431,7 +516,8 @@ export function createProviderStore(
         updated_at = excluded.updated_at
     `).run(id, nextName, nextBaseUrl, nextModel, nextApi, nextApiKeyEnc, nextKeyHint, JSON.stringify(nextRoles), nextLocality, nextPriority, nextEnabled, existing?.created_at ?? now, now)
 
-    // Keep legacy meta keys updated for default entry compatibility.
+    // Keep legacy meta keys updated for default entry compatibility and mark v2 migration done.
+    writeMeta('providers_migrated_v2', '1')
     if (id === 'default') {
       writeMeta('provider_base_url', nextBaseUrl)
       writeMeta('provider_model', nextModel)
@@ -469,22 +555,40 @@ export function createProviderStore(
 
   function remove(id: string, actor = 'owner'): boolean {
     if (config.providerLocked) throw new Error('LOCKED')
-    const res = db.prepare('DELETE FROM providers WHERE id = ?').run(id)
-    if (res.changes > 0) {
+    let removed = false
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const res = db.prepare('DELETE FROM providers WHERE id = ?').run(id)
+      writeMeta('providers_migrated_v2', '1')
+      if (id === 'default') {
+        db.prepare("DELETE FROM meta WHERE key IN ('provider_base_url', 'provider_model', 'provider_api_key_enc')").run()
+      }
+      removed = res.changes > 0
+      db.exec('COMMIT')
+    } catch (err) {
+      db.exec('ROLLBACK')
+      throw err
+    }
+    if (removed) {
       recordAudit(db, actor, 'provider.removed', { id })
       return true
     }
     return false
   }
 
-  // Backward-compatible single-provider update (updates the first/default primary entry).
-  function update(input: { baseUrl: string; model: string; api?: ProviderApi; apiKey?: string; executionMode?: ExecutionMode }, actor = 'owner'): RuntimeProvider {
+  // Backward-compatible single-provider update: ALWAYS binds to the exact resolved primary provider ID.
+  function update(
+    input: { targetId?: string; baseUrl: string; model: string; api?: ProviderApi; apiKey?: string; locality?: ProviderLocality; executionMode?: ExecutionMode },
+    actor = 'owner',
+  ): RuntimeProvider {
     if (config.providerLocked) throw new Error('LOCKED')
     // Validate executionMode lock BEFORE mutating provider rows so rejected 403 requests never partially persist!
     if (input.executionMode && config.orgPolicy.requireWriteApproval) {
       throw new Error('LOCKED')
     }
-    const currentPrimary = loadDbRows()[0]
+    const rows = loadDbRows()
+    const currentPrimary = (input.targetId ? rows.find(r => r.id === input.targetId) : undefined)
+      ?? resolvePrimaryDbRow()
     const targetId = currentPrimary?.id ?? 'default'
     upsert({
       id: targetId,
@@ -493,6 +597,7 @@ export function createProviderStore(
       model: input.model,
       api: input.api,
       apiKey: input.apiKey,
+      locality: input.locality,
       roles: currentPrimary ? JSON.parse(currentPrimary.roles_json) as ProviderRole[] : ['primary', 'fast'],
       priority: currentPrimary?.priority ?? 0,
       enabled: true,
@@ -515,6 +620,7 @@ export function createProviderStore(
 
   return {
     get,
+    getById,
     list,
     status,
     resolveRole,

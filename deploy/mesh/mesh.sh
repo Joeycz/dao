@@ -101,15 +101,7 @@ case "$action" in
       die '检测到已有网络，请先确认原来的域名。'
     fi
     printf 'DAO_MESH_HOST=%s\nDAO_MESH_TLS=%s\n' "$domain" "$tls_mode" > .env.mesh
-    if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq 'dao-browser-1'; then
-      docker rm -f dao-browser-1 >/dev/null 2>&1 || true
-    fi
-    if docker volume inspect dao_browser-profile >/dev/null 2>&1; then
-      uid=$(docker run --rm -v dao_browser-profile:/profile:ro "${DAO_NODE_IMAGE:-node:24-bookworm-slim}" stat -c '%u' /profile 2>/dev/null || echo 1000)
-      if [[ "$uid" != "1000" ]]; then
-        docker run --rm -v dao_browser-profile:/profile "${DAO_NODE_IMAGE:-node:24-bookworm-slim}" chown -R 1000:1000 /profile
-      fi
-    fi
+    bash "$REPO_ROOT/deploy/migrate-browser-profile.sh"
     dc up -d --build --wait --remove-orphans
     if ! ts status --json | jq -e '.BackendState == "Running"' >/dev/null; then
       issue_key server --tags tag:dao | dc exec -T gateway sh -ec '

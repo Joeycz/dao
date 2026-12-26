@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Copy, Cpu, Globe, Laptop, Layers, LogOut, Monitor, Plus, Settings2, ShieldCheck, Trash2,
 } from 'lucide-react'
-import type { ProviderApi, ProviderRole, ProviderStatus, SessionInfo } from '../shared/protocol.ts'
+import type { ProviderApi, ProviderLocality, ProviderRole, ProviderStatus, SessionInfo } from '../shared/protocol.ts'
 import type { ClientState, Post } from './client.ts'
 
 async function copyTextSafe(text: string, container?: HTMLElement | null): Promise<boolean> {
@@ -69,6 +69,7 @@ export function SettingsPage({
   const [pUrl, setPUrl] = useState('')
   const [pModel, setPModel] = useState('')
   const [pApi, setPApi] = useState<ProviderApi>('openai-completions')
+  const [pLocality, setPLocality] = useState<'auto' | ProviderLocality>('auto')
   const [pKey, setPKey] = useState('')
   const [pRole, setPRole] = useState<ProviderRole>('fast')
   const [pPriority, setPPriority] = useState(10)
@@ -113,6 +114,7 @@ export function SettingsPage({
       model: pModel.trim(),
       api: pApi,
       apiKey: pKey.trim(),
+      ...(pLocality !== 'auto' ? { locality: pLocality } : {}),
       roles: [pRole],
       priority: pPriority,
     })
@@ -295,7 +297,7 @@ export function SettingsPage({
               {state.providers.map(p => <li key={p.id}>
                 <div>
                   <strong><Cpu size={13} style={{ verticalAlign: -2, marginRight: 5 }} />{p.name} · <code>{p.model}</code></strong>
-                  <small>{p.api === 'anthropic-messages' ? 'Anthropic' : 'OpenAI'} · {p.roles.join(' / ')} · 优先级 {p.priority} · {p.baseUrl} · {p.keyHint || '未设密钥'}</small>
+                  <small>{p.api === 'anthropic-messages' ? 'Anthropic' : 'OpenAI'} · {p.locality === 'private' ? '私有内网' : '公网云端'} · {p.roles.join(' / ')} · 优先级 {p.priority} · {p.baseUrl} · {p.keyHint || '未设密钥'}</small>
                 </div>
                 {!state.providerLocked && state.providers.length > 1 && (
                   <button type="button" className="mini danger" onClick={() => void handleRemoveProvider(p.id)}>
@@ -313,10 +315,17 @@ export function SettingsPage({
                   <option value="vision">vision（视觉）</option>
                 </select>
               </div>
-              <select value={pApi} onChange={e => setPApi(e.target.value as ProviderApi)}>
-                <option value="openai-completions">OpenAI 兼容（/v1/chat/completions）</option>
-                <option value="anthropic-messages">Anthropic 协议（/v1/messages · Claude / Magpie）</option>
-              </select>
+              <div className="inline-grid">
+                <select value={pApi} onChange={e => setPApi(e.target.value as ProviderApi)}>
+                  <option value="openai-completions">OpenAI 兼容（/v1/chat/completions）</option>
+                  <option value="anthropic-messages">Anthropic 协议（/v1/messages · Claude / Magpie）</option>
+                </select>
+                <select value={pLocality} onChange={e => setPLocality(e.target.value as 'auto' | ProviderLocality)}>
+                  <option value="auto">数据边界：自动识别</option>
+                  <option value="private">私有内网模型（禁止静默切公网）</option>
+                  <option value="external">公网云模型</option>
+                </select>
+              </div>
               <input type="url" required placeholder={pApi === 'anthropic-messages' ? 'API Base URL（https://api.anthropic.com 或 http://magpie:3425）' : 'API Base URL（https://...）'} value={pUrl} onChange={e => setPUrl(e.target.value)} />
               <div className="inline-grid">
                 <input required placeholder="模型 ID" value={pModel} onChange={e => setPModel(e.target.value)} />

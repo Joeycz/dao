@@ -94,8 +94,9 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
   const executionMode: ExecutionMode = orgPolicy.requireWriteApproval ? 'confirm-writes' : rawMode
 
   // Kernel PID caller verification is only meaningful in shared-PID native-local deployments;
-  // docker-local relies on container network segmentation (sandbox has no network route to dao:5370),
-  // and private-mesh relies on the trusted Unix socket + mesh identity header.
+  // docker-local relies on control-plane network isolation (workstation runs on worker-net only, never host-net,
+  // and dao:5370 actively blocks internal worker-net peers by resolved IP + subnet plus Host/Origin/session checks);
+  // private-mesh relies on the trusted Unix socket + mesh identity header.
   const localCallerGuard = deployProfile === 'native-local' && env.DAO_LOCAL_CALLERS !== 'off' && env.DAO_LOCAL_CALLERS !== '0'
   // Inside Docker containers, spawning arbitrary Stdio MCP binaries inside the control plane would expose /data/dao.db;
   // disable Stdio MCP in container profiles by default unless explicitly opted in via DAO_ALLOW_STDIO_MCP=1.

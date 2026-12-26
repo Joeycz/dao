@@ -328,11 +328,18 @@ export function SchedulesView({ post, listSchedules }: {
   async function handleSave(e: React.FormEvent) {
     e.preventDefault()
     if (!name.trim() || !prompt.trim()) return
+    if (kind === 'once' && !runAtLocal.trim()) return
+    const onceIso = kind === 'once'
+      ? (() => {
+          const d = new Date(runAtLocal)
+          return Number.isFinite(d.getTime()) ? d.toISOString() : runAtLocal.replace('T', ' ')
+        })()
+      : undefined
     const payload = kind === 'once'
       ? {
           name: name.trim(),
           kind: 'once' as const,
-          runAt: runAtLocal.replace('T', ' '),
+          runAt: onceIso!,
           misfirePolicy,
           gateCommand: gateCommand.trim() || null,
           prompt: prompt.trim(),
@@ -345,7 +352,6 @@ export function SchedulesView({ post, listSchedules }: {
           gateCommand: gateCommand.trim() || null,
           prompt: prompt.trim(),
         }
-    if (kind === 'once' && !runAtLocal.trim()) return
     const res = await post('/schedules', payload)
     if (res.status === 'ok') {
       setName('')

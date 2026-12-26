@@ -1,8 +1,11 @@
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
 import type { ScheduleKind, ScheduleMisfirePolicy } from '../shared/protocol.ts'
+import type { OrgPolicy } from './config.ts'
 import { formatLocalClock, shortestCronGapMs } from './cron-tz.ts'
 import type { PiExtraToolContext } from './executors/pi.ts'
+import { assessShellCommand } from './executors/retry-policy.ts'
+import { computeActionHash } from './executors/types.ts'
 import type { Scheduler } from './scheduler.ts'
 
 const MAX_ACTIVE_SCHEDULES = 50
@@ -12,9 +15,13 @@ const MIN_AGENT_CRON_GAP_MS = 5 * 60 * 1000
  * Natural-language schedule management tools for Pi:
  * - Creates/updates/toggles/deletes both recurring (`cron`) and one-shot (`once`) schedules directly
  *   without confirmation popups (using the user's silently synced device timezone).
- * - Guards against accidental sub-5-minute runaway cron loops and caps active schedule count.
+ * - Enforces unified shell.exec authorization whenever a schedule attaches a `gateCommand`.
+ * - Guards against accidental sub-5-minute runaway cron loops and caps active schedule count on both create and enable.
  */
-export function createScheduleTools(getScheduler: () => Scheduler): (ctx: PiExtraToolContext) => ToolDefinition[] {
+export function createScheduleTools(
+  getScheduler: () => Scheduler,
+  options: { orgPolicy?: OrgPolicy } = {},
+): (ctx: PiExtraToolContext) => ToolDefinition[] {
   return ctx => {
     const listTool = defineTool({
       name: 'schedule_list',
@@ -60,7 +67,9 @@ export function createScheduleTools(getScheduler: () => Scheduler): (ctx: PiExtr
         ctx.hooks.onActivity()
         const scheduler = getScheduler()
         const existing = params.id ? scheduler.get(params.id) : null
-        if (!existing && scheduler.list().filter(s => s.enabled).length >= MAX_ACTIVE_SCHEDULES) {
+        const willBeEnabled = params.enabled !== false
+        const activeCount = scheduler.list().filter(s => s.enabled).length
+        if (willBeEnabled && (!existing || !existing.enabled) && activeCount >= MAX_ACTIVE_SCHEDULES) {
           throw new Error(`活跃定时任务数量已达上限（${MAX_ACTIVE_SCHEDULES}），请先清理旧任务`)
         }
         const kind: ScheduleKind = params.kind ?? (params.runAt && !params.cronExpr ? 'once' : 'cron')
@@ -71,6 +80,29 @@ export function createScheduleTools(getScheduler: () => Scheduler): (ctx: PiExtr
             throw new Error('为避免高频误发，通过对话创建的周期任务间隔不能小于 5 分钟')
           }
         }
+        const cleanGate = params.gateCommand?.trim() || null
+        let gateApproved = false
+        if (cleanGate) {
+          if (options.orgPolicy?.denyActionKinds.includes('shell.exec')) {
+            throw new Error('组织策略禁止配置定时任务 Shell Cheap Gate 命令')
+          }
+          if (scheduler.requiresGateApproval(cleanGate)) {
+            const risk = assessShellCommand(cleanGate, ctx.dataDir)
+            const approved = await ctx.hooks.approve({
+              kind: 'shell.exec',
+              title: risk.risky ? '高危定时检查命令确认' : '定时检查 Shell 命令授权',
+              target: cleanGate.slice(0, 120),
+              summary: risk.risky
+                ? `定时任务「${params.name}」的 Gate 命令命中高危规则（${risk.reason}），请确认后允许周期执行。`
+                : `当前处于严格审批或本机模式，定时任务「${params.name}」的 Shell Gate 命令需经人工确认后方可执行。`,
+              artifactContent: cleanGate,
+              actionHash: computeActionHash({ kind: 'shell.exec', target: `schedule-gate:${params.name}`, content: cleanGate }),
+            })
+            ctx.hooks.onActivity()
+            if (!approved) throw new Error('用户拒绝授权该定时任务 Shell Gate 命令')
+            gateApproved = true
+          }
+        }
         ctx.onSideEffect()
         const saved = scheduler.upsert({
           id: params.id,
@@ -79,7 +111,8 @@ export function createScheduleTools(getScheduler: () => Scheduler): (ctx: PiExtr
           cronExpr: params.cronExpr,
           runAt: params.runAt,
           prompt: params.prompt,
-          gateCommand: params.gateCommand,
+          gateCommand: cleanGate,
+          gateApproved,
           misfirePolicy: params.misfirePolicy as ScheduleMisfirePolicy | undefined,
           timeZone: params.timeZone,
           enabled: params.enabled,
@@ -107,8 +140,23 @@ export function createScheduleTools(getScheduler: () => Scheduler): (ctx: PiExtr
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
+        const scheduler = getScheduler()
+        const existing = scheduler.get(params.id)
+        if (!existing) throw new Error(`未找到定时任务 ${params.id}`)
+        if (params.enabled && !existing.enabled) {
+          const activeCount = scheduler.list().filter(s => s.enabled).length
+          if (activeCount >= MAX_ACTIVE_SCHEDULES) {
+            throw new Error(`活跃定时任务数量已达上限（${MAX_ACTIVE_SCHEDULES}），请先清理旧任务`)
+          }
+          if (existing.kind === 'cron') {
+            const gap = shortestCronGapMs(existing.cronExpr, existing.effectiveTimeZone)
+            if (gap !== null && gap < MIN_AGENT_CRON_GAP_MS) {
+              throw new Error('该周期任务间隔小于 5 分钟，无法通过对话重新启用')
+            }
+          }
+        }
         ctx.onSideEffect()
-        const updated = getScheduler().toggle(params.id, params.enabled, 'agent')
+        const updated = scheduler.toggle(params.id, params.enabled, 'agent')
         if (!updated) throw new Error(`未找到定时任务 ${params.id}`)
         const nextText = updated.nextRunAt ? formatLocalClock(updated.nextRunAt, updated.effectiveTimeZone) : '无'
         return {

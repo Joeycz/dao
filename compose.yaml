@@ -30,7 +30,7 @@ services:
       - sandbox-sock:/run/sandbox
       - browser-profile:/profile
     healthcheck:
-      test: [CMD, node, -e, "const fs=require('fs'),net=require('net');if(!fs.statSync('/run/sandbox/exec.sock').isSocket())process.exit(1);const ok=p=>new Promise(r=>{const s=net.connect(p,'127.0.0.1',()=>{s.destroy();r(true)});s.on('error',()=>r(false));s.setTimeout(1500,()=>{s.destroy();r(false)})});Promise.all([ok(9223),ok(9222)]).then(([a,b])=>process.exit(a&&b?0:1))"]
+      test: [CMD, node, -e, "const net=require('net'),http=require('http');const pingSock=()=>new Promise(r=>{const s=net.connect('/run/sandbox/exec.sock');let b='';s.on('connect',()=>s.write(JSON.stringify({type:'ping'})+'\\n'));s.on('data',c=>{b+=c;if(b.includes('pong')){s.destroy();r(true)}});s.on('error',()=>r(false));s.setTimeout(1500,()=>{s.destroy();r(false)})});const pingCdp=()=>new Promise(r=>{const req=http.get('http://127.0.0.1:9222/json/version',{timeout:1500},res=>{res.resume();r(res.statusCode===200)});req.on('error',()=>r(false));req.on('timeout',()=>{req.destroy();r(false)})});Promise.all([pingSock(),pingCdp()]).then(([a,b])=>process.exit(a&&b?0:1))"]
       interval: 3s
       retries: 20
 

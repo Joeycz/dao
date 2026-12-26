@@ -1,13 +1,12 @@
 # Lightweight headless Chromium override (optional):
-# By default, both compose.yaml and deploy/mesh/compose.yaml already include the Xvfb headed
-# `browser` service. Apply this overlay only if you want minimal headless mode (`--headless=new`)
-# with lower memory footprint on small 2C4G servers:
+# By default, compose.yaml runs Xvfb headed Chromium inside the unified `sandbox` workstation container.
+# Apply this overlay only if you want minimal headless mode (`--headless=new`) with lower memory footprint:
 #
 #   docker compose -f compose.yaml -f compose.browser.yaml up -d
 
 services:
-  browser:
+  sandbox:
     environment:
       - DAO_BROWSER_HEADED=0
     shm_size: 1gb
-    mem_limit: 1g
+    mem_limit: 2g

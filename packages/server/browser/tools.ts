@@ -1,4 +1,5 @@
-import { lstatSync, realpathSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, rmSync, writeSync } from 'node:fs'
 import { basename, join, posix, relative, resolve, sep } from 'node:path'
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
@@ -13,19 +14,35 @@ import type { BrowserInteractions } from './interactions.ts'
 import { classifySensitiveUrl, isHighRiskBrowserAction } from './sensitive-sites.ts'
 
 const MAX_BROWSER_UPLOAD_BYTES = 500 * 1024 * 1024 // 500 MB (covers images, PDFs, and HD short videos)
+const STAGE_CLEANUP_MS = 10 * 60 * 1000
 const SENSITIVE_UPLOAD_BASENAME_RE = /^(\.env(\..+)?|id_rsa|id_ed25519|id_ecdsa|dao\.db(-wal|-shm)?|credentials\.json|secrets\.json)$/i
 const SENSITIVE_UPLOAD_EXT_RE = /\.(pem|key|p12|pfx|kdbx)$/i
 const SENSITIVE_UPLOAD_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws', '.kube'])
 
-function resolveSafeUploadPath(
+interface StagedUploadFile {
+  relPosix: string
+  browserPath: string
+  hostStageDir: string
+  sizeBytes: number
+  sha256: string
+  name: string
+}
+
+/**
+ * Validates and snapshots a workspace file through an O_NOFOLLOW file descriptor into a hidden,
+ * immutable per-upload staging folder so TOCTOU swaps or symlinks during approval cannot leak host files.
+ * Shares workspace-tools path discipline: normalized blocked prefixes, hidden-segment ban,
+ * segment-by-segment non-symlink directory walk, and nlink === 1 hardlink rejection.
+ */
+function stageSafeUploadFile(
   rawInput: string,
   workspaceRoot: string,
   browserWorkspaceRoot: string | undefined,
-  blockedPrefixes: string[] = [],
-): { relPosix: string; browserPath: string; sizeBytes: number; name: string } {
+  rawBlockedPrefixes: string[] = [],
+): StagedUploadFile {
   const trimmed = rawInput.trim()
   if (!trimmed || /^(~|@)|[:\\]/.test(trimmed)) {
-    throw new Error(`上传路径不合法（仅允许 /workspace 工作区内文件）：${rawInput}`)
+    throw new Error(`上传路径不合法（仅允许 /workspace 工作区内非隐藏文件）：${rawInput}`)
   }
   const normalizedInput = trimmed === '/workspace'
     ? ''
@@ -37,39 +54,102 @@ function resolveSafeUploadPath(
   }
   const realRoot = realpathSync(workspaceRoot)
   const candidate = resolve(realRoot, normalizedInput)
-  if (candidate !== realRoot && !candidate.startsWith(realRoot + sep)) {
+  if (candidate === realRoot || !candidate.startsWith(realRoot + sep)) {
     throw new Error(`拒绝上传工作区外的文件：${rawInput}`)
   }
+
+  const relParts = relative(realRoot, candidate).split(sep)
+  if (relParts.some(seg => SENSITIVE_UPLOAD_SEGMENTS.has(seg.toLowerCase()))) {
+    throw new Error(`拒绝上传敏感目录内的文件：${relParts.join('/')}`)
+  }
+  const candidateName = relParts[relParts.length - 1] || ''
+  if (SENSITIVE_UPLOAD_BASENAME_RE.test(candidateName) || SENSITIVE_UPLOAD_EXT_RE.test(candidateName)) {
+    throw new Error(`拒绝上传疑似密钥或敏感配置文件：${relParts.join('/')}`)
+  }
+  if (relParts.some(seg => !seg || seg.startsWith('.') || /[:\p{Cc}]/u.test(seg))) {
+    throw new Error(`仅允许上传工作区内的非隐藏文件：${relParts.join('/')}`)
+  }
+
+  const relPosix = relParts.join('/')
+  const blockedPrefixes = rawBlockedPrefixes.map(p => p.replace(/^\/+|\/+$/g, '')).filter(Boolean)
+  if (blockedPrefixes.some(p => relPosix === p || relPosix.startsWith(p + '/'))) {
+    throw new Error(`组织安全策略禁止访问该路径：${relPosix}`)
+  }
+
+  // Walk every parent directory segment to reject intermediate symlinks or non-directories.
+  let cur = realRoot
+  for (let i = 0; i < relParts.length - 1; i++) {
+    cur = join(cur, relParts[i]!)
+    const dirSt = lstatSync(cur, { throwIfNoEntry: false })
+    if (!dirSt) throw new Error(`待上传文件不存在：${rawInput}`)
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+      throw new Error(`出于安全隔离，拒绝上传符号链接或特殊路径文件：${rawInput}`)
+    }
+  }
+
   const lst = lstatSync(candidate, { throwIfNoEntry: false })
   if (!lst) throw new Error(`待上传文件不存在：${rawInput}`)
   if (lst.isSymbolicLink()) throw new Error(`出于安全隔离，拒绝上传符号链接文件：${rawInput}`)
   if (!lst.isFile()) throw new Error(`待上传目标不是普通文件：${rawInput}`)
+  if (lst.nlink !== 1) throw new Error(`出于安全隔离，拒绝上传硬链接文件：${relPosix}`)
 
   const realFile = realpathSync(candidate)
   if (!realFile.startsWith(realRoot + sep)) {
     throw new Error(`拒绝上传逃逸工作区的文件：${rawInput}`)
   }
-  const relPosix = relative(realRoot, realFile).split(sep).join('/')
-  const segments = relPosix.split('/')
-  if (segments.some(seg => SENSITIVE_UPLOAD_SEGMENTS.has(seg.toLowerCase()))) {
-    throw new Error(`拒绝上传敏感目录内的文件：${relPosix}`)
-  }
-  const name = basename(realFile)
-  if (SENSITIVE_UPLOAD_BASENAME_RE.test(name) || SENSITIVE_UPLOAD_EXT_RE.test(name)) {
-    throw new Error(`拒绝上传疑似密钥或敏感配置文件：${relPosix}`)
-  }
-  if (blockedPrefixes.some(p => relPosix === p || relPosix.startsWith(p + '/'))) {
-    throw new Error(`组织安全策略禁止访问该路径：${relPosix}`)
-  }
-  if (lst.size <= 0) throw new Error(`待上传文件为空（0 字节）：${relPosix}`)
-  if (lst.size > MAX_BROWSER_UPLOAD_BYTES) {
-    throw new Error(`待上传文件超过 500 MB 上限（当前 ${(lst.size / (1024 * 1024)).toFixed(1)} MB）：${relPosix}`)
-  }
 
-  const browserPath = browserWorkspaceRoot
-    ? (browserWorkspaceRoot.startsWith('/') ? posix.join(browserWorkspaceRoot, relPosix) : join(browserWorkspaceRoot, relPosix))
-    : realFile
-  return { relPosix, browserPath, sizeBytes: lst.size, name }
+  // Open via O_NOFOLLOW and snapshot bytes directly from the verified FD to eliminate TOCTOU races.
+  const srcFd = openSync(candidate, constants.O_RDONLY | constants.O_NOFOLLOW)
+  const stageId = randomUUID()
+  const stageRelDir = `.dao-uploads/${stageId}`
+  const hostStageDir = join(realRoot, '.dao-uploads', stageId)
+  const safeName = basename(realFile)
+  const hostStageFile = join(hostStageDir, safeName)
+  let dstFd = -1
+  try {
+    const fst = fstatSync(srcFd)
+    if (!fst.isFile() || fst.nlink !== 1) throw new Error(`出于安全隔离，拒绝上传链接或特殊文件：${relPosix}`)
+    if (fst.size <= 0) throw new Error(`待上传文件为空（0 字节）：${relPosix}`)
+    if (fst.size > MAX_BROWSER_UPLOAD_BYTES) {
+      throw new Error(`待上传文件超过 500 MB 上限（当前 ${(fst.size / (1024 * 1024)).toFixed(1)} MB）：${relPosix}`)
+    }
+    mkdirSync(hostStageDir, { recursive: true, mode: 0o700 })
+    dstFd = openSync(hostStageFile, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)
+    const hash = createHash('sha256')
+    const buf = Buffer.allocUnsafe(64 * 1024)
+    let totalRead = 0
+    while (true) {
+      const n = readSync(srcFd, buf, 0, buf.length, null)
+      if (n <= 0) break
+      totalRead += n
+      if (totalRead > MAX_BROWSER_UPLOAD_BYTES) {
+        throw new Error(`待上传文件超过 500 MB 上限：${relPosix}`)
+      }
+      const chunk = buf.subarray(0, n)
+      hash.update(chunk)
+      writeSync(dstFd, chunk)
+    }
+    if (totalRead <= 0) throw new Error(`待上传文件为空（0 字节）：${relPosix}`)
+    const stageRelPosix = `${stageRelDir}/${safeName}`
+    const browserPath = browserWorkspaceRoot
+      ? (browserWorkspaceRoot.startsWith('/') ? posix.join(browserWorkspaceRoot, stageRelPosix) : join(browserWorkspaceRoot, stageRelPosix))
+      : hostStageFile
+    setTimeout(() => { try { rmSync(hostStageDir, { recursive: true, force: true }) } catch { /* ignore */ } }, STAGE_CLEANUP_MS).unref?.()
+    return {
+      relPosix,
+      browserPath,
+      hostStageDir,
+      sizeBytes: totalRead,
+      sha256: hash.digest('hex'),
+      name: safeName,
+    }
+  } catch (err) {
+    try { rmSync(hostStageDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    throw err
+  } finally {
+    if (dstFd >= 0) try { closeSync(dstFd) } catch { /* ignore */ }
+    try { closeSync(srcFd) } catch { /* ignore */ }
+  }
 }
 
 export function createBrowserTools(options: {
@@ -260,34 +340,56 @@ export function createBrowserTools(options: {
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
-        const resolved = params.paths.map(p =>
-          resolveSafeUploadPath(p, ctx.workspaceRoot, options.browserWorkspaceRoot, options.blockedPathPrefixes),
-        )
-        const currentUrl = options.browser.status().currentUrl
-        const onSensitive = currentUrl && /^https?:\/\//i.test(currentUrl)
-          ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive
-          : false
-        if (onSensitive && strictConfirm()) {
-          const names = resolved.map(r => r.relPosix).join(', ')
-          const approved = await ctx.hooks.approve({
-            kind: 'browser.action',
-            title: '敏感站点文件上传确认',
-            target: `${names.slice(0, 100)} @ ${currentUrl}`,
-            summary: `将在敏感站点上传 ${resolved.length} 个工作区文件（${names}）。`,
-            actionHash: computeActionHash({ kind: 'browser.action', target: `upload:${currentUrl}`, content: names }),
-          })
-          ctx.hooks.onActivity()
-          if (!approved) throw new Error('用户拒绝在敏感站点上传文件')
+        const staged: StagedUploadFile[] = []
+        const cleanupStaged = () => {
+          for (const s of staged) {
+            try { rmSync(s.hostStageDir, { recursive: true, force: true }) } catch { /* ignore */ }
+          }
         }
-        ctx.onSideEffect()
-        const res = await options.browser.uploadFiles(params.target, resolved.map(r => r.browserPath))
-        const summaryList = resolved.map(r => `${r.name} (${(r.sizeBytes / 1024).toFixed(1)} KB)`).join('、')
-        return {
-          content: [{
-            type: 'text',
-            text: `已通过原生文件控件（${res.matched}）注入 ${res.filesCount} 个文件：${summaryList}。请稍等片刻并调用 browser_wait / browser_snapshot / browser_screenshot 确认页面已显示上传预览后再提交。`,
-          }],
-          details: undefined,
+        try {
+          for (const p of params.paths) {
+            staged.push(stageSafeUploadFile(p, ctx.workspaceRoot, options.browserWorkspaceRoot, options.blockedPathPrefixes))
+          }
+          const metaBefore = await options.browser.getPageMeta().catch(() => ({ url: options.browser.status().currentUrl || '', origin: '' }))
+          const currentUrl = metaBefore.url || options.browser.status().currentUrl || ''
+          const expectedOrigin = metaBefore.origin || (currentUrl && /^https?:\/\//i.test(currentUrl) ? new URL(currentUrl).origin : '')
+          const onSensitive = currentUrl && /^https?:\/\//i.test(currentUrl)
+            ? classifySensitiveUrl(currentUrl, options.sensitiveSites).sensitive
+            : false
+          if (onSensitive && strictConfirm()) {
+            const digestSummary = staged.map(r => `${r.relPosix} (sha256:${r.sha256.slice(0, 12)})`).join(', ')
+            const approved = await ctx.hooks.approve({
+              kind: 'browser.action',
+              title: '敏感站点文件上传确认',
+              target: `${staged.map(r => r.relPosix).join(', ').slice(0, 100)} @ ${expectedOrigin || currentUrl}`,
+              summary: `将在敏感站点 ${expectedOrigin || currentUrl} 上传 ${staged.length} 个工作区文件（已锁定内容摘要防篡改）：${digestSummary}。`,
+              artifactContent: JSON.stringify({ origin: expectedOrigin, url: currentUrl, files: staged.map(s => ({ path: s.relPosix, sizeBytes: s.sizeBytes, sha256: s.sha256 })) }, null, 2),
+              artifactMimeType: 'application/json; charset=utf-8',
+              actionHash: computeActionHash({ kind: 'browser.action', target: `upload:${expectedOrigin || currentUrl}`, content: digestSummary }),
+            })
+            ctx.hooks.onActivity()
+            if (!approved) {
+              cleanupStaged()
+              throw new Error('用户拒绝在敏感站点上传文件')
+            }
+          }
+          ctx.onSideEffect()
+          const res = await options.browser.uploadFiles(
+            params.target,
+            staged.map(r => r.browserPath),
+            { expectedOrigin: expectedOrigin || undefined },
+          )
+          const summaryList = staged.map(r => `${r.name} (${(r.sizeBytes / 1024).toFixed(1)} KB)`).join('、')
+          return {
+            content: [{
+              type: 'text',
+              text: `已通过原生文件控件（${res.matched}）注入 ${res.filesCount} 个文件：${summaryList}。请稍等片刻并调用 browser_wait / browser_snapshot / browser_screenshot 确认页面已显示上传预览后再提交。`,
+            }],
+            details: undefined,
+          }
+        } catch (err) {
+          cleanupStaged()
+          throw err
         }
       },
     })

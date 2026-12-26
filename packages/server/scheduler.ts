@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
+  ExecutionMode,
   Job,
   ScheduleEntry,
   ScheduleKind,
@@ -20,6 +21,7 @@ import {
   zoneOrNull,
 } from './cron-tz.ts'
 import { recordAudit } from './db.ts'
+import { assessShellCommand } from './executors/retry-policy.ts'
 import type { NotificationSink } from './notify.ts'
 import { createLocalSandboxedBashOperations, createRemoteSandboxBashOperations } from './sandbox-worker.ts'
 import type { Timeline } from './timeline.ts'
@@ -30,6 +32,11 @@ const TICK_INTERVAL_MS = 15_000
 const SKIP_MISFIRE_GRACE_MS = 15 * 60 * 1000
 const MAX_CONSECUTIVE_FAILURES_BEFORE_PAUSE = 2
 const MAX_RECENT_RUNS_PER_SCHEDULE = 8
+const MAX_GATE_CAPTURE_BYTES = 16 * 1024
+
+export function computeGateCommandHash(command: string): string {
+  return createHash('sha256').update(command.trim()).digest('hex')
+}
 
 interface ScheduleRow {
   id: string
@@ -40,6 +47,7 @@ interface ScheduleRow {
   time_zone: string | null
   misfire_policy: ScheduleMisfirePolicy
   gate_command: string | null
+  gate_approved_hash: string | null
   prompt: string
   enabled: number
   consecutive_failures: number
@@ -112,11 +120,13 @@ export function createScheduler(options: {
   timeline: Timeline
   getSecrets: () => string[]
   isConfigured: () => boolean
+  getExecutionMode?: () => ExecutionMode
+  isSandboxHealthy?: () => boolean
   tickIntervalMs?: number
   skipMisfireGraceMs?: number
   maxConsecutiveFailures?: number
 }) {
-  const { db, dataDir, sandboxSocket, orgPolicy, notify, timeline, getSecrets, isConfigured } = options
+  const { db, dataDir, sandboxSocket, orgPolicy, notify, timeline, getSecrets, isConfigured, getExecutionMode, isSandboxHealthy } = options
   const tickIntervalMs = options.tickIntervalMs ?? TICK_INTERVAL_MS
   const skipMisfireGraceMs = options.skipMisfireGraceMs ?? SKIP_MISFIRE_GRACE_MS
   const maxFailures = options.maxConsecutiveFailures ?? MAX_CONSECUTIVE_FAILURES_BEFORE_PAUSE
@@ -241,6 +251,7 @@ export function createScheduler(options: {
     timeZone?: string | null
     misfirePolicy?: ScheduleMisfirePolicy
     gateCommand?: string | null
+    gateApproved?: boolean
     prompt: string
     enabled?: boolean
   }, actor = 'owner'): ScheduleEntry {
@@ -294,6 +305,15 @@ export function createScheduler(options: {
 
     const misfirePolicy: ScheduleMisfirePolicy = input.misfirePolicy ?? (existing?.misfire_policy === 'skip' ? 'skip' : 'run_once')
     const gateCommand = input.gateCommand?.trim() ? input.gateCommand.trim() : null
+    if (gateCommand && orgPolicy?.denyActionKinds.includes('shell.exec')) {
+      throw new Error('组织策略禁止配置 Shell Cheap Gate 命令')
+    }
+    const gateHash = gateCommand ? computeGateCommandHash(gateCommand) : null
+    const gateApprovedHash = !gateCommand
+      ? null
+      : (actor !== 'agent' || input.gateApproved === true)
+        ? gateHash
+        : (existing?.gate_command === gateCommand && existing.gate_approved_hash === gateHash ? gateHash : null)
     const enabled = input.enabled === false ? 0 : 1
     // Re-enabling or updating a paused schedule clears its previous failure counter & pause reason.
     const consecutiveFailures = enabled === 1 ? 0 : (existing?.consecutive_failures ?? 0)
@@ -301,10 +321,10 @@ export function createScheduler(options: {
 
     db.prepare(`
       INSERT INTO schedules (
-        id, name, kind, cron_expr, run_at, time_zone, misfire_policy, gate_command, prompt,
+        id, name, kind, cron_expr, run_at, time_zone, misfire_policy, gate_command, gate_approved_hash, prompt,
         enabled, consecutive_failures, paused_reason, next_run_at, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         kind = excluded.kind,
@@ -313,6 +333,7 @@ export function createScheduler(options: {
         time_zone = excluded.time_zone,
         misfire_policy = excluded.misfire_policy,
         gate_command = excluded.gate_command,
+        gate_approved_hash = excluded.gate_approved_hash,
         prompt = excluded.prompt,
         enabled = excluded.enabled,
         consecutive_failures = excluded.consecutive_failures,
@@ -328,6 +349,7 @@ export function createScheduler(options: {
       explicitTz,
       misfirePolicy,
       gateCommand,
+      gateApprovedHash,
       prompt,
       enabled,
       consecutiveFailures,
@@ -393,16 +415,39 @@ export function createScheduler(options: {
     return row ? ['queued', 'running', 'waiting'].includes(row.status) : false
   }
 
-  async function evaluateGate(scheduleId: string, command: string, tz: string): Promise<{ shouldTrigger: boolean; output: string; exitCode: number | null }> {
+  function requiresGateApproval(command: string): boolean {
+    const risk = assessShellCommand(command, dataDir)
+    const effectiveMode: ExecutionMode = orgPolicy?.requireWriteApproval
+      ? 'confirm-writes'
+      : (getExecutionMode ? getExecutionMode() : (sandboxSocket ? 'autonomous' : 'confirm-writes'))
+    return effectiveMode === 'confirm-writes' || !sandboxSocket || risk.risky
+  }
+
+  async function evaluateGate(row: ScheduleRow, tz: string): Promise<{ shouldTrigger: boolean; output: string; exitCode: number | null }> {
+    const command = row.gate_command!
     if (orgPolicy?.denyActionKinds.includes('shell.exec')) {
       throw new Error('组织策略禁止执行 Shell Cheap Gate 命令')
     }
+    const cmdHash = computeGateCommandHash(command)
+    if (requiresGateApproval(command) && row.gate_approved_hash !== cmdHash) {
+      throw new Error('定时任务 Gate 命令尚未获得人工审批（处于严格审批/本机无沙箱模式或命中高危命令规则），请在「定时任务」页人工确认后再启用')
+    }
+    if (sandboxSocket && isSandboxHealthy && !isSandboxHealthy()) {
+      throw new Error('执行沙箱当前不可用，已拒绝运行定时任务 Gate 命令')
+    }
     const ops = sandboxSocket
-      ? createRemoteSandboxBashOperations({ socketPath: sandboxSocket, jobId: `gate-${scheduleId}`, getSecrets, tz })
-      : createLocalSandboxedBashOperations({ workspaceRoot, jobId: `gate-${scheduleId}`, getSecrets, tz })
+      ? createRemoteSandboxBashOperations({ socketPath: sandboxSocket, jobId: `gate-${row.id}`, getSecrets, tz })
+      : createLocalSandboxedBashOperations({ workspaceRoot, jobId: `gate-${row.id}`, getSecrets, tz })
     const chunks: Buffer[] = []
+    let capturedBytes = 0
     const res = await ops.exec(command, '/workspace', {
-      onData: buf => chunks.push(buf),
+      onData: buf => {
+        if (capturedBytes >= MAX_GATE_CAPTURE_BYTES) return
+        const remain = MAX_GATE_CAPTURE_BYTES - capturedBytes
+        const slice = buf.length > remain ? buf.subarray(0, remain) : buf
+        chunks.push(slice)
+        capturedBytes += slice.length
+      },
       timeout: 30,
       signal: AbortSignal.timeout(32_000),
     })
@@ -420,9 +465,100 @@ export function createScheduler(options: {
   }
 
   /**
+   * Unified idempotent terminal failure handler across ALL failure paths:
+   * unconfigured model, gate policy/exec denial, enqueue error, job failure/cancel, and crash recovery.
+   */
+  function recordTerminalFailure(
+    scheduleId: string,
+    runId: number,
+    rawError: string,
+    jobId?: string | null,
+    lastStatus: string = 'failed',
+  ) {
+    const errSummary = rawError.slice(0, 240)
+    const finishedAt = Date.now()
+    let auditPayload: {
+      name: string
+      consecutiveFailures: number
+      autoPaused: boolean
+    } | null = null
+
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const runRow = db.prepare('SELECT status FROM schedule_runs WHERE id = ?').get(runId) as { status: string } | undefined
+      if (!runRow || runRow.status !== 'triggered') {
+        db.exec('COMMIT')
+        return
+      }
+      recordRunStatus(runId, 'failed', { finishedAt, error: errSummary, jobId: jobId ?? null })
+      const schedRow = db.prepare('SELECT * FROM schedules WHERE id = ?').get(scheduleId) as unknown as ScheduleRow | undefined
+      if (!schedRow) {
+        db.exec('COMMIT')
+        return
+      }
+      const nextFailures = (schedRow.consecutive_failures ?? 0) + 1
+      const shouldAutoPause = schedRow.kind === 'once' || nextFailures >= maxFailures
+      const pausedReason = shouldAutoPause
+        ? (schedRow.kind === 'once'
+            ? `执行失败：${errSummary}`
+            : `连续失败 ${nextFailures} 次已自动暂停，请检查后手动重新开启（最近原因：${errSummary}）`)
+        : null
+      const clearRunning = jobId && schedRow.running_job_id === jobId ? null : schedRow.running_job_id
+
+      db.prepare(`
+        UPDATE schedules
+        SET last_run_at = COALESCE(last_run_at, ?),
+            last_status = ?,
+            last_gate_skipped = 0,
+            consecutive_failures = ?,
+            enabled = CASE WHEN ? = 1 THEN 0 ELSE enabled END,
+            paused_reason = COALESCE(?, paused_reason),
+            next_run_at = CASE WHEN ? = 1 THEN NULL ELSE next_run_at END,
+            running_job_id = ?,
+            updated_at = ?
+        WHERE id = ?
+      `).run(
+        finishedAt,
+        lastStatus,
+        nextFailures,
+        shouldAutoPause ? 1 : 0,
+        pausedReason,
+        shouldAutoPause ? 1 : 0,
+        clearRunning,
+        finishedAt,
+        schedRow.id,
+      )
+      auditPayload = { name: schedRow.name, consecutiveFailures: nextFailures, autoPaused: shouldAutoPause }
+      db.exec('COMMIT')
+    } catch (err) {
+      db.exec('ROLLBACK')
+      throw err
+    }
+
+    if (auditPayload) {
+      recordAudit(db, 'system', auditPayload.autoPaused ? 'schedule.auto_paused' : 'schedule.failed', {
+        id: scheduleId,
+        name: auditPayload.name,
+        consecutiveFailures: auditPayload.consecutiveFailures,
+        autoPaused: auditPayload.autoPaused,
+        error: errSummary,
+      }, { jobId: jobId ?? undefined })
+
+      void Promise.resolve(notify?.onScheduleFailed?.({
+        scheduleId,
+        name: auditPayload.name,
+        jobId: jobId ?? null,
+        consecutiveFailures: auditPayload.consecutiveFailures,
+        autoPaused: auditPayload.autoPaused,
+        reason: errSummary,
+      })).catch(() => {})
+    }
+  }
+
+  /**
    * Executes one scheduled occurrence (either claimed by tick() or triggered manually).
    * - Scheduled triggers use atomic CAS + `UNIQUE(schedule_id, scheduled_for)` ledger so a scheduled occurrence NEVER double-fires.
-   * - Manual triggers preserve the existing `next_run_at` cadence and optionally bypass Cheap Gate.
+   * - Manual triggers use disjoint negative `scheduled_for` slots and respect active-job concurrency guards.
    */
   async function executeOccurrence(
     row: ScheduleRow,
@@ -432,6 +568,7 @@ export function createScheduler(options: {
       actor: string
       bypassGate?: boolean
       runId?: number
+      expectedUpdatedAt?: number
     },
   ): Promise<{ skipped: boolean; jobId: string | null; gateOutput?: string; reason?: string }> {
     const now = Date.now()
@@ -452,7 +589,7 @@ export function createScheduler(options: {
     let gateContext = ''
     if (row.gate_command && !opts.bypassGate) {
       try {
-        const gate = await evaluateGate(row.id, row.gate_command, effectiveTz)
+        const gate = await evaluateGate(row, effectiveTz)
         if (!gate.shouldTrigger) {
           recordRunStatus(runId, 'gate_skipped', { finishedAt: Date.now() })
           db.prepare('UPDATE schedules SET last_run_at = ?, last_status = ?, last_gate_skipped = 1 WHERE id = ?')
@@ -462,36 +599,44 @@ export function createScheduler(options: {
         }
         gateContext = `\n\n[Cheap Gate 检测命中 | exit=${gate.exitCode ?? 'null'}]\n${gate.output || '（非零退出码，无输出）'}`
       } catch (err) {
-        gateContext = `\n\n[Cheap Gate 执行异常]\n${err instanceof Error ? err.message : String(err)}`
+        const errMsg = err instanceof Error ? err.message : String(err)
+        recordTerminalFailure(row.id, runId, `Cheap Gate 执行被拒绝或失败：${errMsg}`)
+        return { skipped: true, jobId: null, reason: 'gate-error' }
+      }
+
+      // Re-verify schedule state after async gate finishes so edits/deletions/disables during gate are respected.
+      const fresh = db.prepare('SELECT * FROM schedules WHERE id = ?').get(row.id) as unknown as ScheduleRow | undefined
+      const versionChanged = opts.expectedUpdatedAt !== undefined && fresh?.updated_at !== opts.expectedUpdatedAt
+      const disabledWhileWaiting = !fresh || (opts.trigger === 'scheduled' && row.kind !== 'once' && fresh.enabled === 0)
+      if (!fresh || versionChanged || disabledWhileWaiting) {
+        recordRunStatus(runId, 'failed', { error: '定时任务在检测期间已被修改、停用或删除，本次触发已取消', finishedAt: Date.now() })
+        return { skipped: true, jobId: null, reason: 'schedule-changed' }
       }
     }
 
     if (!isConfigured()) {
-      const errText = '尚未配置模型 API Key，无法执行定时任务'
-      recordRunStatus(runId, 'failed', { error: errText, finishedAt: Date.now() })
-      db.prepare('UPDATE schedules SET last_run_at = ?, last_status = ?, last_gate_skipped = 0 WHERE id = ?')
-        .run(now, 'unconfigured', row.id)
-      void Promise.resolve(notify?.onScheduleFailed?.({
-        scheduleId: row.id,
-        name: row.name,
-        consecutiveFailures: (row.consecutive_failures ?? 0) + 1,
-        autoPaused: false,
-        reason: errText,
-      })).catch(() => {})
+      recordTerminalFailure(row.id, runId, '尚未配置模型 API Key，无法执行定时任务', null, 'unconfigured')
       return { skipped: true, jobId: null, reason: 'unconfigured' }
     }
 
     const fullPrompt = `[定时任务 · ${row.name}]\n${row.prompt}${gateContext}`
-    const job = timeline.enqueue(randomUUID(), fullPrompt)
+    let job: Job
+    try {
+      job = timeline.enqueue(randomUUID(), fullPrompt, undefined, { timeZone: effectiveTz })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      recordTerminalFailure(row.id, runId, `任务入队失败：${msg}`)
+      return { skipped: true, jobId: null, reason: 'enqueue-failed' }
+    }
     recordRunStatus(runId, 'triggered', { jobId: job.id })
     db.prepare('UPDATE schedules SET last_run_at = ?, last_status = ?, last_gate_skipped = 0, running_job_id = ? WHERE id = ?')
       .run(now, 'triggered', job.id, row.id)
-    recordAudit(db, opts.actor, 'schedule.triggered', { id: row.id, name: row.name, trigger: opts.trigger }, { jobId: job.id })
+    recordAudit(db, opts.actor, 'schedule.triggered', { id: row.id, name: row.name, trigger: opts.trigger, timeZone: effectiveTz }, { jobId: job.id })
     void Promise.resolve(notify?.onScheduleTriggered?.({ scheduleId: row.id, name: row.name, jobId: job.id })).catch(() => {})
     return { skipped: false, jobId: job.id, gateOutput: gateContext }
   }
 
-  /** Manual run: preserves `next_run_at` cadence and runs immediately. */
+  /** Manual run: preserves `next_run_at` cadence, enforces single active job, and uses disjoint negative run keys. */
   async function runSchedule(
     id: string,
     actor = 'owner',
@@ -499,21 +644,25 @@ export function createScheduler(options: {
   ): Promise<{ skipped: boolean; jobId: string | null; gateOutput?: string }> {
     const row = db.prepare('SELECT * FROM schedules WHERE id = ?').get(id) as unknown as ScheduleRow | undefined
     if (!row) throw new Error('定时任务不存在')
-    // Unique negative/distinct manual timestamp ensures manual runs never collide with scheduled_for slot.
-    let manualStamp = Date.now()
+    if (isJobStillActive(row.running_job_id)) {
+      throw new Error('该定时任务已有正在执行的实例，请等待完成或先停止后再手动触发')
+    }
+    // Strictly negative manual timestamps are mathematically disjoint from positive scheduled epoch timestamps.
+    let manualStamp = -Math.max(1, Date.now())
     while (db.prepare('SELECT 1 FROM schedule_runs WHERE schedule_id = ? AND scheduled_for = ?').get(row.id, manualStamp)) {
-      manualStamp++
+      manualStamp--
     }
     return await executeOccurrence(row, {
       trigger: 'manual',
       scheduledFor: manualStamp,
       actor,
       bypassGate: opts.bypassGate,
+      expectedUpdatedAt: row.updated_at,
     })
   }
 
   /**
-   * Called by timeline's `onJobDone` whenever ANY job finishes.
+   * Called by timeline's `onJobDone` whenever ANY job finishes (completed, failed, cancelled, or startup-recovered).
    * Updates the corresponding `schedule_runs` ledger row, notifies immediately on failure,
    * and auto-pauses repeating schedules after `maxFailures` consecutive failures to prevent blind retry loops.
    */
@@ -521,7 +670,7 @@ export function createScheduler(options: {
     const runRow = db.prepare(
       'SELECT * FROM schedule_runs WHERE job_id = ? ORDER BY id DESC LIMIT 1',
     ).get(job.id) as unknown as ScheduleRunRow | undefined
-    if (!runRow) return
+    if (!runRow || runRow.status !== 'triggered') return
 
     const schedRow = db.prepare('SELECT * FROM schedules WHERE id = ?').get(runRow.schedule_id) as unknown as ScheduleRow | undefined
     if (!schedRow) return
@@ -540,52 +689,64 @@ export function createScheduler(options: {
     }
 
     const errSummary = (job.error || (job.status === 'cancelled' ? '任务已被中止' : '定时任务执行失败')).slice(0, 240)
-    recordRunStatus(runRow.id, 'failed', { finishedAt, error: errSummary })
+    recordTerminalFailure(schedRow.id, runRow.id, errSummary, job.id, job.status === 'cancelled' ? 'cancelled' : 'failed')
+  }
 
-    const nextFailures = (schedRow.consecutive_failures ?? 0) + 1
-    const shouldAutoPause = schedRow.kind === 'once' || nextFailures >= maxFailures
-    const pausedReason = shouldAutoPause
-      ? (schedRow.kind === 'once'
-          ? `执行失败：${errSummary}`
-          : `连续失败 ${nextFailures} 次已自动暂停，请检查后手动重新开启（最近原因：${errSummary}）`)
-      : null
+  /**
+   * Reconciles orphaned `triggered` run ledger rows left by a process crash between CAS claim and `timeline.enqueue()`,
+   * as well as already-terminated jobs whose status wasn't synced back before shutdown.
+   */
+  async function reconcileOrphanedRuns() {
+    const orphans = db.prepare(
+      "SELECT * FROM schedule_runs WHERE status = 'triggered' ORDER BY id ASC",
+    ).all() as unknown as ScheduleRunRow[]
 
-    db.prepare(`
-      UPDATE schedules
-      SET last_status = 'failed',
-          consecutive_failures = ?,
-          enabled = CASE WHEN ? = 1 THEN 0 ELSE enabled END,
-          paused_reason = COALESCE(?, paused_reason),
-          next_run_at = CASE WHEN ? = 1 THEN NULL ELSE next_run_at END,
-          running_job_id = ?,
-          updated_at = ?
-      WHERE id = ?
-    `).run(
-      nextFailures,
-      shouldAutoPause ? 1 : 0,
-      pausedReason,
-      shouldAutoPause ? 1 : 0,
-      clearRunning,
-      finishedAt,
-      schedRow.id,
-    )
+    for (const runRow of orphans) {
+      if (runRow.job_id) {
+        const jobRow = db.prepare('SELECT id, status, error FROM jobs WHERE id = ?').get(runRow.job_id) as
+          | { id: string; status: string; error: string | null }
+          | undefined
+        if (!jobRow) {
+          recordTerminalFailure(runRow.schedule_id, runRow.id, '关联执行任务记录缺失', runRow.job_id)
+        } else if (['completed', 'failed', 'cancelled'].includes(jobRow.status)) {
+          onJobCompleted({
+            id: jobRow.id,
+            seq: 0,
+            prompt: '',
+            status: jobRow.status as Job['status'],
+            output: '',
+            error: jobRow.error,
+            executor: 'pi',
+            createdAt: runRow.started_at,
+            updatedAt: Date.now(),
+            approvals: [],
+          })
+        }
+        continue
+      }
 
-    recordAudit(db, 'system', shouldAutoPause ? 'schedule.auto_paused' : 'schedule.failed', {
-      id: schedRow.id,
-      name: schedRow.name,
-      consecutiveFailures: nextFailures,
-      autoPaused: shouldAutoPause,
-      error: errSummary,
-    }, { jobId: job.id })
-
-    void Promise.resolve(notify?.onScheduleFailed?.({
-      scheduleId: schedRow.id,
-      name: schedRow.name,
-      jobId: job.id,
-      consecutiveFailures: nextFailures,
-      autoPaused: shouldAutoPause,
-      reason: errSummary,
-    })).catch(() => {})
+      // Claimed in DB but crashed BEFORE timeline.enqueue() ran.
+      const schedRow = db.prepare('SELECT * FROM schedules WHERE id = ?').get(runRow.schedule_id) as unknown as ScheduleRow | undefined
+      if (!schedRow) {
+        recordRunStatus(runRow.id, 'failed', { error: '原定时任务已不存在', finishedAt: Date.now() })
+        continue
+      }
+      if (!schedRow.gate_command && (schedRow.enabled === 1 || schedRow.kind === 'once')) {
+        await executeOccurrence(schedRow, {
+          trigger: runRow.trigger,
+          scheduledFor: runRow.scheduled_for,
+          actor: 'scheduler-recovery',
+          runId: runRow.id,
+          expectedUpdatedAt: schedRow.updated_at,
+        }).catch(err => {
+          const msg = err instanceof Error ? err.message : String(err)
+          recordTerminalFailure(schedRow.id, runRow.id, `重启补发失败：${msg}`)
+        })
+      } else {
+        // Had a Gate command (may already have caused side effects) or schedule was disabled -> fail safely without replaying.
+        recordTerminalFailure(schedRow.id, runRow.id, '服务在定时任务检查/入队前意外中断，为避免重复副作用未自动重放')
+      }
+    }
   }
 
   /**
@@ -691,10 +852,11 @@ export function createScheduler(options: {
             scheduledFor,
             actor: 'scheduler',
             runId: claimedRunId,
+            expectedUpdatedAt: nowMs,
           })
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
-          recordRunStatus(claimedRunId, 'failed', { error: msg.slice(0, 240), finishedAt: Date.now() })
+          recordTerminalFailure(row.id, claimedRunId, msg)
         }
       }
     } finally {
@@ -704,8 +866,8 @@ export function createScheduler(options: {
 
   function start() {
     if (timer) return
-    // Immediate startup catch-up scan (for schedules missed during restart/downtime).
-    void tick(Date.now()).catch(() => {})
+    // Reconcile any orphaned runs from an abrupt shutdown, then run immediate catch-up tick.
+    void reconcileOrphanedRuns().then(() => tick(Date.now())).catch(() => {})
     timer = setInterval(() => { void tick(Date.now()).catch(() => {}) }, tickIntervalMs)
     timer.unref?.()
   }
@@ -724,6 +886,8 @@ export function createScheduler(options: {
     remove,
     runSchedule,
     onJobCompleted,
+    reconcileOrphanedRuns,
+    requiresGateApproval,
     getUserTimeZone,
     setUserTimeZone,
     resolveEffectiveZone,
