@@ -806,7 +806,12 @@ function startDesktop() {
       if (process.platform === 'darwin') {
         wc.on('did-finish-load', () => {
           void wc.insertCSS(`
-            .rail { width: 76px !important; padding-top: 46px !important; -webkit-app-region: drag; }
+            @media (min-width: 641px) {
+              .rail { width: 89px !important; padding-top: 48px !important; -webkit-app-region: drag; }
+            }
+            @media (max-width: 640px) {
+              .stage-header { padding-left: 88px !important; }
+            }
             .rail button, .stage-header button, header button { -webkit-app-region: no-drag; }
             .stage-header { height: 48px; -webkit-app-region: drag; }
             header { padding-top: 38px !important; -webkit-app-region: drag; }
