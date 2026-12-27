@@ -1,103 +1,195 @@
-# 道（dao）— 自部署单会话自主智能体运行时
+<div align="center">
 
-*Self-Hosted Single-Session Autonomous Agent Runtime for Individuals & Enterprises*
+<a href="#quickstart">
+  <img src="docs/assets/dao-hero.gif" alt="Dao — Self-Hosted Autonomous Personal Assistant" width="840" />
+</a>
 
-> **执（zhi）** 负责「执会话之端」——本地优先的 AI 编程会话归档与跨工具无损续聊；
-> **道（dao）** 负责「大道至简」——全云端执行、单会话单智能体、零信任私网、外围纵深隔离与确定性审批门禁的自部署个人与企业助理。
+<br />
 
----
+**English** · **[简体中文](README.zh-CN.md)**
 
-## 为什么做 `dao`
+<p>
+  <a href="https://github.com/Joeycz/dao/releases"><img src="https://img.shields.io/badge/version-v0.9.0-3f7a63?style=flat-square" alt="Version v0.9.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4f6b5f?style=flat-square" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/node-%3E%3D24.12-2d634f?style=flat-square" alt="Node.js >= 24.12" />
+  <img src="https://img.shields.io/badge/tests-88%20passing-3f7a63?style=flat-square" alt="88 Automated Tests" />
+  <img src="https://img.shields.io/badge/deployment-100%25%20Self--Hosted-22302b?style=flat-square" alt="100% Self-Hosted" />
+</p>
 
-1. **终端 CLI 智能体太脆弱**：需要人实时盯着，合上笔记本即中断，缺乏后台队列、长期记忆、主动通知与可审计的副作用门禁。
-2. **多会话 / 多 Bot 平台太重**：大量项目文件夹、多 Bot 交接与重壳管理后台带来极高的心智与维护成本。
-3. **云端个人智能体不可私有化**：单 Bot + 单连续时间线 + 后台隔离执行 + 审批卡已被验证是极简高信任范式，但闭源方案强绑定公有云。
+<p>
+  <strong>One user. One long-lived autonomous assistant. One continuous timeline — running 24/7 on your own server.</strong><br />
+  Close your laptop and walk away. Dao keeps browsing, researching, scheduling, and preparing deliverables in the background, notifying you only when it finishes or needs your decision.
+</p>
 
-`dao` 的目标是：**安装足够简单、部署完全自主、运行足够可靠、权限值得信任、交互足够自然**——任何个人或企业都能自部署的 Muse 式个人自主助理。
-
----
-
-## 核心能力矩阵（`v0.9.0` 工程收敛版）
-
-| 版本里程碑 | 核心能力 | 关键安全与工程机制 |
-| --- | --- | --- |
-| **`v0.1.0`** | 单会话内核、零信任私网与云端引导 | SQLite WAL + 版本化迁移、游标分页 + `artifacts` 懒加载、增量 SSE、三权解耦一次性配对码、Desktop 云服务引导 |
-| **`v0.2.0`** | 工位全自主 + 外围零信任纵深防御 | 完整工作区工具、`dao-sandbox` 独立容器（零 `/data`、零 API Key）、控制面出境 LLM 代理（`llm-proxy.ts`）、本机内核调用者防伪（`localcaller.ts`） |
-| **`v0.3.0`** | 单会话长周期运行底座 | 多模型角色路由与自动降级、真长期记忆与 LLM 预压缩刷新、`sub_run` 隔离上下文子任务、运行中实时插话纠偏 |
-| **`v0.4.0`** | 外部连接器、凭证金库与主动巡检 | 标准 MCP Host（Stdio & Streamable HTTP）、内置 `web_fetch` / `web_search`、三级凭证金库（`auto`/`ask`/`never` + 一键急停）、Cron + 确定性 Cheap Gate |
-| **`v0.5.0`–`v0.7.0`** | 可接管云端浏览器、隐私盲填与受控桌面操控 | Xvfb 有头浏览器容器、ARIA 树（`@eN`）、CDP Isolated World 隐私盲填、Screencast 实时接管与中文 IME、Desktop 反向通道 + Local Guard（`cua-driver`） |
-| **`v0.8.0`** | 克制三栏工作台与独立设置页 | 极窄图标导航栏、对话内嵌实时浏览器预览卡、可折叠抽屉、独立四栏设置页 |
-| **`v0.9.0`** | **工程稳定性、安全纵深加固与体验收敛** | **本机无沙箱默认 `confirm-writes` + 沙箱健康探测（故障不降级本机）**；**三部署 Profile（`native-local` / `docker-local` / `private-mesh`）+ 统一 `name: dao` Compose 数据卷 + 三网段容器隔离 + POSIX 兼容 `cloud-init.yaml`**；**全连接统一会话撤销（SSE / 浏览器流 / Desktop 通道）**；**Isolated World 失败严格拒绝降级 + 分级登录态清理（普通站点保留登录，银行/云控制台自动清理）+ 接管互斥锁**；**等待态独立超时与 `waitingReason` + SSE `bootId` 重启强同步 + 不可变积压合并**；**自有客户端主动通知（Desktop 系统原生通知 + Web 通知 + 移动端推送令牌接口）**；**SQLite v4（排队模型持久化、私有模型禁止静默外溢至公有云、尝试记录）+ 统一 SSRF DNS/重定向防护 + 按源隔离凭证租约 + 容器默认禁用控制面 Stdio MCP**；**`deliver_file` 统一交付物预览与下载（含 Desktop 安全放行）**；**`doctor / backup / restore / diagnostics` 运维闭环**；**`pi.ts` 模块化拆分与移动端 v1 协议能力发现（`/api/capabilities`）** |
+</div>
 
 ---
 
-## 快速体验与自部署
+## See Dao in Action
 
-所有部署模式均自动内置官方 Pi SDK，无需提前安装独立 Agent CLI，默认配置国内镜像加速（npmmirror / Electron 镜像）。
+<div align="center">
+  <img src="docs/assets/dao-demo-workspace.gif" alt="Dao Interactive Workspace Demo — Attachments, Cloud Browser, Deliverables, Approval & OAuth Models" width="840" />
+</div>
 
-### 1. 本机快速体验（适合先试用，默认写前确认）
+<br />
+
+<table>
+  <tr>
+    <td width="210" align="center" valign="middle">
+      <img src="docs/assets/dao-icon-motion.gif" alt="Dao 3D WebGL Ink-in-Water App Icon" width="168" />
+    </td>
+    <td valign="middle">
+      <h3>Living 3D Ink-in-Water Presence</h3>
+      <p>
+        Instead of a noisy developer console or a cartoonish bot avatar, Dao renders a real-time <strong>3D volumetric WebGL ink-in-water presence</strong> (<em>InkOrb</em>) that shifts fluidly across states:
+      </p>
+      <ul>
+        <li><strong>Idle</strong> — calm, breathing Xuan-paper ink plume ready for delegation.</li>
+        <li><strong>Working</strong> — swirling Taiji-like vortex while running background tools &amp; cloud browsing.</li>
+        <li><strong>Waiting</strong> — warm cinnabar-vermilion ripple signaling a human approval, login, or takeover.</li>
+        <li><strong>Done</strong> — gentle ink diffusion settling back once deliverables arrive.</li>
+      </ul>
+      <p>
+        Native <strong>macOS Desktop App</strong> with frameless traffic-light chrome, built-in userspace private mesh (<code>tsnet</code>, zero system VPN required), and matching WebGL-rendered app icon.
+      </p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Why Dao
+
+- **CLI agents are fragile**: close your terminal and the task dies; no durable queue, no scheduled check-ins, no remote browser takeover, and no audited boundary for risky actions.
+- **Multi-bot platforms are bloated**: dozens of threads, bot handoffs, and admin dashboards turn a personal assistant into a second job.
+- **Cloud assistants lock you in**: Dao brings the clean single-timeline autonomous assistant experience to **your own hardware, your own private mesh, and your own AI accounts** with zero dependency on any Dao cloud service.
+
+---
+
+## Key Capabilities
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>Continuous Single-Timeline Runtime</h4>
+      <ul>
+        <li>Durable SQLite WAL timeline with cursor pagination &amp; incremental SSE replay</li>
+        <li>Mid-run live steering without aborting the active job</li>
+        <li>Long-term memory (<code>MEMORY.md</code> + FTS5) with automatic pre-compaction archiving</li>
+        <li>Timezone-aware cron &amp; one-shot scheduler with misfire catch-up and cheap shell gates</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h4>Attachments, Cloud Browser &amp; Deliverables</h4>
+      <ul>
+        <li>Drag-and-drop, paste, or pick <strong>any file type</strong> (images, PDF, Office, CSV, ZIP, code); multimodal models see images natively</li>
+        <li>Headful Xvfb Chromium with single-tab reuse, chronological inline preview cards &amp; fullscreen live takeover</li>
+        <li><strong>CDP Isolated World Blind Fill</strong>: enter passwords/OTPs without secrets ever entering LLM context</li>
+        <li>First-class <code>deliver_file</code> cards with in-chat preview &amp; authenticated download</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>Flexible AI Models &amp; Subscription Login</h4>
+      <ul>
+        <li>Built on official <strong>Pi SDK</strong> (no reinvented tool loop)</li>
+        <li><strong>Automatic model discovery</strong> (<code>/v1/models</code>) for OpenAI-compatible &amp; Anthropic-compatible gateways</li>
+        <li>Built-in <strong>OAuth subscription login</strong> for <strong>Codex (ChatGPT Plus/Pro)</strong>, <strong>Claude Code (Claude Pro/Max)</strong>, <strong>GitHub Copilot</strong>, and <strong>Kimi Code</strong></li>
+        <li>Multi-provider failover with strict <code>private → external</code> data-boundary isolation</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h4>Zero-Trust Mesh &amp; Defense in Depth</h4>
+      <ul>
+        <li>Self-hosted <strong>Headscale + embedded DERP</strong> (<code>443/tcp</code> &amp; <code>3478/udp</code>); no public Web/API port needed</li>
+        <li>Desktop bundles a userspace <code>tsnet</code> helper — paste one <code>dao://join</code> link and connect without touching system Tailscale</li>
+        <li>Control Plane (<code>dao</code>) and Agent Workstation (<code>sandbox</code>) split into isolated containers &amp; networks</li>
+        <li>3-tier encrypted Secrets Vault (<code>auto</code> / <code>ask</code> / <code>never</code>), MCP Host, and Desktop global kill switch (<code>Cmd+Shift+K</code>)</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Architecture & Security Boundary
+
+<div align="center">
+  <img src="docs/assets/dao-architecture.svg" alt="Dao Zero-Trust Self-Hosted Architecture" width="880" />
+</div>
+
+### Honest Security Boundaries
+- **Control Plane vs. Workstation Isolation**: In Docker / Private Mesh modes, the Control Plane (`dao`) owns `dao.db`, encrypted provider keys, OAuth tokens, and the Secrets Vault, while the Agent Workstation (`sandbox`, housing the execution shell and headful Chromium) has **zero access** to `/data`, API keys, or host PIDs, and is blocked from reaching internal control-plane endpoints.
+- **Shared Workstation Boundary (Deploy on a Clean Host)**: To keep file workflows (`browser_upload`, `/workspace/uploads/`, `/workspace/downloads/`) seamless, the sandbox shell and cloud browser share `/workspace` inside the workstation container. We recommend deploying Dao on a dedicated clean host and avoiding banking/root cloud consoles in the same browser session as untrusted scripts.
+- **Native Local Mode**: Defaults to `confirm-writes` (per-action approval) with local kernel caller verification and high-risk command guards; use Docker mode for autonomous execution.
+
+---
+
+<a id="quickstart"></a>
+
+## Quickstart (3 Self-Hosted Modes)
+
+All modes ship with the official Pi SDK pre-bundled (no separate Agent CLI needed) and support domestic mirror acceleration out of the box.
+
+### 1. Local Quick Trial (macOS / Linux)
 ```bash
+git clone https://github.com/Joeycz/dao.git && cd dao
 ./install.sh local
 ```
 
-### 2. Docker 完整部署（推荐：隔离控制面 + 统一智能体工作站容器）
-> **部署安全建议**：请优先将 Dao 部署在一台**独立、不存放敏感宿主机数据的干净服务器**上。控制面（`dao`）与智能体工作站（`sandbox`，内置沙箱与 Xvfb 有头浏览器）运行在独立容器与隔离网络中；工作站内部共享 `/workspace` 以确保图片/视频上传与下载无阻，控制面保存的数据库、模型密钥和凭证金库与工作站物理隔离。
-
+### 2. Full Docker Deployment (Recommended for NAS / Home Server / VPS)
 ```bash
+git clone https://github.com/Joeycz/dao.git && cd dao
 ./install.sh docker
-# 新购 Ubuntu 24.04 云主机零 SSH 初始化：直接将 deploy/cloud-init.yaml 贴入云厂商 User Data
+# Zero-SSH Ubuntu 24.04 cloud provisioning: paste deploy/cloud-init.yaml into User Data
 ```
 
-### 3. 自建 Headscale 零信任私网部署（与 Docker 单机版共享同一套业务数据卷）
+### 3. Self-Hosted Private Mesh (Headscale + Embedded DERP)
+Shares the exact same business data volumes as Docker local mode — switch back and forth without losing history, memories, or credentials.
 ```bash
-# 公网 443 自动签发证书模式
+# Automatic ACME TLS on 443/tcp + STUN on 3478/udp
 ./install.sh mesh mesh.example.com
 
-# 国内云主机无 443 / 前置 Nginx·Caddy 反代模式
+# Behind an existing reverse proxy (Nginx / Caddy)
 DAO_MESH_TLS=proxy ./deploy/mesh/mesh.sh up mesh.example.com
 
-# 邀请设备入网 & 签发 10 分钟一次性应用配对码
-./deploy/mesh/mesh.sh invite
-./deploy/mesh/mesh.sh pair
+# Generate one-click join link for Dao Desktop & one-time pairing code
+./deploy/mesh/mesh.sh join-link
 ```
 
-### 4. 日常运维、在线备份与故障诊断
+### 4. macOS Desktop App
 ```bash
-./install.sh status               # 查看运行状态
-./install.sh doctor               # 检查 SQLite / 沙箱 / 浏览器 / 模型 / 磁盘
-./install.sh backup               # SQLite VACUUM INTO 一致性快照 + SHA-256 校验（默认写入 ~/.dao-backups）
-./install.sh restore <备份.tar.gz> # 停服校验完整性并恢复（默认吊销快照中旧设备会话，并保留原数据目录）
-./install.sh update               # 先自动备份（失败即中止升级），再更新代码/镜像并重启
-./install.sh pair [设备名]         # 签发新设备连接串
+npm run desktop          # Run in development mode
+npm run desktop:package  # Build standalone macOS Dao.app with built-in tsnet & WebGL icon
+```
+
+### 5. Day-2 Operations & Maintenance
+```bash
+./install.sh status               # Service health & status
+./install.sh doctor               # Check SQLite, sandbox, Chromium, provider & disk
+./install.sh backup               # Online SQLite VACUUM INTO snapshot + SHA-256 checksum
+./install.sh restore <file.tar.gz> # Verified restore (revokes stale device sessions)
+./install.sh update               # Auto-backup first, then rebuild & restart
+./install.sh pair [device-name]   # Issue 10-minute one-time pairing link
 ```
 
 ---
 
-## 安全边界诚实说明
-
-- **控制面与工作站物理隔离（推荐干净服务器部署）**：Docker / Private Mesh 模式下，控制面（`dao`）与统一智能体工作站（`sandbox`，内置沙箱工具链 + Xvfb 有头浏览器）运行在独立容器与分离网络中；工作站无 `/data`、无 `dao.db`、无真实模型 API Key、无凭证金库、无 `host-net` 路由，且控制面主动阻断内部容器 peer 访问 `dao:5370`。
-- **工作站内共享信任边界**：为避免多容器文件割裂、让图片/视频上传（`browser_upload`）与浏览器下载（`/workspace/downloads/`）对普通用户顺畅无阻，工作站内的执行沙箱与云端浏览器共享同一容器与 `/workspace` 文件系统。因此推荐部署在独立干净服务器上，并避免在同一浏览器会话中登录核心云控制台/网银的同时运行不可信外部脚本。
-- **本机无沙箱模式**：`native-local` 模式默认启用 `confirm-writes` 逐次确认，并结合本机内核调用者识别与高危命令拦截，但不等同于 OS 级强沙箱；高自主场景请使用 Docker 容器部署。
-- **平台验证范围**：Server / Web / macOS Desktop 及 `cua-driver` CLI 已在 macOS 环境完成验证；Windows / Linux 桌面客户端的本机驱动权限尚未真机验收，详见 `docs/04-mobile-protocol-and-v09-architecture.md`。
-
----
-
-## 检查与测试
+## Development & Verification
 
 ```bash
-npm run check
-npm test
+npm run check   # Strict TypeScript check
+npm test        # Build web bundle & run all 88 automated tests
 ```
 
----
+## Documentation
 
-## 文档索引
-
-- [01 — 竞品与标杆工程深度调研](docs/01-landscape-and-benchmark-research.md)
-- [02 — Dao 架构、执行器、私网与零信任安全设计方案](docs/02-architecture-and-security-design.md)
-- [03 — Dao 技术选型、工程清单与分阶段路线图](docs/03-tech-stack-and-phased-roadmap.md)
-- [04 — v0.9 移动端协议 v1、长任务跨重启恢复与私网演进评估](docs/04-mobile-protocol-and-v09-architecture.md)
-- [architecture-diagram.html](docs/architecture-diagram.html) — 单文件可交互式架构设计图
+- [01 — Landscape & Benchmark Research](docs/01-landscape-and-benchmark-research.md)
+- [02 — Architecture, Executor, Private Mesh & Zero-Trust Design](docs/02-architecture-and-security-design.md)
+- [03 — Tech Stack, Engineering Inventory & Roadmap](docs/03-tech-stack-and-phased-roadmap.md)
+- [04 — Mobile v1 Protocol, Restart Recovery & Mesh Evolution](docs/04-mobile-protocol-and-v09-architecture.md)
+- [Interactive Architecture Diagram](docs/architecture-diagram.html)
 
 ---
 

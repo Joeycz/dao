@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-label="Dao Self-Hosted Architecture">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fffdf8"/>
+      <stop offset="55%" stop-color="#faf7f0"/>
+      <stop offset="100%" stop-color="#efe8da"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5 z" fill="#3f7a63"/>
+    </marker>
+    <marker id="arrowWarn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5 z" fill="#d86636"/>
+    </marker>
+    <style>
+      .t-title { font: 700 14px -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; fill: #1e2c27; }
+      .t-card  { font: 700 12.5px -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; fill: #1e2c27; }
+      .t-sub   { font: 500 10.8px -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; fill: #5c6c66; }
+      .t-pill  { font: 600 10.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif; fill: #2f6551; }
+      .t-warn  { font: 600 10.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif; fill: #b84e22; }
+      .t-label { font: 600 11px -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; fill: #3f7a63; }
+      .t-zone  { font: 700 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif; fill: #63746e; letter-spacing: 0.05em; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="2" y="2" width="956" height="396" rx="22" fill="url(#bg)" stroke="#dfd8ca" stroke-width="1.5"/>
+
+  <!-- Column 1: Your Devices -->
+  <rect x="22" y="24" width="234" height="352" rx="16" fill="#ffffff" stroke="#e4ddd0" stroke-width="1.2"/>
+  <text x="38" y="50" class="t-zone">YOUR DEVICES · 你的终端</text>
+
+  <rect x="36" y="68" width="206" height="82" rx="12" fill="#f6faf8" stroke="#cde0d7"/>
+  <text x="50" y="92" class="t-title">macOS Desktop App</text>
+  <text x="50" y="112" class="t-sub">Built-in tsnet · Zero VPN setup</text>
+  <text x="50" y="130" class="t-sub">Native alerts · Local CUA guard</text>
+
+  <rect x="36" y="166" width="206" height="80" rx="12" fill="#f6faf8" stroke="#cde0d7"/>
+  <text x="50" y="190" class="t-title">Web &amp; Mobile Web</text>
+  <text x="50" y="210" class="t-sub">Single-timeline SSE · Takeover</text>
+  <text x="50" y="228" class="t-sub">Attachments · Deliverables</text>
+
+  <rect x="36" y="262" width="206" height="96" rx="12" fill="#fdf8f4" stroke="#f0d5c7"/>
+  <text x="50" y="286" class="t-title">Human-Only Boundary</text>
+  <text x="50" y="306" class="t-sub">One-time pair · Session revoke</text>
+  <text x="50" y="324" class="t-sub">Approval hash · Blind secret fill</text>
+  <text x="50" y="344" class="t-warn">Global Kill Switch (Cmd+Shift+K)</text>
+
+  <!-- Mesh Connector -->
+  <rect x="259" y="102" width="60" height="22" rx="8" fill="#e5f0eb"/>
+  <text x="289" y="117" text-anchor="middle" class="t-pill">WireGuard</text>
+  <line x1="258" y1="140" x2="316" y2="140" stroke="#3f7a63" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="316" y1="160" x2="258" y2="160" stroke="#3f7a63" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+
+  <!-- Column 2: Self-Hosted Server Container -->
+  <rect x="320" y="24" width="618" height="352" rx="16" fill="#ffffff" stroke="#d5cfc2" stroke-width="1.4"/>
+  <text x="338" y="50" class="t-zone">YOUR SELF-HOSTED SERVER · 自部署服务器 (ZERO CLOUD LOCK-IN)</text>
+
+  <!-- Headscale Gateway Strip -->
+  <rect x="338" y="68" width="582" height="54" rx="12" fill="#eef6f2" stroke="#c8dfd4"/>
+  <text x="354" y="91" class="t-title">Headscale + Embedded DERP + Gateway</text>
+  <text x="354" y="110" class="t-sub">443/tcp (TLS) &amp; 3478/udp (STUN) · No public HTTP API exposed</text>
+  <rect x="794" y="82" width="112" height="26" rx="13" fill="#3f7a63"/>
+  <text x="850" y="99" text-anchor="middle" style="font: 600 11px -apple-system,BlinkMacSystemFont,sans-serif; fill: #ffffff;">Zero-Trust Mesh</text>
+
+  <!-- Arrow from Gateway to Control Plane -->
+  <line x1="472" y1="122" x2="472" y2="150" stroke="#3f7a63" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="484" y="141" class="t-label">Unix Socket + Identity</text>
+
+  <!-- Control Plane Container -->
+  <rect x="338" y="154" width="276" height="204" rx="13" fill="#faf7f0" stroke="#3f7a63" stroke-width="1.5"/>
+  <text x="354" y="178" class="t-title">Control Plane (dao)</text>
+  <text x="354" y="196" class="t-sub">Trusted · Holds encrypted secrets &amp; state</text>
+
+  <rect x="352" y="209" width="248" height="31" rx="8" fill="#ffffff" stroke="#e4ddd0"/>
+  <text x="364" y="229" class="t-sub">Pi SDK Runtime · OAuth (Codex / Claude)</text>
+
+  <rect x="352" y="248" width="248" height="31" rx="8" fill="#ffffff" stroke="#e4ddd0"/>
+  <text x="364" y="268" class="t-sub">SQLite WAL · Long-Term Memory + FTS5</text>
+
+  <rect x="352" y="287" width="248" height="31" rx="8" fill="#ffffff" stroke="#e4ddd0"/>
+  <text x="364" y="307" class="t-sub">Vault · Cron Scheduler · Egress LLM Proxy</text>
+
+  <text x="354" y="342" class="t-pill">✓ AES-256-GCM Keys · Strict Approval Gate</text>
+
+  <!-- Isolation Boundary Arrows -->
+  <line x1="614" y1="224" x2="660" y2="224" stroke="#3f7a63" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="637" y="214" text-anchor="middle" class="t-pill">RPC</text>
+  <line x1="614" y1="280" x2="660" y2="280" stroke="#d86636" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrowWarn)"/>
+  <text x="637" y="270" text-anchor="middle" class="t-warn">CDP</text>
+
+  <!-- Workstation Container -->
+  <rect x="664" y="154" width="256" height="204" rx="13" fill="#f7f9f8" stroke="#b9ccc4" stroke-width="1.5" stroke-dasharray="6 3"/>
+  <text x="680" y="178" class="t-title">Agent Workstation (sandbox)</text>
+  <text x="680" y="196" class="t-sub">Isolated container · Zero DB / Zero Keys</text>
+
+  <rect x="678" y="209" width="228" height="46" rx="8" fill="#ffffff" stroke="#dce5e1"/>
+  <text x="690" y="229" class="t-card">Execution Sandbox</text>
+  <text x="690" y="246" class="t-sub">Python · Bash · Git · /workspace</text>
+
+  <rect x="678" y="266" width="228" height="50" rx="8" fill="#ffffff" stroke="#dce5e1"/>
+  <text x="690" y="286" class="t-card">Headful Cloud Browser (Xvfb)</text>
+  <text x="690" y="304" class="t-sub">ARIA @eN · Live Stream · Isolated Fill</text>
+
+  <text x="680" y="342" class="t-warn">✕ No /data · No API Keys · No Host PID</text>
+</svg>
