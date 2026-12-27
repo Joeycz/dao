@@ -127,6 +127,7 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
     shutdownGraceMs: positiveInt(env.DAO_SHUTDOWN_GRACE_MS, 5_000, 'DAO_SHUTDOWN_GRACE_MS'),
     maxSsePerSession: positiveInt(env.DAO_MAX_SSE_PER_SESSION, 5, 'DAO_MAX_SSE_PER_SESSION'),
     compactThresholdBytes: positiveInt(env.DAO_COMPACT_THRESHOLD_BYTES, 180 * 1024, 'DAO_COMPACT_THRESHOLD_BYTES'),
+    maxUploadBytes: positiveInt(env.DAO_MAX_UPLOAD_BYTES, 25 * 1024 * 1024, 'DAO_MAX_UPLOAD_BYTES'),
     retryDelaysMs: [2000, 5000, 10000],
     searchEndpoint: env.DAO_SEARCH_URL?.trim() || undefined,
     browserWsEndpoint: env.DAO_BROWSER_WS_ENDPOINT?.trim() || undefined,

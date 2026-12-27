@@ -132,7 +132,7 @@ function buildAgentDeployPrompt(providerName, mode = 'mesh-acme') {
 
 function isAllowedAppRequestUrl(rawUrl, activeOrigin) {
   if (typeof rawUrl !== 'string') return false
-  if (rawUrl.startsWith('data:')) return true
+  if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) return true
   try {
     return new URL(rawUrl).origin === activeOrigin
   } catch {
@@ -144,7 +144,7 @@ function isAllowedDownloadUrl(rawUrl, activeOrigin) {
   if (typeof rawUrl !== 'string' || !activeOrigin) return false
   try {
     const u = new URL(rawUrl)
-    return u.origin === activeOrigin && /^\/api\/artifacts\/[a-f0-9-]{36}\/download$/i.test(u.pathname)
+    return u.origin === activeOrigin && /^\/api\/(artifacts|uploads)\/[a-f0-9-]{36}\/download$/i.test(u.pathname)
   } catch {
     return false
   }

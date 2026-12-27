@@ -1,13 +1,24 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  ArrowRight, ArrowUp, Brain, Check, Clock, CornerDownRight, Cpu, Eye, EyeOff,
-  FilePenLine, Globe, KeyRound, Laptop, ListChecks, MessageSquare, PanelRight, Settings, ShieldCheck, WifiOff, X,
+  ArrowRight, ArrowUp, Brain, Check, Clock, CornerDownRight, Eye, EyeOff,
+  FilePenLine, FileText, Globe, KeyRound, Laptop, ListChecks, Loader2, MessageSquare, PanelRight, Paperclip, Settings, ShieldCheck, UserCheck, WifiOff, X,
 } from 'lucide-react'
-import type { ProviderApi, ProviderStatus } from '../shared/protocol.ts'
+import type { JobAttachment, ProviderApi, ProviderStatus } from '../shared/protocol.ts'
 import { BlindInputModal, RemoteBrowserModal, useLiveBrowserStream, type LiveBrowserFrame } from './BrowserModals.tsx'
-import { requestId, useServer, type ClientState, type GetArtifact, type Post } from './client.ts'
+import {
+  requestId,
+  useServer,
+  type ClientState,
+  type DiscoverModels,
+  type GetArtifact,
+  type GetOAuthFlow,
+  type ListOAuthProviders,
+  type Post,
+  type UploadFile,
+} from './client.ts'
 import { deriveInkMood, InkOrb, type InkMood } from './InkOrb.tsx'
+import { ModelPicker, OAuthLoginPanel } from './ProviderTools.tsx'
 import { RightDrawer, type DrawerTab } from './RightDrawer.tsx'
 import { SettingsPage } from './SettingsPage.tsx'
 import { Timeline, type OpenBrowserTarget } from './Timeline.tsx'
@@ -181,18 +192,27 @@ function readSavedTestConnection(instanceId: string): boolean {
   }
 }
 
-function ModelSetup({ state, post, applyProvider, onClose }: {
+function ModelSetup({ state, post, discoverModels, listOAuthProviders, getOAuthFlow, applyProvider, onClose }: {
   state: ClientState
   post: Post
+  discoverModels: DiscoverModels
+  listOAuthProviders: ListOAuthProviders
+  getOAuthFlow: GetOAuthFlow
   applyProvider: (p: ProviderStatus) => void
   onClose?: () => void
 }) {
+  const primaryEntry = state.providers.find(p => p.enabled) ?? state.providers[0]
+  const [setupMode, setSetupMode] = useState<'api_key' | 'oauth'>(() => (
+    primaryEntry?.authType === 'oauth' ? 'oauth' : 'api_key'
+  ))
   const normalizedUrl = (state.baseUrl || '').replace(/\/+$/, '')
   const namedPresets = PROVIDER_PRESETS.filter(p => p.id !== 'custom')
   const matchedPreset = namedPresets.find(p => p.baseUrl.replace(/\/+$/, '') === normalizedUrl)?.id
   const initialPreset = matchedPreset ?? (state.configured || (normalizedUrl && normalizedUrl !== 'https://api.deepseek.com') ? 'custom' : 'deepseek')
   const [preset, setPreset] = useState<string>(initialPreset)
-  const [apiProtocol, setApiProtocol] = useState<ProviderApi>(state.api || 'openai-completions')
+  const [apiProtocol, setApiProtocol] = useState<ProviderApi>(
+    state.api === 'anthropic-messages' ? 'anthropic-messages' : 'openai-completions',
+  )
   const [baseUrl, setBaseUrl] = useState(state.baseUrl || 'https://api.deepseek.com')
   const [model, setModel] = useState(state.model || 'deepseek-chat')
   const [apiKey, setApiKey] = useState('')
@@ -250,88 +270,129 @@ function ModelSetup({ state, post, applyProvider, onClose }: {
   return <main className="welcome">
     {!onClose && <StepBar step={3} />}
     <h1>{onClose ? '修改 AI 服务' : '连接你的 AI 服务'}</h1>
-    <p>密钥会加密保存在你自己的服务器上，保存后立即生效。</p>
+    <p>登录凭证或访问密钥会加密保存在你自己的服务器上，保存后立即生效。</p>
 
-    <div className="preset-grid" role="radiogroup" aria-label="AI 服务选择">
-      {PROVIDER_PRESETS.map(item => (
-        <button
-          key={item.id}
-          type="button"
-          role="radio"
-          aria-checked={preset === item.id}
-          className={`preset-card ${preset === item.id ? 'selected' : ''}`}
-          onClick={() => pickPreset(item.id)}
-        >
-          <strong>{item.title}</strong>
-          <span>{item.note}</span>
-        </button>
-      ))}
+    <div className="setup-mode-tabs" role="tablist" aria-label="连接方式">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={setupMode === 'api_key'}
+        className={setupMode === 'api_key' ? 'active' : ''}
+        onClick={() => setSetupMode('api_key')}
+      >
+        <KeyRound size={15} />访问密钥（API Key）
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={setupMode === 'oauth'}
+        className={setupMode === 'oauth' ? 'active' : ''}
+        onClick={() => setSetupMode('oauth')}
+      >
+        <UserCheck size={15} />账号直接登录（Codex / Claude 等）
+      </button>
     </div>
 
-    <form className="pair setup-form" onSubmit={event => void handleSubmit(event)}>
-      <label htmlFor="apiKey">
-        访问密钥 {state.keyHint ? <small className="inline-hint">（当前已保存 {state.keyHint}，留空保持不变）</small> : null}
-      </label>
-      <div className="token">
-        <KeyRound size={18} />
-        <input id="apiKey" autoComplete="off" spellCheck={false} type={showKey ? 'text' : 'password'}
-          required={!state.configured} value={apiKey} onChange={e => setApiKey(e.target.value)}
-          placeholder={state.configured ? '留空保持当前密钥，或粘贴新密钥覆盖' : '粘贴你的访问密钥'} />
-        <button type="button" onClick={() => setShowKey(v => !v)} aria-label={showKey ? '隐藏密钥' : '显示密钥'}>
-          {showKey ? <EyeOff size={18} /> : <Eye size={18} />}
-        </button>
+    {setupMode === 'oauth' ? (
+      <div className="setup-oauth-wrap">
+        <OAuthLoginPanel
+          post={post}
+          listOAuthProviders={listOAuthProviders}
+          getOAuthFlow={getOAuthFlow}
+          applyProvider={applyProvider}
+          makePrimaryDefault
+          onSuccess={onClose}
+        />
+        {onClose && (
+          <div className="form-actions" style={{ marginTop: 14 }}>
+            <button type="button" className="secondary" onClick={onClose}>返回</button>
+          </div>
+        )}
+      </div>
+    ) : <>
+      <div className="preset-grid" role="radiogroup" aria-label="AI 服务选择">
+        {PROVIDER_PRESETS.map(item => (
+          <button
+            key={item.id}
+            type="button"
+            role="radio"
+            aria-checked={preset === item.id}
+            className={`preset-card ${preset === item.id ? 'selected' : ''}`}
+            onClick={() => pickPreset(item.id)}
+          >
+            <strong>{item.title}</strong>
+            <span>{item.note}</span>
+          </button>
+        ))}
       </div>
 
-      {showServiceDetails ? <>
-        <label htmlFor="apiProtocol">接口类型</label>
+      <form className="pair setup-form" onSubmit={event => void handleSubmit(event)}>
+        <label htmlFor="apiKey">
+          访问密钥 {state.keyHint && primaryEntry?.authType !== 'oauth' ? <small className="inline-hint">（当前已保存 {state.keyHint}，留空保持不变）</small> : null}
+        </label>
         <div className="token">
-          <select id="apiProtocol" value={apiProtocol} onChange={e => setApiProtocol(e.target.value as ProviderApi)} style={{ width: '100%', background: 'transparent', border: 0, color: 'inherit', font: 'inherit', outline: 'none' }}>
-            <option value="openai-completions">标准兼容接口</option>
-            <option value="anthropic-messages">Claude 兼容接口</option>
-          </select>
+          <KeyRound size={18} />
+          <input id="apiKey" autoComplete="off" spellCheck={false} type={showKey ? 'text' : 'password'}
+            required={!state.configured || primaryEntry?.authType === 'oauth'} value={apiKey} onChange={e => setApiKey(e.target.value)}
+            placeholder={state.configured && primaryEntry?.authType !== 'oauth' ? '留空保持当前密钥，或粘贴新密钥覆盖' : '粘贴你的访问密钥'} />
+          <button type="button" onClick={() => setShowKey(v => !v)} aria-label={showKey ? '隐藏密钥' : '显示密钥'}>
+            {showKey ? <EyeOff size={18} /> : <Eye size={18} />}
+          </button>
         </div>
 
-        <label htmlFor="baseUrl">服务地址</label>
-        <div className="token">
-          <input id="baseUrl" type="url" required value={baseUrl} onChange={e => setBaseUrl(e.target.value)}
-            placeholder="https://..." />
-        </div>
+        {showServiceDetails ? <>
+          <label htmlFor="apiProtocol">接口类型</label>
+          <div className="token">
+            <select id="apiProtocol" value={apiProtocol} onChange={e => setApiProtocol(e.target.value as ProviderApi)} style={{ width: '100%', background: 'transparent', border: 0, color: 'inherit', font: 'inherit', outline: 'none' }}>
+              <option value="openai-completions">标准兼容接口</option>
+              <option value="anthropic-messages">Claude 兼容接口</option>
+            </select>
+          </div>
+
+          <label htmlFor="baseUrl">服务地址</label>
+          <div className="token">
+            <input id="baseUrl" type="url" required value={baseUrl} onChange={e => setBaseUrl(e.target.value)}
+              placeholder="https://..." />
+          </div>
+        </> : (
+          <details style={{ marginBottom: 12 }}>
+            <summary style={{ cursor: 'pointer', fontSize: 13, color: 'var(--muted)' }}>自定义服务地址（可选）</summary>
+            <div style={{ marginTop: 10 }}>
+              <label htmlFor="baseUrl">服务地址</label>
+              <div className="token">
+                <input id="baseUrl" type="url" required value={baseUrl} onChange={e => setBaseUrl(e.target.value)} />
+              </div>
+            </div>
+          </details>
+        )}
 
         <label htmlFor="modelName">服务型号</label>
-        <div className="token">
-          <Cpu size={18} />
-          <input id="modelName" required value={model} onChange={e => setModel(e.target.value)}
-            placeholder="填写型号名称" />
+        <ModelPicker
+          id="modelName"
+          value={model}
+          onChange={setModel}
+          discoverModels={discoverModels}
+          baseUrl={baseUrl}
+          api={apiProtocol}
+          apiKey={apiKey}
+          useCurrentPrimary={state.configured && primaryEntry?.authType !== 'oauth'}
+          autoFetchOnMount={state.configured && primaryEntry?.authType !== 'oauth'}
+          placeholder="填写或点击右侧自动获取型号"
+        />
+
+        <label className="checkbox-row">
+          <input type="checkbox" checked={testConnection} onChange={e => toggleTestConnection(e.target.checked)} />
+          保存前先检查服务是否连通
+        </label>
+
+        <div className="form-actions">
+          {onClose && <button type="button" className="secondary" onClick={onClose}>取消</button>}
+          <button className="primary" disabled={busy || !baseUrl.trim() || !model.trim() || ((!state.configured || primaryEntry?.authType === 'oauth') && !apiKey.trim())}>
+            {busy ? '保存中…' : onClose ? '保存更改' : '保存并开始使用'} <ArrowRight size={18} />
+          </button>
         </div>
-      </> : (
-        <details style={{ marginBottom: 12 }}>
-          <summary style={{ cursor: 'pointer', fontSize: 13, color: 'var(--muted)' }}>自定义服务地址与型号（可选）</summary>
-          <div style={{ marginTop: 10 }}>
-            <label htmlFor="baseUrl">服务地址</label>
-            <div className="token">
-              <input id="baseUrl" type="url" required value={baseUrl} onChange={e => setBaseUrl(e.target.value)} />
-            </div>
-            <label htmlFor="modelName">服务型号</label>
-            <div className="token">
-              <Cpu size={18} />
-              <input id="modelName" required value={model} onChange={e => setModel(e.target.value)} />
-            </div>
-          </div>
-        </details>
-      )}
-
-      <label className="checkbox-row">
-        <input type="checkbox" checked={testConnection} onChange={e => toggleTestConnection(e.target.checked)} />
-        保存前先检查服务是否连通
-      </label>
-
-      <div className="form-actions">
-        {onClose && <button type="button" className="secondary" onClick={onClose}>取消</button>}
-        <button className="primary" disabled={busy || !baseUrl.trim() || !model.trim() || (!state.configured && !apiKey.trim())}>
-          {busy ? '保存中…' : onClose ? '保存更改' : '保存并开始使用'} <ArrowRight size={18} />
-        </button>
-      </div>
-    </form>
+      </form>
+    </>}
   </main>
 }
 
@@ -343,7 +404,24 @@ const starters = [
   { Icon: FilePenLine, title: '整理资料生成文档', prompt: '帮我整理现有的资料，提炼核心结论并生成一份可下载的正式文档。' },
 ]
 
-type Pending = { prompt: string; key: string; providerId?: string }
+type Pending = { prompt: string; key: string; providerId?: string; attachmentIds?: string[] }
+
+type ComposerAttachment = {
+  localId: string
+  name: string
+  size: number
+  isImage: boolean
+  previewUrl?: string
+  uploading: boolean
+  error?: string
+  uploaded?: JobAttachment
+}
+
+function formatAttachmentBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
 
 function readPending(name: string): Pending | null {
   try {
@@ -353,11 +431,12 @@ function readPending(name: string): Pending | null {
   }
 }
 
-function Chat({ state, online, inkMood, post, loadMore, loadingMore, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId }: {
+function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId }: {
   state: ClientState
   online: boolean
   inkMood: InkMood
   post: Post
+  uploadFile: UploadFile
   loadMore: () => void
   loadingMore: boolean
   getArtifact: GetArtifact
@@ -370,17 +449,82 @@ function Chat({ state, online, inkMood, post, loadMore, loadingMore, getArtifact
   const [pending, setPending] = useState(() => readPending(storageKey))
   const [draft, setDraft] = useState(pending?.prompt ?? '')
   const [selectedProviderId, setSelectedProviderId] = useState('')
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
+  const [dragActive, setDragActive] = useState(false)
   const [retrying, setRetrying] = useState(false)
   const [steering, setSteering] = useState(false)
   const input = useRef<HTMLTextAreaElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const fileInputId = `dao-attach-${state.instanceId}`
+  const attachmentsRef = useRef<ComposerAttachment[]>([])
+  attachmentsRef.current = attachments
   const empty = !state.jobs.length
   const runningJob = state.jobs.findLast(j => j.status === 'running')
 
+  useEffect(() => () => {
+    for (const item of attachmentsRef.current) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+    }
+  }, [])
+
+  const readyAttachmentIds = attachments
+    .map(a => a.uploaded?.id)
+    .filter((id): id is string => Boolean(id))
+  const hasUploading = attachments.some(a => a.uploading)
+  const canSend = (Boolean(draft.trim()) || readyAttachmentIds.length > 0) && !hasUploading && !pending && state.configured
+
+  const enqueueFiles = useCallback((fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList)
+    if (!incoming.length) return
+    const remainingSlots = Math.max(0, 10 - attachmentsRef.current.length)
+    const slice = incoming.slice(0, remainingSlots)
+    for (const file of slice) {
+      const localId = requestId()
+      const isImage = /^image\/(png|jpeg|webp|gif)$/i.test(file.type)
+      const previewUrl = isImage ? URL.createObjectURL(file) : undefined
+      setAttachments(prev => [...prev, {
+        localId,
+        name: file.name || '未命名文件',
+        size: file.size,
+        isImage,
+        previewUrl,
+        uploading: true,
+      }])
+      void uploadFile(file).then(res => {
+        setAttachments(prev => prev.map(item => {
+          if (item.localId !== localId) return item
+          if (res.ok) {
+            return { ...item, uploading: false, uploaded: res.attachment, isImage: res.attachment.isImage }
+          }
+          return { ...item, uploading: false, error: res.error }
+        }))
+      })
+    }
+  }, [uploadFile])
+
+  const removeAttachment = useCallback((localId: string) => {
+    setAttachments(prev => {
+      const target = prev.find(a => a.localId === localId)
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      return prev.filter(a => a.localId !== localId)
+    })
+  }, [])
+
+  const clearAttachments = useCallback(() => {
+    setAttachments(prev => {
+      for (const item of prev) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+      }
+      return []
+    })
+  }, [])
+
   function submit() {
-    if (!draft.trim() || pending || !state.configured) return
+    if (!canSend) return
     const message: Pending = {
       prompt: draft.trim(),
       key: requestId(),
+      ...(readyAttachmentIds.length > 0 ? { attachmentIds: readyAttachmentIds } : {}),
       ...(selectedProviderId ? { providerId: selectedProviderId } : {}),
     }
     try {
@@ -402,9 +546,11 @@ function Chat({ state, online, inkMood, post, loadMore, loadingMore, getArtifact
     let closed = false
     let timer: number
     const send = async () => {
-      const payload = pending.providerId
-        ? { prompt: pending.prompt, providerId: pending.providerId }
-        : { prompt: pending.prompt }
+      const payload = {
+        prompt: pending.prompt,
+        ...(pending.attachmentIds?.length ? { attachmentIds: pending.attachmentIds } : {}),
+        ...(pending.providerId ? { providerId: pending.providerId } : {}),
+      }
       const result = await post('/jobs', payload, pending.key)
       if (closed) return
       if (result.status === 'offline') {
@@ -415,14 +561,17 @@ function Chat({ state, online, inkMood, post, loadMore, loadingMore, getArtifact
       if (readPending(storageKey)?.key === pending.key) localStorage.removeItem(storageKey)
       setRetrying(false)
       setPending(null)
-      if (result.status === 'ok') setDraft('')
+      if (result.status === 'ok') {
+        setDraft('')
+        clearAttachments()
+      }
     }
     void send()
     return () => {
       closed = true
       clearTimeout(timer)
     }
-  }, [pending, online, post, storageKey])
+  }, [pending, online, post, storageKey, clearAttachments])
 
   useLayoutEffect(() => {
     const el = input.current!
@@ -454,10 +603,75 @@ function Chat({ state, online, inkMood, post, loadMore, loadingMore, getArtifact
     />}
     <div className="column compose-area">
       {!state.configured && <p className="notice">尚未完成 AI 服务配置，请联系管理员完成设置。</p>}
-      <form className="composer" onSubmit={event => { event.preventDefault(); submit() }}>
+      <form
+        className={`composer ${dragActive ? 'dragging' : ''}`}
+        onSubmit={event => { event.preventDefault(); submit() }}
+        onDragOver={event => {
+          if (event.dataTransfer?.types?.includes('Files')) {
+            event.preventDefault()
+            setDragActive(true)
+          }
+        }}
+        onDragLeave={event => {
+          if (event.currentTarget === event.target || !event.currentTarget.contains(event.relatedTarget as Node)) {
+            setDragActive(false)
+          }
+        }}
+        onDrop={event => {
+          event.preventDefault()
+          setDragActive(false)
+          if (event.dataTransfer?.files?.length) enqueueFiles(event.dataTransfer.files)
+        }}
+      >
+        {dragActive && <div className="composer-drop-mask">松开即可添加附件</div>}
+        <input
+          id={fileInputId}
+          ref={fileInputRef}
+          type="file"
+          multiple
+          hidden
+          disabled={!!pending || attachments.length >= 10 || !state.configured}
+          onChange={event => {
+            if (event.target.files?.length) enqueueFiles(event.target.files)
+            event.target.value = ''
+          }}
+        />
+        {attachments.length > 0 && (
+          <div className="composer-attachments" aria-label="待发送附件">
+            {attachments.map(item => (
+              <div key={item.localId} className={`composer-att ${item.error ? 'error' : ''}`}>
+                {item.isImage && item.previewUrl
+                  ? <img className="composer-att-thumb" src={item.previewUrl} alt={item.name} />
+                  : <span className="composer-att-icon"><FileText size={16} /></span>}
+                <div className="composer-att-meta">
+                  <strong title={item.name}>{item.name}</strong>
+                  <small>
+                    {item.uploading
+                      ? '上传中…'
+                      : item.error
+                        ? item.error
+                        : formatAttachmentBytes(item.uploaded?.byteSize ?? item.size)}
+                  </small>
+                </div>
+                {item.uploading
+                  ? <Loader2 size={14} className="spin" />
+                  : <button type="button" className="composer-att-rm" aria-label={`移除 ${item.name}`} onClick={() => removeAttachment(item.localId)}>
+                      <X size={13} />
+                    </button>}
+              </div>
+            ))}
+          </div>
+        )}
         <textarea aria-label="消息" ref={input} rows={2} readOnly={!!pending} maxLength={16000}
-          value={draft} placeholder={runningJob ? '任务进行中：点「插话」中途补充，或回车发送下一条…' : empty ? '把任务交给 Dao…' : '继续对话…'}
+          value={draft} placeholder={runningJob ? '任务进行中：点「插话」中途补充，或回车发送下一条…' : empty ? '把任务交给 Dao，或拖入文件/粘贴图片…' : '继续对话，或拖入附件…'}
           onChange={event => setDraft(event.target.value)}
+          onPaste={event => {
+            const files = event.clipboardData?.files
+            if (files && files.length > 0) {
+              event.preventDefault()
+              enqueueFiles(files)
+            }
+          }}
           onKeyDown={event => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229
               && matchMedia('(pointer: fine)').matches) {
@@ -466,22 +680,42 @@ function Chat({ state, online, inkMood, post, loadMore, loadingMore, getArtifact
             }
           }} />
         <div className="toolbar">
-          <span role="status">
-            {pending ? (!online || retrying ? '待发送 · 恢复连接后自动重试' : '发送中…')
-              : enabledProviders.length > 1 ? (
-                <select
-                  aria-label="选择 AI 服务"
-                  className="provider-select"
-                  value={selectedProviderId}
-                  onChange={e => setSelectedProviderId(e.target.value)}
-                >
-                  <option value="">自动选择 AI</option>
-                  {enabledProviders.map(p => (
-                    <option key={p.id} value={p.id}>{p.name}</option>
-                  ))}
-                </select>
-              ) : (state.executionMode === 'confirm-writes' ? '每步执行前先确认' : '准备就绪')}
-          </span>
+          <div className="toolbar-left">
+            <label
+              htmlFor={fileInputId}
+              className={`attach-btn ${!!pending || attachments.length >= 10 || !state.configured ? 'disabled' : ''}`}
+              role="button"
+              tabIndex={!!pending || attachments.length >= 10 || !state.configured ? -1 : 0}
+              aria-disabled={!!pending || attachments.length >= 10 || !state.configured}
+              onKeyDown={event => {
+                if ((event.key === 'Enter' || event.key === ' ') && !pending && attachments.length < 10 && state.configured) {
+                  event.preventDefault()
+                  fileInputRef.current?.click()
+                }
+              }}
+              title="上传文件或图片（支持任意类型，可直接拖拽或粘贴）"
+              aria-label="添加附件"
+            >
+              <Paperclip size={17} />
+            </label>
+            <span role="status">
+              {pending ? (!online || retrying ? '待发送 · 恢复连接后自动重试' : '发送中…')
+                : hasUploading ? '正在上传附件…'
+                : enabledProviders.length > 1 ? (
+                  <select
+                    aria-label="选择 AI 服务"
+                    className="provider-select"
+                    value={selectedProviderId}
+                    onChange={e => setSelectedProviderId(e.target.value)}
+                  >
+                    <option value="">自动选择 AI</option>
+                    {enabledProviders.map(p => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                ) : (state.executionMode === 'confirm-writes' ? '每步执行前先确认' : '准备就绪')}
+            </span>
+          </div>
           <div className="toolbar-actions">
             {runningJob && (
               <button
@@ -494,7 +728,7 @@ function Chat({ state, online, inkMood, post, loadMore, loadingMore, getArtifact
                 <CornerDownRight size={14} />{steering ? '发送中' : '插话'}
               </button>
             )}
-            <button className="primary send-btn" aria-label="发送" title="发送" disabled={!draft.trim() || !!pending || !state.configured}>
+            <button className="primary send-btn" aria-label="发送" title="发送" disabled={!canSend}>
               <ArrowUp size={22} />
             </button>
           </div>
@@ -513,6 +747,7 @@ function Chat({ state, online, inkMood, post, loadMore, loadingMore, getArtifact
 function App() {
   const {
     state, phase, post, error, setError, loadMore, loadingMore, getArtifact,
+    uploadFile, discoverModels, listOAuthProviders, getOAuthFlow,
     listSessions, listMemories, listVaultAndMcp, listSchedules, listAudit, applyProvider,
   } = useServer()
 
@@ -634,7 +869,14 @@ function App() {
         <div className="brand"><InkOrb mood={offline ? 'error' : 'idle'} size={34} />Dao</div>
       </header>
       {state && needsModelSetup
-        ? <ModelSetup state={state} post={post} applyProvider={applyProvider} />
+        ? <ModelSetup
+            state={state}
+            post={post}
+            discoverModels={discoverModels}
+            listOAuthProviders={listOAuthProviders}
+            getOAuthFlow={getOAuthFlow}
+            applyProvider={applyProvider}
+          />
         : phase === 'pair' ? <Pair post={post} />
         : <main className="welcome" role="status">
             <div className="ink-hero-stage"><InkOrb mood={offline ? 'error' : 'working'} size={136} /></div>
@@ -763,6 +1005,9 @@ function App() {
             <ModelSetup
               state={state}
               post={post}
+              discoverModels={discoverModels}
+              listOAuthProviders={listOAuthProviders}
+              getOAuthFlow={getOAuthFlow}
               applyProvider={applyProvider}
               onClose={() => setEditingModel(false)}
             />
@@ -773,6 +1018,7 @@ function App() {
               online={!offline}
               inkMood={inkMood}
               post={post}
+              uploadFile={uploadFile}
               loadMore={loadMore}
               loadingMore={loadingMore}
               getArtifact={getArtifact}
@@ -789,6 +1035,9 @@ function App() {
             <SettingsPage
               state={state}
               post={post}
+              discoverModels={discoverModels}
+              listOAuthProviders={listOAuthProviders}
+              getOAuthFlow={getOAuthFlow}
               listSessions={listSessions}
               listVaultAndMcp={listVaultAndMcp}
               applyProvider={applyProvider}

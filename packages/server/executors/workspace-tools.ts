@@ -426,7 +426,7 @@ export function createWorkspaceTools(options: {
   })
 
   const toolsList: ToolDefinition[] = [
-    defineTool(createReadToolDefinition(WORKSPACE_CWD, { operations: read })),
+    defineTool(createReadToolDefinition(WORKSPACE_CWD, { operations: read, autoResizeImages: false })),
     defineTool(createLsToolDefinition(WORKSPACE_CWD, { operations: lsOps })),
     defineTool(createFindToolDefinition(WORKSPACE_CWD, { operations: findOps })),
     grepTool,

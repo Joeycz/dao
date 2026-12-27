@@ -8,9 +8,11 @@ import type {
   BrowserTakeoverRequest,
   CompactionRecord,
   DeployProfile,
+  DiscoveredModel,
   ExecutionMode,
   IsolationLevel,
   Job,
+  JobAttachment,
   JobMediaArtifact,
   JobsPage,
   JobStatus,
@@ -19,6 +21,9 @@ import type {
   McpServerEntry,
   MemoryItem,
   NotificationEvent,
+  OAuthFlowState,
+  OAuthProviderId,
+  OAuthProviderSummary,
   ProviderApi,
   ProviderEntry,
   ProviderStatus,
@@ -695,6 +700,91 @@ export function useServer() {
     }
   }, [])
 
+  const uploadFile = useCallback(async (file: File): Promise<{ ok: true; attachment: JobAttachment } | { ok: false; error: string }> => {
+    try {
+      const response = await fetch('/api/uploads', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/octet-stream',
+          'Idempotency-Key': requestId(),
+          'X-Upload-Filename': encodeURIComponent(file.name || 'attachment.bin'),
+          ...(file.type ? { 'X-Upload-Mime': file.type } : {}),
+        },
+        body: file,
+        signal: AbortSignal.timeout(60_000),
+      })
+      const payload = await response.json().catch(() => ({})) as { ok?: boolean; attachment?: JobAttachment; error?: string }
+      if (!response.ok || !payload.attachment) {
+        if (response.status === 401) refresh(v => v + 1)
+        return { ok: false, error: payload.error || '附件上传失败' }
+      }
+      return { ok: true, attachment: payload.attachment }
+    } catch {
+      return { ok: false, error: '网络连接中断，附件上传失败' }
+    }
+  }, [])
+
+  const discoverModels = useCallback(async (params: {
+    baseUrl?: string
+    api?: ProviderApi
+    apiKey?: string
+    providerId?: string
+    oauthProvider?: OAuthProviderId
+    useCurrentPrimary?: boolean
+  }): Promise<{ ok: true; models: DiscoveredModel[] } | { ok: false; error: string }> => {
+    try {
+      const response = await fetch('/api/providers/models', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': requestId(),
+        },
+        body: JSON.stringify(params),
+        signal: AbortSignal.timeout(15_000),
+      })
+      const payload = await response.json().catch(() => ({})) as { ok?: boolean; models?: DiscoveredModel[]; error?: string }
+      if (!response.ok || !Array.isArray(payload.models)) {
+        if (response.status === 401) refresh(v => v + 1)
+        return { ok: false, error: payload.error || '无法获取模型列表' }
+      }
+      return { ok: true, models: payload.models }
+    } catch {
+      return { ok: false, error: '网络异常，暂无法获取模型列表' }
+    }
+  }, [])
+
+  const listOAuthProviders = useCallback(async (): Promise<OAuthProviderSummary[]> => {
+    try {
+      const response = await fetch('/api/oauth/providers', {
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok) return []
+      const payload = await response.json() as { providers?: OAuthProviderSummary[] }
+      return payload.providers ?? []
+    } catch {
+      return []
+    }
+  }, [])
+
+  const getOAuthFlow = useCallback(async (flowId: string): Promise<OAuthFlowState | null> => {
+    try {
+      const response = await fetch(`/api/oauth/flows/${encodeURIComponent(flowId)}`, {
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (!response.ok) return null
+      const payload = await response.json() as { flow?: OAuthFlowState }
+      return payload.flow ?? null
+    } catch {
+      return null
+    }
+  }, [])
+
   const applyProvider = useCallback((p: ProviderStatus) => {
     setState(current => current ? {
       ...current,
@@ -714,8 +804,16 @@ export function useServer() {
     } : current)
   }, [])
 
-  return { state, phase, error, setError, post, loadMore, loadingMore, getArtifact, listSessions, listMemories, listVaultAndMcp, listSchedules, listAudit, applyProvider }
+  return {
+    state, phase, error, setError, post, loadMore, loadingMore, getArtifact,
+    uploadFile, discoverModels, listOAuthProviders, getOAuthFlow,
+    listSessions, listMemories, listVaultAndMcp, listSchedules, listAudit, applyProvider,
+  }
 }
 
 export type Post = ReturnType<typeof useServer>['post']
 export type GetArtifact = ReturnType<typeof useServer>['getArtifact']
+export type UploadFile = ReturnType<typeof useServer>['uploadFile']
+export type DiscoverModels = ReturnType<typeof useServer>['discoverModels']
+export type ListOAuthProviders = ReturnType<typeof useServer>['listOAuthProviders']
+export type GetOAuthFlow = ReturnType<typeof useServer>['getOAuthFlow']

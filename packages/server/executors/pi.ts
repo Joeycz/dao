@@ -1,6 +1,7 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { InMemoryCredentialStore } from '@earendil-works/pi-ai'
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { join, relative, resolve, sep } from 'node:path'
+import { InMemoryCredentialStore, type ImageContent } from '@earendil-works/pi-ai'
 import {
   createAgentSession,
   createExtensionRuntime,
@@ -12,12 +13,14 @@ import {
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
-import type { ExecutionMode, ProviderApi, ProviderRole } from '../../shared/protocol.ts'
+import type { ExecutionMode, JobAttachment, ProviderApi, ProviderRole } from '../../shared/protocol.ts'
 import type { OrgPolicy } from '../config.ts'
 import { formatLocalClock } from '../cron-tz.ts'
-import type { LlmProxy } from '../llm-proxy.ts'
+import type { LlmProxy, LlmProxyLease } from '../llm-proxy.ts'
 import { scrubSecrets, type MemoryStore } from '../memory.ts'
-import type { ResolvedProvider } from '../provider.ts'
+import { createScopedOAuthCredentialStore } from '../oauth.ts'
+import { inferModelSupportsImage, type ProviderStore, type ResolvedProvider } from '../provider.ts'
+import { isSafeInlineImageMime } from '../uploads.ts'
 import { createMemoryTools } from './memory-tools.ts'
 import { assessShellCommand, classifyError, formatToolSummary, sleepAbortable } from './retry-policy.ts'
 import type { ExecutorAdapter, ExecutorHooks, ExecutorRunInput } from './types.ts'
@@ -43,6 +46,7 @@ export interface PiAdapterConfig {
   executionMode?: ExecutionMode
   sandboxSocket?: string
   llmProxy?: LlmProxy
+  providerStore?: ProviderStore
   getProvider?: () => { id?: string; apiKey: string; baseUrl: string; model: string; api?: ProviderApi; executionMode?: ExecutionMode }
   resolveProviders?: (role: ProviderRole, overrideId?: string, opts?: { allowFailover?: boolean; restrictToPrivate?: boolean }) => ResolvedProvider[]
   getExecutionMode?: () => ExecutionMode
@@ -96,7 +100,16 @@ function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false
   }
 }
 
-async function configure(runtime: ModelRuntime, { model, apiKey, baseUrl, api }: { model: string; apiKey: string; baseUrl: string; api?: ProviderApi }) {
+async function configureApiKeyModel(
+  runtime: ModelRuntime,
+  { model, apiKey, baseUrl, api, supportsImage }: {
+    model: string
+    apiKey: string
+    baseUrl: string
+    api?: ProviderApi
+    supportsImage?: boolean
+  },
+) {
   if (api === 'anthropic-messages') {
     const provider = 'dao-anthropic'
     // Anthropic SDK always appends /v1/messages to baseUrl; strip trailing /v1 so both http://host and http://host/v1 work cleanly.
@@ -117,10 +130,11 @@ async function configure(runtime: ModelRuntime, { model, apiKey, baseUrl, api }:
   }
   const known = runtime.getModel('deepseek', model)
   const provider = known ? 'deepseek' : 'dao'
+  const allowImg = supportsImage ?? inferModelSupportsImage(model, api)
   runtime.registerProvider(provider, known ? { baseUrl } : {
     baseUrl, api: 'openai-completions',
     models: [{
-      id: model, name: model, input: ['text'], reasoning: false,
+      id: model, name: model, input: allowImg ? ['text', 'image'] : ['text'], reasoning: false,
       contextWindow: 65536, maxTokens: 8192,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       compat: { supportsStore: false, maxTokensField: 'max_tokens' },
@@ -130,6 +144,64 @@ async function configure(runtime: ModelRuntime, { model, apiKey, baseUrl, api }:
   const selected = runtime.getModel(provider, model)
   if (!selected) throw new Error('模型不可用')
   return selected
+}
+
+function formatAttachmentSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+async function preparePromptWithAttachments(
+  rawPrompt: string,
+  attachments: JobAttachment[] | undefined,
+  workspaceRoot: string,
+  modelSupportsImage: boolean,
+): Promise<{ text: string; images: ImageContent[] }> {
+  const baseText = rawPrompt.trim()
+  if (!attachments || attachments.length === 0) {
+    return { text: baseText, images: [] }
+  }
+  const uploadsRoot = resolve(workspaceRoot, 'uploads')
+  const lines: string[] = []
+  const images: ImageContent[] = []
+  const MAX_INLINE_IMAGES = 4
+  // 3.5 MB raw (~4.66 MB base64) keeps inline images safely under Anthropic's 5 MB base64 cap without requiring Photon WASM.
+  const MAX_INLINE_IMAGE_BYTES = Math.floor(3.5 * 1024 * 1024)
+
+  for (const att of attachments) {
+    lines.push(`- ${att.filename} (${att.mimeType}, ${formatAttachmentSize(att.byteSize)}) -> ${att.workspacePath}`)
+    if (
+      modelSupportsImage
+      && images.length < MAX_INLINE_IMAGES
+      && att.isImage
+      && isSafeInlineImageMime(att.mimeType)
+      && att.byteSize > 0
+      && att.byteSize <= MAX_INLINE_IMAGE_BYTES
+      && att.workspacePath.startsWith('/workspace/uploads/')
+    ) {
+      const rel = att.workspacePath.slice('/workspace/uploads/'.length)
+      const full = resolve(uploadsRoot, rel)
+      const relBack = relative(uploadsRoot, full)
+      if (relBack && !relBack.startsWith('..') && !relBack.includes(`..${sep}`)) {
+        try {
+          const stat = lstatSync(full, { throwIfNoEntry: false })
+          if (stat && stat.isFile() && !stat.isSymbolicLink() && stat.size <= MAX_INLINE_IMAGE_BYTES) {
+            const buf = await readFile(full, { flag: constants.O_RDONLY | constants.O_NOFOLLOW })
+            images.push({
+              type: 'image',
+              data: buf.toString('base64'),
+              mimeType: att.mimeType.split(';')[0]!.trim(),
+            })
+          }
+        } catch { /* fall back to workspace file path only */ }
+      }
+    }
+  }
+
+  const header = baseText || '用户发送了以下附件，请查看内容并根据需要回复或处理。'
+  const text = `${header}\n\n[用户随消息上传的附件（已保存到工作区，可直接读取、分析或上传）]\n${lines.join('\n')}`
+  return { text, images }
 }
 
 export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
@@ -167,19 +239,72 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       baseUrl: p.baseUrl,
       model: p.model,
       api: p.api ?? 'openai-completions',
+      authType: 'api_key',
+      oauthProvider: null,
+      oauthCredential: null,
       roles: ['primary', 'fast', 'vision'],
       locality: 'external',
       priority: 0,
     }]
   }
 
-  function collectSecrets(extra: string[] = []): string[] {
-    const out = new Set<string>(extra.filter(Boolean))
+  function collectSecrets(extra: Array<string | null | undefined> = []): string[] {
+    const out = new Set<string>(extra.filter((s): s is string => typeof s === 'string' && s.length > 0))
     out.add(config.dataDir)
     for (const s of config.getAllSecrets?.() ?? []) {
       if (s) out.add(s)
     }
     return Array.from(out)
+  }
+
+  async function buildRuntimeForCandidate(candidate: ResolvedProvider) {
+    if (candidate.authType === 'oauth' && candidate.oauthProvider) {
+      let creds
+      if (config.providerStore) {
+        creds = createScopedOAuthCredentialStore(config.providerStore, candidate.id, candidate.oauthProvider)
+      } else {
+        const mem = new InMemoryCredentialStore()
+        if (candidate.oauthCredential) {
+          await mem.modify(candidate.oauthProvider, async () => candidate.oauthCredential!)
+        }
+        creds = mem
+      }
+      const runtime = await ModelRuntime.create({
+        modelsPath: null,
+        credentials: creds,
+        refreshOnCreate: false,
+      })
+      const model = runtime.getModel(candidate.oauthProvider, candidate.model)
+      if (!model) {
+        await runtime.dispose().catch(() => {})
+        throw new Error(`当前账号暂不支持模型「${candidate.model}」，请在设置中重新选择可用模型`)
+      }
+      return { runtime, model, lease: null as LlmProxyLease | null }
+    }
+
+    const lease = config.llmProxy
+      ? await config.llmProxy.issueLease({ baseUrl: candidate.baseUrl, apiKey: candidate.apiKey, api: candidate.api })
+      : null
+    const runtime = await ModelRuntime.create({
+      modelsPath: null,
+      credentials: new InMemoryCredentialStore(),
+      refreshOnCreate: false,
+    })
+    try {
+      const model = await configureApiKeyModel(runtime, {
+        model: candidate.model,
+        baseUrl: lease ? lease.baseUrl : candidate.baseUrl,
+        apiKey: lease ? lease.token : candidate.apiKey,
+        api: candidate.api,
+        supportsImage: (candidate.roles.length === 1 && candidate.roles[0] === 'vision')
+          || inferModelSupportsImage(candidate.model, candidate.api),
+      })
+      return { runtime, model, lease }
+    } catch (err) {
+      lease?.revoke()
+      await runtime.dispose().catch(() => {})
+      throw err
+    }
   }
 
   function createSubRunTool(options: {
@@ -210,16 +335,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           ?? options.parentCandidate
         if (!candidate) throw new Error('未找到可用的子任务模型')
 
-        const lease = config.llmProxy
-          ? await config.llmProxy.issueLease({ baseUrl: candidate.baseUrl, apiKey: candidate.apiKey, api: candidate.api })
-          : null
-        const runtimeCfg = lease
-          ? { model: candidate.model, baseUrl: lease.baseUrl, apiKey: lease.token, api: candidate.api }
-          : { model: candidate.model, baseUrl: candidate.baseUrl, apiKey: candidate.apiKey, api: candidate.api }
-
-        const subRuntime = await ModelRuntime.create({
-          modelsPath: null, credentials: new InMemoryCredentialStore(), refreshOnCreate: false,
-        })
+        const { runtime: subRuntime, model: subModel, lease } = await buildRuntimeForCandidate(candidate)
         let outputText = ''
         try {
           const activeTz = options.timeZone ?? config.getTimeZone?.() ?? undefined
@@ -233,7 +349,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               tz: activeTz,
               hooks: options.hooks,
               orgPolicy: config.orgPolicy,
-              getSecrets: () => collectSecrets([candidate.apiKey]),
+              getSecrets: () => collectSecrets([candidate.apiKey, candidate.oauthCredential?.access, candidate.oauthCredential?.refresh]),
               onSideEffect: options.onSideEffect,
               readOnly: true,
             }),
@@ -244,9 +360,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
             cwd: WORKSPACE_CWD,
             agentDir: options.sessionsDir,
             modelRuntime: subRuntime,
-            model: await configure(subRuntime, runtimeCfg),
+            model: subModel,
             sessionManager: SessionManager.inMemory(WORKSPACE_CWD),
-            settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false } }),
+            settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false }, images: { autoResize: false } }),
             resourceLoader: resources([], options.mode, true, false, false, formatLocalClock(Date.now(), activeTz)),
             customTools: subTools,
             tools: subToolNames,
@@ -330,8 +446,10 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     // NEVER leak to an external public fast model!
     if (config.memory && existsSync(main)) {
       const restrictToPrivate = candidate.locality === 'private' || sessionLocality === 'private'
-      const fastTarget = resolveCandidates('fast', undefined, { restrictToPrivate })[0]
+      const rawFastTarget = resolveCandidates('fast', undefined, { restrictToPrivate })[0]
         ?? (restrictToPrivate && candidate.locality !== 'private' ? undefined : candidate)
+      // Direct fetch compaction helper supports standard API-key endpoints; OAuth providers fall back to local digest.
+      const fastTarget = rawFastTarget && rawFastTarget.authType !== 'oauth' ? rawFastTarget : undefined
       const compactLease = fastTarget && config.llmProxy
         ? await config.llmProxy.issueLease({ baseUrl: fastTarget.baseUrl, apiKey: fastTarget.apiKey, api: fastTarget.api })
         : null
@@ -352,20 +470,11 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       }
     }
 
-    const lease = config.llmProxy
-      ? await config.llmProxy.issueLease({ baseUrl: candidate.baseUrl, apiKey: candidate.apiKey, api: candidate.api })
-      : null
-    const runtimeModelCfg = lease
-      ? { model: candidate.model, baseUrl: lease.baseUrl, apiKey: lease.token, api: candidate.api }
-      : { model: candidate.model, baseUrl: candidate.baseUrl, apiKey: candidate.apiKey, api: candidate.api }
-
-    const modelRuntime = await ModelRuntime.create({
-      modelsPath: null, credentials: new InMemoryCredentialStore(), refreshOnCreate: false,
-    })
+    const { runtime: modelRuntime, model: selectedModel, lease } = await buildRuntimeForCandidate(candidate)
     try {
       rmSync(pending, { force: true })
       if (existsSync(main)) copyFileSync(main, pending)
-      const getSecrets = () => collectSecrets([candidate.apiKey])
+      const getSecrets = () => collectSecrets([candidate.apiKey, candidate.oauthCredential?.access, candidate.oauthCredential?.refresh])
       const activeTz = input.timeZone ?? config.getTimeZone?.() ?? undefined
       const customTools: ToolDefinition[] = [
         ...createWorkspaceTools({
@@ -403,9 +512,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         cwd: WORKSPACE_CWD,
         agentDir: dir,
         modelRuntime,
-        model: await configure(modelRuntime, runtimeModelCfg),
+        model: selectedModel,
         sessionManager: SessionManager.open(pending, dir, WORKSPACE_CWD),
-        settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false } }),
+        settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false }, images: { autoResize: false } }),
         resourceLoader: resources(appendPrompt, mode, false, hasBrowser, hasScheduler, formatLocalClock(Date.now(), activeTz)),
         customTools,
         tools,
@@ -548,7 +657,16 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
             })
           }
         })
-        await session.prompt(input.prompt, { expandPromptTemplates: false })
+        const preparedPrompt = await preparePromptWithAttachments(
+          input.prompt,
+          input.attachments,
+          workspaceRoot,
+          Array.isArray(selectedModel.input) && selectedModel.input.includes('image'),
+        )
+        await session.prompt(preparedPrompt.text, {
+          expandPromptTemplates: false,
+          ...(preparedPrompt.images.length > 0 ? { images: preparedPrompt.images } : {}),
+        })
         signal.throwIfAborted()
 
         const newMessages = session.state.messages.slice(beforeMsgCount)

@@ -8,7 +8,7 @@ import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
 import serveStatic from '@fastify/static'
 import { z } from 'zod'
-import type { AccessLevel, ApiErrorCode, CapabilitiesResponse, HealthStatus, JobsPage, MemoryCategory, ProviderRole } from '../shared/protocol.ts'
+import type { AccessLevel, ApiErrorCode, CapabilitiesResponse, HealthStatus, JobAttachment, JobsPage, MemoryCategory, ProviderApi, ProviderRole } from '../shared/protocol.ts'
 import { AuthError, createAuthService, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS } from './auth.ts'
 import type { Config } from './config.ts'
 import { listAuditEvents, openDatabase, recordAudit } from './db.ts'
@@ -25,14 +25,23 @@ import { createMcpHost } from './mcp.ts'
 import { createMemoryStore } from './memory.ts'
 import { assertSafeOutboundUrl } from './net-guard.ts'
 import { createAuditNotificationSink, type NotificationSink } from './notify.ts'
+import { createOAuthManager } from './oauth.ts'
 import { runDiagnostics } from './ops.ts'
-import { createProviderStore, inferProviderApi, normalizeProviderBaseUrl, resolveProviderEndpointUrl } from './provider.ts'
+import {
+  createProviderStore,
+  discoverModelsFromEndpoint,
+  inferProviderApi,
+  isValidOAuthProviderId,
+  normalizeProviderBaseUrl,
+  resolveProviderEndpointUrl,
+} from './provider.ts'
 import { probeSandboxHealth } from './sandbox-worker.ts'
 import { scrubSecrets } from './scrub.ts'
 import { createScheduleTools } from './schedule-tools.ts'
 import { createScheduler, type Scheduler } from './scheduler.ts'
 import { createSecretsVault } from './secrets.ts'
 import { createTimeline, RequestError, type NumberedStreamEvent } from './timeline.ts'
+import { createUploadStore, isSafeInlineImageMime } from './uploads.ts'
 import { createWebTools } from './web-tools.ts'
 
 const ok = { ok: true }
@@ -79,7 +88,10 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/sessions\/[^/]+\/revoke$/,
   /^\/api\/provider$/,
   /^\/api\/providers$/,
-  /^\/api\/providers\/[^/]+\/delete$/,
+  /^\/api\/providers\/models$/,
+  /^\/api\/providers\/[^/]+\/(delete|model|primary)$/,
+  /^\/api\/oauth\/start$/,
+  /^\/api\/oauth\/flows\/[^/]+\/(input|cancel)$/,
   /^\/api\/execution-mode$/,
   /^\/api\/approvals\/[^/]+$/,
   /^\/api\/memories$/,
@@ -101,7 +113,7 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/devices\/computer\/[^/]+\/revoke$/,
 ]
 
-async function probeProviderConnection(baseUrl: string, apiKey: string, api: 'openai-completions' | 'anthropic-messages' = 'openai-completions') {
+async function probeProviderConnection(baseUrl: string, apiKey: string, api: ProviderApi = 'openai-completions') {
   let probeUrl: string
   try {
     probeUrl = resolveProviderEndpointUrl(baseUrl, '/v1/models')
@@ -337,6 +349,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     dataDir,
     sandboxSocket: config.sandboxSocket,
     llmProxy,
+    providerStore: provider,
     resolveProviders: (role, overrideId, opts) => provider.resolveRole(role, overrideId, opts),
     getExecutionMode: () => provider.get().executionMode,
     getTimeZone: () => schedulerRef?.getUserTimeZone() ?? null,
@@ -546,6 +559,13 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   })
   schedulerRef = scheduler
 
+  const uploads = createUploadStore(db, dataDir, { maxUploadBytes: config.maxUploadBytes })
+  const oauth = createOAuthManager({
+    provider,
+    executorDisplayName: executor.displayName,
+    onProviderConfigured: () => timeline.start(),
+  })
+
   function extractToken(req: { headers: Record<string, string | string[] | undefined>; cookies: Record<string, string | undefined> }): string | undefined {
     const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : ''
     if (authHeader.startsWith('Bearer ')) return authHeader.slice(7).trim()
@@ -558,7 +578,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:",
+      'Content-Security-Policy': "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:",
     })
     const h = req.headers
     if (config.deployProfile === 'docker-local') {
@@ -738,22 +758,31 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       }
 
       const currentProv = provider.get()
-      const boundTargetId = currentProv.id !== 'unconfigured' && currentProv.id !== 'env-default' && currentProv.id !== 'env-locked'
-        ? currentProv.id
+      const currentRow = currentProv.id !== 'unconfigured' && currentProv.id !== 'env-default' && currentProv.id !== 'env-locked'
+        ? provider.getById(currentProv.id)
         : undefined
-      const boundRow = boundTargetId ? provider.getById(boundTargetId) : undefined
+      // If current primary is an OAuth subscription account, preserve it as an entry and bind API-key config to an api_key row (e.g. 'default').
+      const boundRow = currentRow?.authType === 'oauth'
+        ? provider.getById('default')
+        : currentRow
+      const boundTargetId = currentRow?.authType === 'oauth' ? 'default' : boundRow?.id
       const nextOrigin = new URL(normalizedUrl).origin
-      const prevOrigin = boundRow
+      const prevOrigin = boundRow && boundRow.authType !== 'oauth'
         ? (() => { try { return new URL(boundRow.baseUrl).origin } catch { return '' } })()
-        : (currentProv.configured ? (() => { try { return new URL(currentProv.baseUrl).origin } catch { return '' } })() : '')
+        : (currentProv.configured && currentProv.authType !== 'oauth'
+          ? (() => { try { return new URL(currentProv.baseUrl).origin } catch { return '' } })()
+          : '')
       const suppliedKey = body.apiKey?.trim() || ''
       if (!suppliedKey && prevOrigin && nextOrigin !== prevOrigin) {
         throw new RequestError(400, '变更模型服务地址后请重新填写对应服务的 API Key，禁止将旧密钥发送至新域名')
       }
-      const effectiveKey = suppliedKey || boundRow?.apiKey || currentProv.apiKey
+      const fallbackApiKey = boundRow && boundRow.authType !== 'oauth'
+        ? boundRow.apiKey
+        : (currentProv.authType !== 'oauth' ? currentProv.apiKey : '')
+      const effectiveKey = suppliedKey || fallbackApiKey
       if (!effectiveKey) throw new RequestError(400, '请填写有效的 API Key')
       const effectiveApi = body.api
-        ?? (boundRow && boundRow.baseUrl === normalizedUrl ? boundRow.api : inferProviderApi(normalizedUrl))
+        ?? (boundRow && boundRow.authType !== 'oauth' && boundRow.baseUrl === normalizedUrl ? boundRow.api : inferProviderApi(normalizedUrl))
       if (body.testConnection) await probeProviderConnection(normalizedUrl, effectiveKey, effectiveApi)
 
       try {
@@ -761,6 +790,9 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
           { targetId: boundTargetId, baseUrl: normalizedUrl, model: body.model, api: effectiveApi, apiKey: body.apiKey, locality: body.locality, executionMode: body.executionMode },
           session.deviceName,
         )
+        if (currentRow?.authType === 'oauth') {
+          provider.setPrimary('default', session.deviceName)
+        }
       } catch (err) {
         if (err instanceof Error && err.message === 'LOCKED') {
           throw new RequestError(403, '服务端已锁定模型配置，请联系管理员通过环境变量调整')
@@ -836,6 +868,162 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         if (err instanceof Error && err.message === 'LOCKED') throw new RequestError(403, '服务端已锁定模型配置')
         throw new RequestError(400, err instanceof Error ? err.message : '模型配置无效')
       }
+    })
+
+    api.post('/providers/models', async req => {
+      const body = z.object({
+        baseUrl: z.string().trim().url().optional(),
+        api: z.enum(['openai-completions', 'anthropic-messages', 'openai-codex-responses', 'openai-responses']).optional(),
+        apiKey: z.string().trim().max(512).optional(),
+        providerId: z.string().trim().min(1).max(64).optional(),
+        oauthProvider: z.enum(['anthropic', 'openai-codex', 'github-copilot', 'kimi-coding']).optional(),
+        useCurrentPrimary: z.boolean().optional(),
+      }).parse(req.body ?? {})
+
+      if (body.oauthProvider) {
+        const saved = body.providerId ? provider.getById(body.providerId) : undefined
+        const models = await oauth.listModels(body.oauthProvider, saved?.oauthCredential ?? null)
+        return { ok: true, source: 'oauth-catalog', models }
+      }
+
+      if (body.providerId) {
+        const existing = provider.getById(body.providerId)
+        if (existing?.authType === 'oauth' && existing.oauthProvider) {
+          const models = await oauth.listModels(existing.oauthProvider, existing.oauthCredential ?? null)
+          return { ok: true, source: 'oauth-catalog', models }
+        }
+      }
+
+      if (!body.baseUrl) {
+        throw new RequestError(400, '请先填写服务地址')
+      }
+
+      let normalizedUrl: string
+      try {
+        normalizedUrl = normalizeProviderBaseUrl(body.baseUrl)
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : '模型接口地址无效')
+      }
+
+      const nextOrigin = new URL(normalizedUrl).origin
+      const suppliedKey = body.apiKey?.trim() || ''
+      let effectiveKey = suppliedKey
+      let fallbackApi = inferProviderApi(normalizedUrl)
+
+      if (!effectiveKey) {
+        const lookupId = body.providerId || (body.useCurrentPrimary ? provider.get().id : undefined)
+        const saved = lookupId ? provider.getById(lookupId) : undefined
+        if (saved && saved.authType === 'oauth' && saved.oauthProvider) {
+          const models = await oauth.listModels(saved.oauthProvider, saved.oauthCredential ?? null)
+          return { ok: true, source: 'oauth-catalog', models }
+        }
+        const savedUrl = saved?.baseUrl ?? (body.useCurrentPrimary ? provider.get().baseUrl : '')
+        const savedKey = saved?.apiKey ?? (body.useCurrentPrimary ? provider.get().apiKey : '')
+        const savedOrigin = savedUrl ? (() => { try { return new URL(savedUrl).origin } catch { return '' } })() : ''
+        if (savedKey && savedOrigin && savedOrigin === nextOrigin) {
+          effectiveKey = savedKey
+          if (saved) fallbackApi = saved.api
+        } else if (savedKey && savedOrigin && savedOrigin !== nextOrigin) {
+          throw new RequestError(400, '服务地址域名已变更，请先输入该服务的访问密钥后再获取模型列表')
+        }
+      }
+
+      if (!effectiveKey) {
+        throw new RequestError(400, '请先填写访问密钥后再获取模型列表')
+      }
+
+      const effectiveApi = body.api ?? fallbackApi
+      try {
+        const result = await discoverModelsFromEndpoint(normalizedUrl, effectiveKey, effectiveApi)
+        return { ok: true, source: 'remote', models: result.models }
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : '获取模型列表失败')
+      }
+    })
+
+    api.post('/providers/:id/model', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      const { model } = z.object({ model: z.string().trim().min(1).max(128) }).parse(req.body)
+      try {
+        const updated = provider.updateModel(id, model, session.deviceName)
+        if (!updated) throw new RequestError(404, 'AI 服务不存在')
+        timeline.start()
+        return { ok: true, entry: updated, provider: provider.status(executor.displayName) }
+      } catch (err) {
+        if (err instanceof RequestError) throw err
+        if (err instanceof Error && err.message === 'LOCKED') throw new RequestError(403, '服务端已锁定模型配置')
+        throw new RequestError(400, err instanceof Error ? err.message : '更新模型失败')
+      }
+    })
+
+    api.post('/providers/:id/primary', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      try {
+        const updated = provider.setPrimary(id, session.deviceName)
+        if (!updated) throw new RequestError(404, 'AI 服务不存在')
+        timeline.start()
+        return { ok: true, entry: updated, provider: provider.status(executor.displayName) }
+      } catch (err) {
+        if (err instanceof RequestError) throw err
+        if (err instanceof Error && err.message === 'LOCKED') throw new RequestError(403, '服务端已锁定模型配置')
+        throw new RequestError(400, err instanceof Error ? err.message : '切换主服务失败')
+      }
+    })
+
+    // --- Subscription Account OAuth Login (Codex, Claude Code, GitHub Copilot, Kimi Code) ---
+    api.get('/oauth/providers', async () => ({
+      providers: await oauth.listProviders(),
+      locked: provider.get().locked,
+    }))
+
+    api.post('/oauth/start', async req => {
+      const session = reqSessions.get(req)!
+      if (provider.get().locked) throw new RequestError(403, '服务端已锁定模型配置')
+      const body = z.object({
+        oauthProvider: z.enum(['anthropic', 'openai-codex', 'github-copilot', 'kimi-coding']),
+        method: z.string().trim().max(32).optional(),
+        enterpriseDomain: z.string().trim().max(128).optional(),
+        name: z.string().trim().max(64).optional(),
+        model: z.string().trim().max(128).optional(),
+        makePrimary: z.boolean().optional(),
+      }).parse(req.body)
+      if (!isValidOAuthProviderId(body.oauthProvider)) {
+        throw new RequestError(400, '不支持的账号类型')
+      }
+      try {
+        const flow = await oauth.startFlow({ ...body, actor: session.deviceName })
+        return { ok: true, flow }
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : '发起账号登录失败')
+      }
+    })
+
+    api.get('/oauth/flows/:id', async req => {
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      const flow = oauth.getFlow(id)
+      if (!flow) throw new RequestError(404, '登录会话不存在或已过期')
+      return { ok: true, flow }
+    })
+
+    api.post('/oauth/flows/:id/input', async req => {
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      const body = z.object({ value: z.string().trim().min(1).max(4096) }).parse(req.body)
+      try {
+        const flow = await oauth.submitInput(id, body.value)
+        if (!flow) throw new RequestError(404, '登录会话不存在或已过期')
+        return { ok: true, flow }
+      } catch (err) {
+        if (err instanceof RequestError) throw err
+        throw new RequestError(400, err instanceof Error ? err.message : '提交授权码失败')
+      }
+    })
+
+    api.post('/oauth/flows/:id/cancel', async req => {
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      oauth.cancelFlow(id)
+      return ok
     })
 
     api.post('/providers/:id/delete', async req => {
@@ -1411,6 +1599,9 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
           browserBlindInput: browser.configured(),
           desktopComputerUse: deviceChannel.listDevices().length > 0,
           deliverables: true,
+          attachments: true,
+          oauthProviders: true,
+          modelDiscovery: true,
           pushTokens: true,
           liveSteering: true,
           schedules: true,
@@ -1489,15 +1680,83 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       pushRawSse(client, `id: ${currentEventId}\nevent: ready\ndata: ${JSON.stringify({ lastEventId: currentEventId, bootId: timeline.bootId })}\n\n`)
     })
 
+    // --- Chat Attachment Uploads (scoped binary parser keeps global 128 KB JSON limit tight) ---
+    api.register(async uploadApi => {
+      uploadApi.addContentTypeParser(
+        'application/octet-stream',
+        { parseAs: 'buffer', bodyLimit: config.maxUploadBytes },
+        (_req, body, done) => done(null, body),
+      )
+
+      uploadApi.post('/uploads', { bodyLimit: config.maxUploadBytes }, async req => {
+        const session = reqSessions.get(req)!
+        const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
+        const rawHeaderName = typeof req.headers['x-upload-filename'] === 'string' ? req.headers['x-upload-filename'] : ''
+        let filename = 'attachment.bin'
+        if (rawHeaderName) {
+          try { filename = decodeURIComponent(rawHeaderName) } catch { filename = rawHeaderName }
+        }
+        const mimeHint = typeof req.headers['x-upload-mime'] === 'string' ? req.headers['x-upload-mime'] : undefined
+        try {
+          const attachment = await uploads.save({
+            filename,
+            mimeHint,
+            data: rawBuf,
+            actor: session.deviceName,
+          })
+          return { ok: true, attachment }
+        } catch (err) {
+          throw new RequestError(400, err instanceof Error ? err.message : '附件上传失败')
+        }
+      })
+    })
+
+    api.get('/uploads/:id/download', async (req, reply) => {
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      const query = z.object({ inline: z.string().optional() }).parse(req.query)
+      const loaded = await uploads.readUpload(id)
+      if (!loaded) throw new RequestError(404, '附件不存在')
+      const { attachment, data } = loaded
+      const rawName = attachment.filename.replace(/[/\\\r\n"]/g, '_').slice(0, 120)
+      const asciiFallback = rawName.replace(/[^\x20-\x7E]/g, '_') || `attachment-${id.slice(0, 8)}`
+      const encodedName = encodeURIComponent(rawName)
+      const allowInline = query.inline === '1' && isSafeInlineImageMime(attachment.mimeType)
+      reply
+        .header('Content-Type', allowInline ? attachment.mimeType : (attachment.mimeType || 'application/octet-stream'))
+        .header(
+          'Content-Disposition',
+          allowInline
+            ? `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`
+            : `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`,
+        )
+        .header('X-Content-Type-Options', 'nosniff')
+      return reply.send(data)
+    })
+
     api.post('/jobs', async req => {
       const key = req.headers['idempotency-key'] as string
       const body = z.object({
-        prompt: z.string().trim().min(1).max(16000),
+        prompt: z.string().trim().max(16000).optional().default(''),
+        attachmentIds: z.array(z.uuidv4()).max(10).optional(),
         providerId: z.string().trim().min(1).max(64).optional(),
         allowFailover: z.boolean().optional(),
       }).parse(req.body)
+      if (!body.prompt && (!body.attachmentIds || body.attachmentIds.length === 0)) {
+        throw new RequestError(400, '请输入内容或添加附件')
+      }
+      let attachments: JobAttachment[] | undefined
+      if (body.attachmentIds && body.attachmentIds.length > 0) {
+        try {
+          attachments = uploads.resolveByIds(body.attachmentIds)
+        } catch (err) {
+          throw new RequestError(400, err instanceof Error ? err.message : '附件校验失败')
+        }
+      }
       const result = timeline.runIdempotent('jobs:create', key, body, () => {
-        const job = timeline.enqueue(key, body.prompt, body.providerId, { allowFailover: body.allowFailover })
+        const job = timeline.enqueue(key, body.prompt, body.providerId, {
+          allowFailover: body.allowFailover,
+          attachments,
+        })
         return { ok: true, id: job.id }
       })
       return result.body
@@ -1564,6 +1823,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     await timeline.stop()
   })
   app.addHook('onClose', async () => {
+    oauth.close()
     deviceChannel.close()
     await browser.close()
     await mcpHost.close()
@@ -1571,5 +1831,5 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     db.close()
   })
 
-  return Object.assign(app, { dao: { auth, browser, browserInteractions, db, deviceChannel, llmProxy, mcpHost, memory, provider, scheduler, secrets, timeline } })
+  return Object.assign(app, { dao: { auth, browser, browserInteractions, db, deviceChannel, llmProxy, mcpHost, memory, oauth, provider, scheduler, secrets, timeline, uploads } })
 }

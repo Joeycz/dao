@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Copy, Cpu, Globe, Laptop, Layers, LogOut, Monitor, Plug, Plus, Settings2, ShieldCheck, Trash2,
+  Check, Copy, Cpu, Globe, Laptop, Layers, LogOut, Monitor, Plug, Plus, Settings2, ShieldCheck, Star, Trash2, UserCheck,
 } from 'lucide-react'
-import type { LiveGrant, McpServerEntry, ProviderApi, ProviderLocality, ProviderRole, ProviderStatus, SecretEntry, SessionInfo } from '../shared/protocol.ts'
-import type { ClientState, Post } from './client.ts'
+import type { LiveGrant, McpServerEntry, ProviderApi, ProviderEntry, ProviderLocality, ProviderRole, ProviderStatus, SecretEntry, SessionInfo } from '../shared/protocol.ts'
+import type { ClientState, DiscoverModels, GetOAuthFlow, ListOAuthProviders, Post } from './client.ts'
+import { ModelPicker, OAuthLoginPanel } from './ProviderTools.tsx'
 import { ConnectorsView } from './WorkspaceViews.tsx'
 
 async function copyTextSafe(text: string, container?: HTMLElement | null): Promise<boolean> {
@@ -34,6 +35,9 @@ async function copyTextSafe(text: string, container?: HTMLElement | null): Promi
 export function SettingsPage({
   state,
   post,
+  discoverModels,
+  listOAuthProviders,
+  getOAuthFlow,
   listSessions,
   listVaultAndMcp,
   applyProvider,
@@ -42,6 +46,9 @@ export function SettingsPage({
 }: {
   state: ClientState
   post: Post
+  discoverModels: DiscoverModels
+  listOAuthProviders: ListOAuthProviders
+  getOAuthFlow: GetOAuthFlow
   listSessions: () => Promise<SessionInfo[]>
   listVaultAndMcp: () => Promise<{
     secrets: SecretEntry[]
@@ -76,6 +83,9 @@ export function SettingsPage({
   const [pKey, setPKey] = useState('')
   const [pRole, setPRole] = useState<ProviderRole>('primary')
   const [pPriority, setPPriority] = useState(10)
+  const [editingModelRowId, setEditingModelRowId] = useState<string | null>(null)
+  const [editingModelDraft, setEditingModelDraft] = useState('')
+  const [savingRowModel, setSavingRowModel] = useState(false)
 
   async function refreshAll() {
     const [sess, runtime] = await Promise.all([listSessions(), listVaultAndMcp()])
@@ -133,6 +143,34 @@ export function SettingsPage({
   async function handleRemoveProvider(id: string) {
     const res = await post<{ ok: true; provider: ProviderStatus }>(`/providers/${encodeURIComponent(id)}/delete`)
     if (res.status === 'ok') applyProvider(res.data.provider)
+  }
+
+  async function handleSetPrimary(id: string) {
+    const res = await post<{ ok: true; provider: ProviderStatus }>(`/providers/${encodeURIComponent(id)}/primary`, {})
+    if (res.status === 'ok') applyProvider(res.data.provider)
+  }
+
+  function startEditRowModel(p: ProviderEntry) {
+    if (editingModelRowId === p.id) {
+      setEditingModelRowId(null)
+      return
+    }
+    setEditingModelRowId(p.id)
+    setEditingModelDraft(p.model)
+  }
+
+  async function saveRowModel(id: string) {
+    if (!editingModelDraft.trim() || savingRowModel) return
+    setSavingRowModel(true)
+    const res = await post<{ ok: true; provider: ProviderStatus }>(
+      `/providers/${encodeURIComponent(id)}/model`,
+      { model: editingModelDraft.trim() },
+    )
+    setSavingRowModel(false)
+    if (res.status === 'ok') {
+      applyProvider(res.data.provider)
+      setEditingModelRowId(null)
+    }
   }
 
   async function handleScrubBrowser() {
@@ -298,22 +336,74 @@ export function SettingsPage({
                 </button>
               )}
             </div>
-            <ul className="device-list" style={{ maxHeight: 260 }}>
-              {state.providers.map(p => <li key={p.id}>
-                <div>
-                  <strong><Cpu size={13} style={{ verticalAlign: -2, marginRight: 5 }} />{p.name}</strong>
-                  <small>{p.locality === 'private' ? '私有服务' : '云端服务'} · {p.keyHint || '未设密钥'}</small>
-                </div>
-                {!state.providerLocked && state.providers.length > 1 && (
-                  <button type="button" className="mini danger" onClick={() => void handleRemoveProvider(p.id)}>
-                    <Trash2 size={13} />删除
-                  </button>
-                )}
-              </li>)}
+            <ul className="device-list provider-list">
+              {state.providers.map((p, idx) => {
+                const isPrimary = idx === 0 && p.enabled
+                const isEditingThis = editingModelRowId === p.id
+                return <li key={p.id} className="provider-item">
+                  <div className="provider-item-top">
+                    <div className="provider-item-info">
+                      <strong>
+                        {p.authType === 'oauth'
+                          ? <UserCheck size={13} style={{ verticalAlign: -2, marginRight: 5 }} />
+                          : <Cpu size={13} style={{ verticalAlign: -2, marginRight: 5 }} />}
+                        {p.name}
+                        {isPrimary && <span className="provider-pill primary-pill">主服务</span>}
+                        {p.authType === 'oauth' && <span className="provider-pill">账号登录</span>}
+                      </strong>
+                      <small>
+                        型号：{p.model} · {p.authType === 'oauth' ? (p.accountHint || '已授权') : (p.locality === 'private' ? '私有服务' : '云端服务')}
+                        {p.authType !== 'oauth' && p.keyHint ? ` · ${p.keyHint}` : ''}
+                      </small>
+                    </div>
+                    {!state.providerLocked && (
+                      <div className="provider-item-actions">
+                        <button type="button" className="mini" onClick={() => startEditRowModel(p)}>
+                          {isEditingThis ? '收起' : '换型号'}
+                        </button>
+                        {!isPrimary && (
+                          <button type="button" className="mini" onClick={() => void handleSetPrimary(p.id)} title="设为默认首选 AI">
+                            <Star size={12} />设为主服务
+                          </button>
+                        )}
+                        {state.providers.length > 1 && (
+                          <button type="button" className="mini danger" onClick={() => void handleRemoveProvider(p.id)}>
+                            <Trash2 size={13} />删除
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  {isEditingThis && !state.providerLocked && (
+                    <div className="provider-inline-model">
+                      <ModelPicker
+                        compact
+                        value={editingModelDraft}
+                        onChange={setEditingModelDraft}
+                        discoverModels={discoverModels}
+                        providerId={p.id}
+                        oauthProvider={p.oauthProvider ?? undefined}
+                        baseUrl={p.baseUrl}
+                        api={p.api}
+                        autoFetchOnMount
+                        placeholder="选择或输入新模型名称"
+                      />
+                      <button
+                        type="button"
+                        className="primary mini"
+                        disabled={savingRowModel || !editingModelDraft.trim()}
+                        onClick={() => void saveRowModel(p.id)}
+                      >
+                        <Check size={13} />{savingRowModel ? '保存中…' : '保存型号'}
+                      </button>
+                    </div>
+                  )}
+                </li>
+              })}
             </ul>
             {!state.providerLocked && (
               <details style={{ marginTop: 12 }}>
-                <summary style={{ cursor: 'pointer', fontSize: 13, color: 'var(--muted)' }}>添加备用或自定义 AI 服务</summary>
+                <summary style={{ cursor: 'pointer', fontSize: 13, color: 'var(--muted)' }}>添加备用或自定义 AI 服务（API Key）</summary>
                 <form className="inline-form" style={{ marginTop: 10 }} onSubmit={e => void handleAddProvider(e)}>
                   <div className="inline-grid">
                     <input placeholder="服务名称（如 备用 AI）" value={pName} onChange={e => setPName(e.target.value)} />
@@ -335,16 +425,44 @@ export function SettingsPage({
                     </select>
                   </div>
                   <input type="url" required placeholder="服务地址（https://...）" value={pUrl} onChange={e => setPUrl(e.target.value)} />
-                  <div className="inline-grid">
-                    <input required placeholder="服务型号名称" value={pModel} onChange={e => setPModel(e.target.value)} />
-                    <input type="number" min={0} max={999} value={pPriority} onChange={e => setPPriority(Number(e.target.value))} title="优先级（数字越小越优先）" />
-                  </div>
                   <input type="password" required placeholder="访问密钥（加密保存）" value={pKey} onChange={e => setPKey(e.target.value)} />
-                  <button type="submit" className="primary full-btn"><Plus size={15} />添加服务</button>
+                  <ModelPicker
+                    compact
+                    value={pModel}
+                    onChange={setPModel}
+                    discoverModels={discoverModels}
+                    baseUrl={pUrl}
+                    api={pApi}
+                    apiKey={pKey}
+                    placeholder="先填地址与密钥，点右侧「获取模型」或手填"
+                  />
+                  <div className="inline-grid">
+                    <input type="number" min={0} max={999} value={pPriority} onChange={e => setPPriority(Number(e.target.value))} title="优先级（数字越小越优先）" placeholder="优先级（越小越优先）" />
+                    <button type="submit" className="primary full-btn"><Plus size={15} />添加服务</button>
+                  </div>
                 </form>
               </details>
             )}
           </section>
+
+          {!state.providerLocked && (
+            <section className="card">
+              <div className="card-head">
+                <div>
+                  <h3><UserCheck size={15} style={{ verticalAlign: -2, marginRight: 6 }} />账号直接登录</h3>
+                  <p className="tab-hint">直接登录你的 Codex、Claude Code、GitHub Copilot 或 Kimi 订阅账号，登录凭证仅加密保存在你的服务器本地并自动续期。</p>
+                </div>
+              </div>
+              <div style={{ marginTop: 12 }}>
+                <OAuthLoginPanel
+                  post={post}
+                  listOAuthProviders={listOAuthProviders}
+                  getOAuthFlow={getOAuthFlow}
+                  applyProvider={applyProvider}
+                />
+              </div>
+            </section>
+          )}
         </>}
 
         {section === 'devices' && <section className="card">

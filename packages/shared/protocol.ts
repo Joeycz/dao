@@ -15,7 +15,52 @@ export type AccessLevel = 'auto' | 'ask' | 'never'
 
 export type ProviderRole = 'primary' | 'fast' | 'vision'
 export type ProviderLocality = 'private' | 'external'
-export type ProviderApi = 'openai-completions' | 'anthropic-messages'
+export type ProviderApi = 'openai-completions' | 'anthropic-messages' | 'openai-codex-responses' | 'openai-responses'
+export type ProviderAuthType = 'api_key' | 'oauth'
+export type OAuthProviderId = 'anthropic' | 'openai-codex' | 'github-copilot' | 'kimi-coding'
+
+export type DiscoveredModel = {
+  id: string
+  name?: string
+  ownedBy?: string
+  supportsImage?: boolean
+}
+
+export type OAuthMethodInfo = {
+  id: string
+  label: string
+  description: string
+}
+
+export type OAuthProviderSummary = {
+  id: OAuthProviderId
+  title: string
+  subtitle: string
+  badge: string
+  defaultMethod: string
+  methods: OAuthMethodInfo[]
+  defaultModel: string
+  models: DiscoveredModel[]
+}
+
+export type OAuthFlowState = {
+  flowId: string
+  providerId: OAuthProviderId
+  status: 'starting' | 'waiting_auth' | 'waiting_input' | 'exchanging' | 'completed' | 'failed' | 'cancelled'
+  authUrl?: string | null
+  instructions?: string | null
+  userCode?: string | null
+  verificationUri?: string | null
+  promptType?: 'manual_code' | 'text' | null
+  promptMessage?: string | null
+  promptPlaceholder?: string | null
+  progressMessage?: string | null
+  error?: string | null
+  entry?: ProviderEntry | null
+  providerStatus?: ProviderStatus | null
+  models?: DiscoveredModel[]
+  expiresAt: number
+}
 
 export type ProviderEntry = {
   id: string
@@ -23,6 +68,10 @@ export type ProviderEntry = {
   baseUrl: string
   model: string
   api: ProviderApi
+  authType?: ProviderAuthType
+  oauthProvider?: OAuthProviderId | null
+  accountHint?: string | null
+  oauthExpiresAt?: number | null
   keyHint: string | null
   roles: ProviderRole[]
   locality: ProviderLocality
@@ -193,10 +242,21 @@ export type JobMediaArtifact = {
 
 export type JobSource = 'user' | 'schedule'
 
+export type JobAttachment = {
+  id: string
+  filename: string
+  mimeType: string
+  byteSize: number
+  workspacePath: string
+  isImage: boolean
+  createdAt: number
+}
+
 export type Job = {
   seq: number
   id: string
   prompt: string
+  attachments?: JobAttachment[]
   source?: JobSource
   scheduleId?: string | null
   scheduleName?: string | null
@@ -347,6 +407,9 @@ export type CapabilitiesResponse = {
     browserBlindInput: boolean
     desktopComputerUse: boolean
     deliverables: boolean
+    attachments?: boolean
+    oauthProviders?: boolean
+    modelDiscovery?: boolean
     pushTokens: boolean
     liveSteering: boolean
     schedules: boolean

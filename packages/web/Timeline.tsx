@@ -4,7 +4,7 @@ import {
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import type { Approval, Job, JobMediaArtifact, ToolActivity } from '../shared/protocol.ts'
+import type { Approval, Job, JobAttachment, JobMediaArtifact, ToolActivity } from '../shared/protocol.ts'
 import {
   computeTimelineBrowserPlan,
   extractHost,
@@ -409,6 +409,45 @@ function DeliverableCard({ item, getArtifact }: { item: JobMediaArtifact; getArt
   </div>
 }
 
+function QuestionAttachments({ items }: { items: JobAttachment[] }) {
+  const [expandedId, setExpandedId] = useState<string | null>(null)
+  return <div className="question-attachments" aria-label="随消息发送的附件">
+    {items.map(att => att.isImage ? (
+      <div key={att.id} className={`q-att-img-wrap ${expandedId === att.id ? 'expanded' : ''}`}>
+        <img
+          src={`/api/uploads/${att.id}/download?inline=1`}
+          alt={att.filename}
+          loading="lazy"
+          onClick={() => setExpandedId(cur => cur === att.id ? null : att.id)}
+          title="点击放大/收起图片"
+        />
+        <a
+          className="q-att-img-dl"
+          href={`/api/uploads/${att.id}/download`}
+          download={att.filename}
+          title={`下载 ${att.filename}`}
+          aria-label={`下载 ${att.filename}`}
+        >
+          <Download size={12} />
+        </a>
+      </div>
+    ) : (
+      <a
+        key={att.id}
+        className="q-att-file"
+        href={`/api/uploads/${att.id}/download`}
+        download={att.filename}
+        title={`${att.filename} (${formatBytes(att.byteSize)})`}
+      >
+        <FileText size={15} aria-hidden="true" />
+        <span className="q-att-file-name">{att.filename}</span>
+        <small>{formatBytes(att.byteSize)}</small>
+        <Download size={13} aria-hidden="true" />
+      </a>
+    ))}
+  </div>
+}
+
 const Turn = memo(function Turn({ job, activities, steers, browserPlan, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard }: {
   job: Job
   activities: ToolActivity[]
@@ -447,7 +486,10 @@ const Turn = memo(function Turn({ job, activities, steers, browserPlan, post, ge
           <Clock size={13} aria-hidden="true" />
           <span>定时执行 · {scheduleTitle}</span>
         </div>
-      : <div className="question">{job.prompt}</div>}
+      : <div className="question-stack">
+          {(job.attachments?.length ?? 0) > 0 && <QuestionAttachments items={job.attachments!} />}
+          {job.prompt && <div className="question">{job.prompt}</div>}
+        </div>}
     {steers.length > 0 && <div className="steer-list" aria-label="实时插话纠偏">
       {steers.map((s, idx) => (
         <div key={idx} className="steer-note"><CornerDownRight size={13} /><span>插话：{s.note}</span></div>

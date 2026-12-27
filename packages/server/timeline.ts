@@ -8,6 +8,7 @@ import type {
   ArtifactPayload,
   ExecutionMode,
   Job,
+  JobAttachment,
   JobAttempt,
   JobSource,
   JobStatus,
@@ -44,6 +45,7 @@ interface JobRow {
   seq: number
   id: string
   prompt: string
+  attachments_json?: string | null
   source?: JobSource
   schedule_id?: string | null
   schedule_name?: string | null
@@ -132,6 +134,16 @@ function parseArtifactMeta(raw: string | null | undefined): { tabId: string | nu
   }
 }
 
+function parseAttachments(raw: string | null | undefined): JobAttachment[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed as JobAttachment[] : []
+  } catch {
+    return []
+  }
+}
+
 export function createTimeline(options: {
   db: DatabaseSync
   config: Config
@@ -146,8 +158,8 @@ export function createTimeline(options: {
   const { db, config, executor, memory, notify, isConfigured, getExecutionMode, onEvent, onJobDone } = options
 
   const insertJob = db.prepare(`
-    INSERT INTO jobs (id, prompt, source, schedule_id, schedule_name, status, output, error, executor, requested_provider_id, allow_failover, execution_mode, time_zone, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO jobs (id, prompt, attachments_json, source, schedule_id, schedule_name, status, output, error, executor, requested_provider_id, allow_failover, execution_mode, time_zone, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?)
   `)
   const selectJobById = db.prepare('SELECT * FROM jobs WHERE id = ?')
   const selectNextQueued = db.prepare("SELECT * FROM jobs WHERE status = 'queued' ORDER BY seq LIMIT 1")
@@ -307,10 +319,12 @@ export function createTimeline(options: {
       durationMs: a.duration_ms,
       createdAt: a.created_at,
     }))
+    const attachments = parseAttachments(row.attachments_json)
     return {
       seq: row.seq,
       id: row.id,
       prompt: row.prompt,
+      ...(attachments.length > 0 ? { attachments } : {}),
       source: row.source === 'schedule' ? 'schedule' : 'user',
       scheduleId: row.schedule_id ?? null,
       scheduleName: row.schedule_name ?? null,
@@ -522,7 +536,14 @@ export function createTimeline(options: {
         transition(job, 'running', null)
 
         try {
-          await executor.run({ jobId: job.id, prompt: job.prompt, providerId, allowFailover, timeZone: jobTimeZone }, {
+          await executor.run({
+            jobId: job.id,
+            prompt: job.prompt,
+            attachments: job.attachments,
+            providerId,
+            allowFailover,
+            timeZone: jobTimeZone,
+          }, {
             signal,
             onActivity() {
               state.lastActivityAt = Date.now()
@@ -823,7 +844,14 @@ export function createTimeline(options: {
     id: string,
     prompt: string,
     providerId?: string,
-    opts: { allowFailover?: boolean; timeZone?: string; source?: JobSource; scheduleId?: string | null; scheduleName?: string | null } = {},
+    opts: {
+      allowFailover?: boolean
+      timeZone?: string
+      source?: JobSource
+      scheduleId?: string | null
+      scheduleName?: string | null
+      attachments?: JobAttachment[]
+    } = {},
   ) {
     const existing = selectJobById.get(id) as unknown as JobRow | undefined
     if (existing) {
@@ -837,7 +865,8 @@ export function createTimeline(options: {
     const source: JobSource = opts.source === 'schedule' ? 'schedule' : 'user'
     const scheduleId = source === 'schedule' ? (opts.scheduleId ?? null) : null
     const scheduleName = source === 'schedule' ? (opts.scheduleName ?? null) : null
-    insertJob.run(id, prompt, source, scheduleId, scheduleName, 'queued', executor.id, providerId ?? null, allowFailover, execMode, opts.timeZone ?? null, now, now)
+    const attachmentsJson = opts.attachments && opts.attachments.length > 0 ? JSON.stringify(opts.attachments) : null
+    insertJob.run(id, prompt, attachmentsJson, source, scheduleId, scheduleName, 'queued', executor.id, providerId ?? null, allowFailover, execMode, opts.timeZone ?? null, now, now)
     const created = toClientJob(hydrateJob(selectJobById.get(id) as unknown as JobRow))
     emit({ type: 'job.created', data: created })
     start()

@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 10
+export const SCHEMA_VERSION = 11
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -445,6 +445,44 @@ function migrateToV10(db: DatabaseSync) {
   }
 }
 
+function migrateToV11(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS uploads (
+      id TEXT PRIMARY KEY,
+      filename TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      byte_size INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      workspace_path TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_uploads_created ON uploads(created_at DESC);
+  `)
+
+  const jobCols = new Set(
+    (db.prepare('PRAGMA table_info(jobs)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!jobCols.has('attachments_json')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN attachments_json TEXT;')
+  }
+
+  const provCols = new Set(
+    (db.prepare('PRAGMA table_info(providers)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!provCols.has('auth_type')) {
+    db.exec("ALTER TABLE providers ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'api_key';")
+  }
+  if (!provCols.has('oauth_provider')) {
+    db.exec('ALTER TABLE providers ADD COLUMN oauth_provider TEXT;')
+  }
+  if (!provCols.has('oauth_cred_enc')) {
+    db.exec('ALTER TABLE providers ADD COLUMN oauth_cred_enc TEXT;')
+  }
+  if (!provCols.has('account_hint')) {
+    db.exec('ALTER TABLE providers ADD COLUMN account_hint TEXT;')
+  }
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -473,6 +511,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 8) migrateToV8(db)
       if (currentVersion < 9) migrateToV9(db)
       if (currentVersion < 10) migrateToV10(db)
+      if (currentVersion < 11) migrateToV11(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

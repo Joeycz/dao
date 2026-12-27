@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Notification, dialog, clipboard, globalShortcut, ipcMain, net, powerMonitor, session } = require('electron')
+const { app, BrowserWindow, Menu, Notification, dialog, clipboard, globalShortcut, ipcMain, net, powerMonitor, session, shell } = require('electron')
 const { randomUUID } = require('node:crypto')
 const os = require('node:os')
 const { join } = require('node:path')
@@ -778,9 +778,13 @@ function startDesktop() {
           dialog.showMessageBox(appWindow, {
             message: '外部链接',
             detail: url,
-            buttons: ['取消', '复制地址'],
-            cancelId: 0,
-          }).then(({ response }) => { if (response === 1) clipboard.writeText(url) })
+            buttons: ['在浏览器中打开', '复制地址', '取消'],
+            defaultId: 0,
+            cancelId: 2,
+          }).then(({ response }) => {
+            if (response === 0) void shell.openExternal(url)
+            else if (response === 1) clipboard.writeText(url)
+          })
         }
         return { action: 'deny' }
       })
