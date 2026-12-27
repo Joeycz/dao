@@ -210,6 +210,26 @@ header { padding: 20px clamp(16px, 3vw, 42px) }
   color: var(--primary);
   border-color: var(--line);
 }
+
+/* macOS Electron frameless window (hiddenInset): reserve safe top zone for red/yellow/green traffic lights */
+html.mac-desktop .rail {
+  width: 76px;
+  padding-top: 46px;
+  -webkit-app-region: drag;
+}
+html.mac-desktop .rail button,
+html.mac-desktop .stage-header button,
+html.mac-desktop header button {
+  -webkit-app-region: no-drag;
+}
+html.mac-desktop .stage-header {
+  height: 48px;
+  -webkit-app-region: drag;
+}
+html.mac-desktop header {
+  padding-top: 38px;
+  -webkit-app-region: drag;
+}
 .stage-body {
   flex: 1;
   min-height: 0;

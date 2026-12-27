@@ -49,7 +49,10 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      -webkit-app-region: drag;
     }
+    header button, header a { -webkit-app-region: no-drag; }
+    body.mac-desktop header { padding-top: 40px; }
     .brand {
       display: flex;
       align-items: center;
@@ -394,6 +397,7 @@
   </main>
 
   <script>
+    if (/Mac/i.test(navigator.userAgent)) document.body.classList.add('mac-desktop');
     let state = { providers: [], savedOrigin: null, devOrigin: 'http://127.0.0.1:5370', offline: null };
     let selectedProvider = 'aliyun';
     let deployMode = 'mesh-proxy';

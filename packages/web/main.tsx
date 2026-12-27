@@ -25,6 +25,10 @@ import { Timeline, type OpenBrowserTarget } from './Timeline.tsx'
 import { MemoryView, SchedulesView } from './WorkspaceViews.tsx'
 import './style.css'
 
+if (typeof document !== 'undefined' && /Electron/i.test(navigator.userAgent) && /Mac/i.test(navigator.userAgent)) {
+  document.documentElement.classList.add('mac-desktop')
+}
+
 type ActiveView = 'chat' | 'memory' | 'schedules' | 'settings'
 
 const VIEW_TITLES: Record<ActiveView, string> = {

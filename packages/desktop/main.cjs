@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Notification, dialog, clipboard, globalShortcut, ipcMain, net, powerMonitor, session, shell } = require('electron')
+const { app, BrowserWindow, Menu, Notification, dialog, clipboard, globalShortcut, ipcMain, nativeImage, net, powerMonitor, session, shell } = require('electron')
 const { randomUUID } = require('node:crypto')
 const os = require('node:os')
 const { join } = require('node:path')
@@ -23,6 +23,23 @@ const devPort = Number(process.env.DAO_PORT || 5370)
 const devOrigin = new URL(`http://127.0.0.1:${devPort}`).origin
 const debugMode = process.env.DAO_DEBUG === '1' || process.env.DAO_DEBUG === 'true'
 const onboardingFileUrl = pathToFileURL(join(__dirname, 'onboarding.html')).href
+const iconPngPath = join(__dirname, 'assets', 'icon.png')
+const appIcon = existsSync(iconPngPath) ? nativeImage.createFromPath(iconPngPath) : null
+const macTitleBarOpts = process.platform === 'darwin'
+  ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 16 } }
+  : {}
+
+app.setName('Dao')
+if (process.platform === 'darwin') {
+  try {
+    app.setAboutPanelOptions({
+      applicationName: 'Dao',
+      applicationVersion: '0.9.0',
+      copyright: '道 · 私人自主助理',
+      ...(appIcon && !appIcon.isEmpty() ? { iconPath: iconPngPath } : {}),
+    })
+  } catch { /* ignore */ }
+}
 const configPath = () => join(app.getPath('userData'), 'server-url.json')
 
 function loadSavedConfig() {
@@ -604,7 +621,18 @@ function startDesktop() {
 
   function rebuildMenu() {
     Menu.setApplicationMenu(Menu.buildFromTemplate([
-      ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []),
+      ...(process.platform === 'darwin' ? [{
+        label: 'Dao',
+        submenu: [
+          { label: '关于 Dao', role: 'about' },
+          { type: 'separator' },
+          { label: '隐藏 Dao', role: 'hide' },
+          { label: '隐藏其他', role: 'hideOthers' },
+          { label: '全部显示', role: 'unhide' },
+          { type: 'separator' },
+          { label: '退出 Dao', role: 'quit' },
+        ],
+      }] : []),
       {
         label: '连接',
         submenu: [
@@ -735,6 +763,8 @@ function startDesktop() {
       minHeight: 560,
       title: 'Dao — 云服务引导',
       backgroundColor: '#faf7f0',
+      ...(appIcon && !appIcon.isEmpty() ? { icon: appIcon } : {}),
+      ...macTitleBarOpts,
       webPreferences: {
         sandbox: true,
         contextIsolation: true,
@@ -768,9 +798,21 @@ function startDesktop() {
         minHeight: 480,
         title: 'Dao',
         backgroundColor: '#faf7f0',
+        ...(appIcon && !appIcon.isEmpty() ? { icon: appIcon } : {}),
+        ...macTitleBarOpts,
         webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
       })
       const wc = appWindow.webContents
+      if (process.platform === 'darwin') {
+        wc.on('did-finish-load', () => {
+          void wc.insertCSS(`
+            .rail { width: 76px !important; padding-top: 46px !important; -webkit-app-region: drag; }
+            .rail button, .stage-header button, header button { -webkit-app-region: no-drag; }
+            .stage-header { height: 48px; -webkit-app-region: drag; }
+            header { padding-top: 38px !important; -webkit-app-region: drag; }
+          `).catch(() => {})
+        })
+      }
       wc.on('will-navigate', event => event.preventDefault())
       wc.on('will-redirect', event => event.preventDefault())
       wc.setWindowOpenHandler(({ url }) => {
@@ -1067,6 +1109,9 @@ function startDesktop() {
     }
   })
 
+  if (process.platform === 'darwin' && appIcon && !appIcon.isEmpty()) {
+    try { app.dock?.setIcon(appIcon) } catch { /* ignore */ }
+  }
   rebuildMenu()
   if (savedMesh) {
     void openMeshServer(savedMesh)

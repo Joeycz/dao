@@ -6,7 +6,7 @@
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
-    "package": "electron-packager . Dao --out=dist --overwrite --ignore=^/node_modules --no-prune --app-bundle-id=dev.dao.desktop"
+    "package": "electron-packager . Dao --out=dist --overwrite --ignore='^/(node_modules|dist|bin)' --extra-resource=bin --no-prune --app-bundle-id=dev.dao.desktop --app-version=0.9.0 --icon=assets/icon.icns"
   },
   "devDependencies": {
     "@electron/packager": "20.3.1",
