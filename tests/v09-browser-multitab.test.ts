@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,6 +9,7 @@ import { createApp } from '../packages/server/app.ts'
 import { createCdpBrowserManager } from '../packages/server/browser/cdp.ts'
 import { configuration } from '../packages/server/config.ts'
 import { openDatabase, SCHEMA_VERSION } from '../packages/server/db.ts'
+import { createWorkspaceTools } from '../packages/server/executors/workspace-tools.ts'
 import type { Job } from '../packages/shared/protocol.ts'
 import { computeTimelineBrowserPlan, formatBrowserSummaryLabel } from '../packages/web/browser-cards.ts'
 
@@ -573,10 +574,51 @@ test('Timeline browser aggregation: merges nearby turns, deduplicates by hostnam
   assert.equal(p2.cards.length, 3, 'search.example.com (3 visits), docs.example.com (1), social.example.com (1) -> 3 host cards')
   assert.equal(p2.cards[0]?.host, 'search.example.com')
   assert.equal(p2.cards[0]?.visitCount, 3)
+  assert.equal(p2.cards[2]?.host, 'social.example.com', 'most-recently-visited host must sit at the tail')
   assert.match(formatBrowserSummaryLabel(p2), /近 2 轮共用浏览器/)
+  assert.match(formatBrowserSummaryLabel(p2), /个人主页/)
   assert.match(formatBrowserSummaryLabel(p2), /3 个站点/)
 
   const p3 = plans.get('j3')!
   assert.equal(p3.mode, 'active')
   assert.equal(p3.cards.length, 1)
+})
+
+test('Workspace read tool detects PNG/JPEG image magic bytes and returns native multimodal image block', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dao-read-img-'))
+  try {
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+    writeFileSync(join(dir, 'chart.png'), Buffer.from(pngBase64, 'base64'))
+    writeFileSync(join(dir, 'notes.txt'), 'hello text\n', 'utf8')
+    const ac = new AbortController()
+    const tools = createWorkspaceTools({
+      root: dir,
+      dataDir: dir,
+      jobId: 'job-img-1',
+      mode: 'autonomous',
+      hooks: {
+        signal: ac.signal,
+        onActivity: () => {},
+        onText: () => {},
+        onThinking: () => {},
+        onCheckpoint: () => {},
+        approve: async () => true,
+      },
+      getSecrets: () => [],
+      onSideEffect: () => {},
+    })
+    const readTool = tools.find(t => t.name === 'read')!
+    assert.ok(readTool)
+    const imgRes = await readTool.execute('call-img', { path: 'chart.png' }, ac.signal, undefined, {} as never)
+    const imgBlock = (imgRes.content as Array<{ type: string; mimeType?: string; data?: string }>).find(b => b.type === 'image')
+    assert.ok(imgBlock, 'read tool must return a native image attachment block for PNG instead of raw binary text')
+    assert.equal(imgBlock?.mimeType, 'image/png')
+    assert.ok((imgBlock?.data?.length ?? 0) > 10)
+
+    const txtRes = await readTool.execute('call-txt', { path: 'notes.txt' }, ac.signal, undefined, {} as never)
+    const txtBlock = (txtRes.content as Array<{ type: string; text?: string }>).find(b => b.type === 'text')
+    assert.match(txtBlock?.text ?? '', /hello text/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

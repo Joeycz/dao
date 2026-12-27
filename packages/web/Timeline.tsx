@@ -183,7 +183,6 @@ function CollapsedBrowserSummary({ plan, getArtifact, onOpenBrowserPreview }: {
   onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
 }) {
   const [expanded, setExpanded] = useState(false)
-  const latest = plan.cards[plan.cards.length - 1]
   const summaryText = formatBrowserSummaryLabel(plan)
   const hasRealPage = plan.cards.some(c => Boolean(c.pageUrl || c.tabId))
 
@@ -203,7 +202,7 @@ function CollapsedBrowserSummary({ plan, getArtifact, onOpenBrowserPreview }: {
         {onOpenBrowserPreview && hasRealPage && <button
           type="button"
           className="browser-summary-open"
-          onClick={() => onOpenBrowserPreview({ tabId: latest?.tabId ?? null, url: latest?.pageUrl ?? null })}
+          onClick={() => onOpenBrowserPreview()}
         >
           <ExternalLink size={12} />打开浏览器
         </button>}

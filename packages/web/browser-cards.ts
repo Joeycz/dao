@@ -50,6 +50,7 @@ function aggregateArtifacts(artifacts: JobMediaArtifact[], groupByHost: boolean)
       ? (host ? `host:${host}` : (a.tabId ? `tab:${a.tabId}` : 'legacy'))
       : (a.tabId ? `tab:${a.tabId}` : (host ? `host:${host}` : 'legacy'))
     const prev = map.get(key)
+    if (prev) map.delete(key)
     map.set(key, {
       key,
       tabId: a.tabId ?? prev?.tabId ?? null,
@@ -157,7 +158,8 @@ export function computeTimelineBrowserPlan(
 
 export function formatBrowserSummaryLabel(plan: TurnBrowserPlan): string {
   const names: string[] = []
-  for (const c of plan.cards) {
+  for (let i = plan.cards.length - 1; i >= 0; i--) {
+    const c = plan.cards[i]!
     const label = (c.title || c.host || '').trim()
     if (label && !names.includes(label)) names.push(label)
     if (names.length >= 2) break

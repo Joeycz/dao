@@ -171,6 +171,36 @@ export function createWorkspaceTools(options: {
       hooks.onActivity()
       return readFile(inspectFile(path).file, { flag: constants.O_RDONLY | constants.O_NOFOLLOW })
     },
+    async detectImageMimeType(path: string): Promise<string | null> {
+      hooks.onActivity()
+      const info = inspectFile(path)
+      const fh = await open(info.file, constants.O_RDONLY | constants.O_NOFOLLOW)
+      try {
+        const header = Buffer.alloc(16)
+        const { bytesRead } = await fh.read(header, 0, 16, 0)
+        if (bytesRead >= 8 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47
+          && header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a) {
+          return 'image/png'
+        }
+        if (bytesRead >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+          return 'image/jpeg'
+        }
+        if (bytesRead >= 6 && header.subarray(0, 4).toString('ascii') === 'GIF8'
+          && (header[4] === 0x37 || header[4] === 0x39) && header[5] === 0x61) {
+          return 'image/gif'
+        }
+        if (bytesRead >= 12 && header.subarray(0, 4).toString('ascii') === 'RIFF'
+          && header.subarray(8, 12).toString('ascii') === 'WEBP') {
+          return 'image/webp'
+        }
+        if (bytesRead >= 2 && header[0] === 0x42 && header[1] === 0x4d) {
+          return 'image/bmp'
+        }
+        return null
+      } finally {
+        await fh.close()
+      }
+    },
   }
 
   const save = (tool: 'edit' | 'write') => async (path: string, content: string) => {
