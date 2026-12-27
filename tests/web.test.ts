@@ -194,9 +194,12 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
 
   await t.waitFor(() => assert.equal(get('.reply strong')?.textContent, '已保存'))
   await t.waitFor(() => assert.equal(get('.reply .table-wrap table tbody td')?.textContent, '21:28'))
-  // Single aggregated browser card renders in chronological order BEFORE .reply (never pushed to the bottom).
+  // Single aggregated browser card renders in chronological order BEFORE .reply (never pushed to the bottom),
+  // with zero internal tab strip or merge badge clutter.
   await t.waitFor(() => assert.ok(get('.browser-card-thumb img')?.getAttribute('src')?.startsWith('data:image/png')))
   assert.equal(window.document.querySelectorAll('.browser-card').length, 1)
+  assert.equal(get('.browser-card-tabs'), null)
+  assert.equal(get('.browser-card-count'), null)
   const cardEl = get('.browser-card')
   const replyEl = get('.reply')
   assert.ok((cardEl.compareDocumentPosition(replyEl) & window.Node.DOCUMENT_POSITION_FOLLOWING) !== 0)

@@ -17,7 +17,7 @@ export interface AggregatedBrowserCard {
 
 export interface TurnBrowserPlan {
   mode: 'none' | 'superseded' | 'card'
-  /** Ordered newest-visited first so items[0] is always the latest page/site. */
+  /** Ordered newest-visited first so cards[0] is always the latest valid page. */
   cards: AggregatedBrowserCard[]
   totalVisits: number
   mergedTurns: number
@@ -36,15 +36,21 @@ export function isJobActive(status: Job['status']): boolean {
   return status === 'queued' || status === 'running' || status === 'waiting'
 }
 
+function isInternalErrorUrl(url?: string | null): boolean {
+  return !!url && /^(chrome|chrome-error|devtools|edge):\/\//i.test(url.trim())
+}
+
 function getPreviewArtifacts(job: Job): JobMediaArtifact[] {
   const approvalIds = new Set(job.approvals.map(a => a.artifactId).filter(Boolean))
   return (job.mediaArtifacts ?? []).filter(a => !approvalIds.has(a.id))
 }
 
 function aggregateArtifacts(artifacts: JobMediaArtifact[], groupByHost: boolean): { cards: AggregatedBrowserCard[]; totalVisits: number } {
+  const nonError = artifacts.filter(a => !isInternalErrorUrl(a.pageUrl))
+  const list = nonError.length > 0 ? nonError : artifacts
   const map = new Map<string, AggregatedBrowserCard>()
   const seenPages = new Set<string>()
-  for (const a of artifacts) {
+  for (const a of list) {
     const host = extractHost(a.pageUrl)
     const pageSig = a.pageUrl || a.tabId || a.id
     seenPages.add(pageSig)
@@ -64,7 +70,6 @@ function aggregateArtifacts(artifacts: JobMediaArtifact[], groupByHost: boolean)
       lastVisitedAt: Math.max(prev?.lastVisitedAt ?? 0, a.createdAt),
     })
   }
-  // Return newest-visited first so cards[0] always represents the most recent site/tab.
   const cards = Array.from(map.values()).reverse()
   return {
     cards,
@@ -73,13 +78,11 @@ function aggregateArtifacts(artifacts: JobMediaArtifact[], groupByHost: boolean)
 }
 
 /**
- * Aggregates browser activity into ONE single browser card per session cluster,
- * keeping each card in its exact chronological position (before the turn's text reply):
+ * Aggregates browser activity into ONE clean browser card per session cluster,
+ * always kept in its exact chronological position (before the turn's reply):
  * - Consecutive browser turns (0 intervening turns) within 2 hours merge into ONE card.
  * - Nearby browser turns (<= 3 intervening non-browser turns) within 30 minutes merge into ONE card.
  * - Earlier turns in a merged cluster render no duplicate card ('superseded').
- * - Multiple pages/sites visited within a turn or cluster are folded inside that single card
- *   (deduplicated by hostname, newest-visited first, with an inline site switcher).
  */
 export function computeTimelineBrowserPlan(
   jobs: Job[],
@@ -148,12 +151,4 @@ export function computeTimelineBrowserPlan(
   }
 
   return plans
-}
-
-export function formatBrowserCardBadge(plan: TurnBrowserPlan): string {
-  const parts: string[] = []
-  if (plan.mergedTurns > 1) parts.push(`合并 ${plan.mergedTurns} 轮`)
-  if (plan.cards.length > 1) parts.push(`${plan.cards.length} 个站点`)
-  else if (plan.totalVisits > 1) parts.push(`${plan.totalVisits} 页`)
-  return parts.join(' · ')
 }

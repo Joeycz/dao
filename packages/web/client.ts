@@ -91,9 +91,11 @@ export function useServer() {
   const bootIdRef = useRef('')
   const lastAliveAtRef = useRef(0)
   const artifactCache = useRef(new Map<string, ArtifactPayload>())
+  const artifactInflight = useRef(new Map<string, Promise<ArtifactPayload | null>>())
 
   function unpair() {
     artifactCache.current.clear()
+    artifactInflight.current.clear()
     lastEventIdRef.current = 0
     bootIdRef.current = ''
     setState(undefined)
@@ -351,6 +353,7 @@ export function useServer() {
         const { jobId, artifact } = JSON.parse((event as MessageEvent).data) as {
           jobId: string; artifact: JobMediaArtifact
         }
+        artifactCache.current.delete(artifact.id)
         setState(current => {
           if (!current) return current
           const index = current.jobs.findIndex(item => item.id === jobId)
@@ -577,19 +580,36 @@ export function useServer() {
   const getArtifact = useCallback(async (id: string): Promise<ArtifactPayload | null> => {
     const cached = artifactCache.current.get(id)
     if (cached) return cached
-    try {
-      const response = await fetch(`/api/artifacts/${id}`, {
-        headers,
-        cache: 'no-store',
-        signal: AbortSignal.timeout(15_000),
-      })
-      if (!response.ok) return null
-      const payload = await response.json() as ArtifactPayload
-      artifactCache.current.set(id, payload)
-      return payload
-    } catch {
+    const pending = artifactInflight.current.get(id)
+    if (pending) return pending
+    const task = (async (): Promise<ArtifactPayload | null> => {
+      const delays = [0, 600, 1500]
+      for (let attempt = 0; attempt < delays.length; attempt++) {
+        if (delays[attempt]! > 0) {
+          await new Promise(resolve => setTimeout(resolve, delays[attempt]!))
+        }
+        try {
+          const response = await fetch(`/api/artifacts/${id}`, {
+            headers,
+            cache: 'no-store',
+            signal: AbortSignal.timeout(25_000),
+          })
+          if (response.ok) {
+            const payload = await response.json() as ArtifactPayload
+            artifactCache.current.set(id, payload)
+            return payload
+          }
+          if (response.status < 500) return null
+        } catch {
+          // Transient network/DERP hiccup: retry on next attempt.
+        }
+      }
       return null
-    }
+    })().finally(() => {
+      artifactInflight.current.delete(id)
+    })
+    artifactInflight.current.set(id, task)
+    return task
   }, [])
 
   const listSessions = useCallback(async (): Promise<SessionInfo[]> => {

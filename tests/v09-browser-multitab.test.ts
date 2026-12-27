@@ -11,7 +11,7 @@ import { configuration } from '../packages/server/config.ts'
 import { openDatabase, SCHEMA_VERSION } from '../packages/server/db.ts'
 import { createWorkspaceTools } from '../packages/server/executors/workspace-tools.ts'
 import type { Job } from '../packages/shared/protocol.ts'
-import { computeTimelineBrowserPlan, formatBrowserCardBadge } from '../packages/web/browser-cards.ts'
+import { computeTimelineBrowserPlan } from '../packages/web/browser-cards.ts'
 
 function encodeWsText(text: string): Buffer {
   const payload = Buffer.from(text, 'utf8')
@@ -245,20 +245,24 @@ test('Multi-tab CDP: reuses idle same-URL/same-origin/blank tabs, auto-opens tab
     assert.equal(r3.tabs.length, 1)
     assert.equal(mock.tabs.get(tabAlpha)?.navCount, 2)
 
-    // 4. Opening a DIFFERENT site automatically creates a second tab while preserving Tab 1.
-    const r4 = await browser.open('https://beta.example/dashboard')
+    // 4. Default sequential browsing across DIFFERENT sites reuses the active tab in place (no tab explosion).
+    const r4Seq = await browser.open('https://beta.example/preview')
+    assert.equal(r4Seq.tabId, tabAlpha)
+    assert.equal(r4Seq.reused, true)
+    assert.equal(r4Seq.tabs.length, 1)
+
+    // Navigate Tab 1 back to alpha.example/profile, then explicitly open beta.example in a 2nd tab with newTab=true.
+    const r5 = await browser.open('https://alpha.example/profile')
+    assert.equal(r5.tabId, tabAlpha)
+    assert.equal(r5.tabs.length, 1)
+
+    const r4 = await browser.open('https://beta.example/dashboard', { newTab: true })
     assert.notEqual(r4.tabId, tabAlpha)
     assert.equal(r4.reused, false)
     assert.equal(r4.tabs.length, 2)
     const tabBeta = r4.tabId
-    assert.equal(mock.tabs.get(tabAlpha)?.url, 'https://alpha.example/about')
+    assert.equal(mock.tabs.get(tabAlpha)?.url, 'https://alpha.example/profile')
     assert.equal(mock.tabs.get(tabBeta)?.url, 'https://beta.example/dashboard')
-
-    // 5. Reopening alpha.example later reuses the idle Tab 1 instead of spawning Tab 3.
-    const r5 = await browser.open('https://alpha.example/profile')
-    assert.equal(r5.tabId, tabAlpha)
-    assert.equal(r5.reused, true)
-    assert.equal(r5.tabs.length, 2)
 
     // 6. Concurrent per-tab snapshot + extract + click stay isolated per tabId!
     const [snapA, snapB] = await Promise.all([
@@ -284,12 +288,12 @@ test('Multi-tab CDP: reuses idle same-URL/same-origin/blank tabs, auto-opens tab
     assert.deepEqual(mock.tabs.get(tabAlpha)?.clickedBackendIds, [1001])
     assert.deepEqual(mock.tabs.get(tabBeta)?.clickedBackendIds, [1002])
 
-    // 7. Explicit newTab=true opens a 3rd tab; opening a 4th distinct site evicts LRU (maxTabs=3).
+    // 7. Explicit newTab=true opens a 3rd tab; opening a 4th distinct site with newTab=true evicts LRU (maxTabs=3).
     const r6 = await browser.open('https://alpha.example/compare', { newTab: true })
     assert.equal(r6.reused, false)
     assert.equal(r6.tabs.length, 3)
 
-    const r7 = await browser.open('https://gamma.example/home')
+    const r7 = await browser.open('https://gamma.example/home', { newTab: true })
     assert.equal(r7.reused, false)
     assert.equal(r7.tabs.length, 3)
 
@@ -555,8 +559,9 @@ test('Timeline browser aggregation: merges consecutive/nearby historical turns i
     { id: 'a3', mimeType: 'image/jpeg', createdAt: base + 3000, tabId: 't3', pageUrl: 'https://search.example.com/q=2', title: '搜索2' },
     { id: 'a4', mimeType: 'image/jpeg', createdAt: base + 4000, tabId: 't4', pageUrl: 'https://www.docs.example.com/s?wd=x', title: '资料库' },
   ])
-  // Turn 2 (t=55m, consecutive scheduled run within 2h): visits social.example.com -> merges with Turn 1!
+  // Turn 2 (t=55m, consecutive scheduled run within 2h): visits social.example.com + a chrome-error page -> merges with Turn 1 and filters chrome-error!
   const j2 = makeJob('j2', 2, 'completed', 55, [
+    { id: 'a5-err', mimeType: 'image/jpeg', createdAt: base + 3_305_000, tabId: 't-err', pageUrl: 'chrome-error://chromewebdata/', title: 'err' },
     { id: 'a5', mimeType: 'image/jpeg', createdAt: base + 3_310_000, tabId: 't5', pageUrl: 'https://social.example.com/u/1', title: '个人主页' },
   ])
   // Turn 3 (t=240m, >2h gap -> new independent cluster)
@@ -571,11 +576,10 @@ test('Timeline browser aggregation: merges consecutive/nearby historical turns i
   const p2 = plans.get('j2')!
   assert.equal(p2.mode, 'card')
   assert.equal(p2.mergedTurns, 2)
-  assert.equal(p2.cards.length, 3, 'search.example.com (3 visits), docs.example.com (1), social.example.com (1) -> 3 host tabs inside ONE card')
-  assert.equal(p2.cards[0]?.host, 'social.example.com', 'newest-visited host must be first/default tab in the single card')
+  assert.equal(p2.cards.length, 3, 'chrome-error:// filtered out; 3 real host entries remain')
+  assert.equal(p2.cards[0]?.host, 'social.example.com', 'newest-visited host must be first/default preview')
   assert.equal(p2.cards[2]?.host, 'search.example.com')
   assert.equal(p2.cards[2]?.visitCount, 3)
-  assert.equal(formatBrowserCardBadge(p2), '合并 2 轮 · 3 个站点')
 
   const p3 = plans.get('j3')!
   assert.equal(p3.mode, 'card')

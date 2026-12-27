@@ -1070,7 +1070,7 @@ export function createCdpBrowserManager(options: {
           reused = true
         }
       }
-      // 3. Idle about:blank tab: reuse blank tab before opening a new one.
+      // 3. Idle about:blank tab: reuse blank tab before reusing another tab.
       if (!targetTab && !openOpts.newTab) {
         const blankMatches = allTabs
           .filter(t => isBlankUrl(t.url) && !openOpts.pinnedTabIds?.has(t.id))
@@ -1080,9 +1080,15 @@ export function createCdpBrowserManager(options: {
           reused = true
         }
       }
+      // 4. Default sequential browsing reuses the active/existing tab in place instead of spawning a new tab per site.
+      //    Only explicit newTab=true creates a separate tab (for parallel multi-tab workflows or user "open in new tab").
+      if (!targetTab && !openOpts.newTab && allTabs.length > 0) {
+        targetTab = getActiveTab() ?? allTabs.sort((a, b) => b.lastActivityAt - a.lastActivityAt)[0]!
+        reused = true
+      }
     }
 
-    // 4. Open a fresh tab (either explicitly requested via newTab=true, or all open tabs are on other real sites).
+    // 5. Open a fresh tab (only when explicitly requested via newTab=true, or if Chrome has 0 tabs).
     if (!targetTab) {
       if (tabPool.size >= maxTabs) {
         const candidates = Array.from(tabPool.values())

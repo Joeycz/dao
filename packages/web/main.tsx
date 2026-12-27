@@ -596,7 +596,13 @@ function App() {
   const openBrowserFullscreen = useCallback((target?: OpenBrowserTarget) => {
     setDrawerOpen(false)
     setBrowserModalOpen(true)
-    if (target?.tabId || target?.url) {
+    if (target?.openInNewTab && target.url && /^https?:\/\//i.test(target.url)) {
+      void post('/browser/input', {
+        kind: 'tab',
+        action: 'new',
+        url: target.url,
+      })
+    } else if (target?.tabId || target?.url) {
       void post('/browser/input', {
         kind: 'tab',
         action: 'activate',

@@ -176,7 +176,7 @@ export function createBrowserTools(options: {
     async function capturePreviewArtifact(tabId?: string) {
       try {
         const shot = await options.browser.screenshot(tabId, { format: 'jpeg', quality: 60 })
-        if (!shot.url || shot.url === 'about:blank') return
+        if (!shot.url || shot.url === 'about:blank' || /^(chrome|chrome-error|devtools|edge):\/\//i.test(shot.url)) return
         const secretsNow = allSecrets()
         ctx.hooks.onSaveArtifact?.({
           content: `data:${shot.mimeType};base64,${shot.base64}`,
@@ -191,11 +191,11 @@ export function createBrowserTools(options: {
     const browserOpen = defineTool({
       name: 'browser_open',
       label: 'browser_open',
-      description: 'Open an HTTP/HTTPS URL in the cloud Chromium browser. Automatically reuses an idle tab for the same URL/origin or blank tab, and opens a separate tab only for a different site. Omit newTab for normal sequential browsing/searching so tabs stay clean; only set newTab=true when you genuinely need two same-origin pages open side-by-side.',
+      description: 'Open an HTTP/HTTPS URL in the cloud Chromium browser. Reuses the existing/active tab in place by default so sequential browsing across sites stays in one clean tab. Only set newTab=true when you genuinely need two pages open simultaneously side-by-side.',
       parameters: Type.Object({
         url: Type.String({ description: 'Target HTTP/HTTPS URL to navigate to' }),
         tabId: Type.Optional(Type.String({ description: 'Optional existing tabId to navigate in place' })),
-        newTab: Type.Optional(Type.Boolean({ description: 'Leave omitted/false for sequential browsing or searches. ONLY set true when you genuinely need two pages on the same site open simultaneously side-by-side.' })),
+        newTab: Type.Optional(Type.Boolean({ description: 'Leave omitted/false for sequential browsing or searches. ONLY set true when you genuinely need two pages open simultaneously side-by-side.' })),
         reload: Type.Optional(Type.Boolean({ description: 'Set true to force reloading even if the exact same URL was just loaded' })),
       }),
       async execute(_id, params) {
