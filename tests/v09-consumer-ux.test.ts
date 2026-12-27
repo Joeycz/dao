@@ -264,11 +264,14 @@ test('Consumer UX (Web): hides completed thinking, translates schedules/memory/n
   })
   getAll('.choices .primary').at(-1)!.click()
 
-  // Scheduled job: must render compact .schedule-trigger-pill with task name only, hiding internal prompt body!
+  // Structured scheduled job: renders compact .schedule-trigger-pill using scheduleName, never leaking prompt
   const scheduledJob = {
     seq: 99,
     id: 'job-sched-ui',
-    prompt: '[定时任务 · 每日行业简报 09:00]\n硬性规则：读取 /workspace/notes.md 并调用 memory_save 写入关键事实。',
+    prompt: '',
+    source: 'schedule',
+    scheduleId: 'sched-daily-1',
+    scheduleName: '每日行业简报 09:00',
     status: 'completed',
     output: '今天的行业简报已经整理好了。',
     error: null,
@@ -281,7 +284,28 @@ test('Consumer UX (Web): hides completed thinking, translates schedules/memory/n
   await t.waitFor(() => assert.match(get('.schedule-trigger-pill')?.textContent ?? '', /定时执行 · 每日行业简报 09:00/))
   const schedArticle = window.document.querySelector('article[data-job-id="job-sched-ui"]')!
   assert.equal(schedArticle.querySelector('.question'), null)
-  assert.doesNotMatch(schedArticle.textContent ?? '', /硬性规则|\/workspace\/notes\.md|memory_save/)
+
+  // User message literally starting with "[定时任务 · ...]" MUST still render as normal user bubble (no fragile regex!)
+  const userLookalikeJob = {
+    seq: 100,
+    id: 'job-user-lookalike',
+    prompt: '[定时任务 · 排查日志]\n这是我手动粘贴的日志文本',
+    source: 'user',
+    status: 'completed',
+    output: '收到，帮你看一下这段日志。',
+    error: null,
+    executor: 'pi',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    approvals: [],
+  }
+  events!.dispatchEvent(new window.MessageEvent('job.created', { data: JSON.stringify(userLookalikeJob) }))
+  await t.waitFor(() => {
+    const el = window.document.querySelector('article[data-job-id="job-user-lookalike"]')
+    assert.ok(el)
+    assert.equal(el.querySelector('.schedule-trigger-pill'), null)
+    assert.match(el.querySelector('.question')?.textContent ?? '', /这是我手动粘贴的日志文本/)
+  })
 
   // Long-term memory view: hides internal slug and shows plain Chinese categories
   navButtons.find(b => (b.getAttribute('title') || '').includes('长期记忆'))!.click()

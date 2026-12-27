@@ -276,3 +276,87 @@ test('HTTP API: POST /api/settings/time-zone, /api/schedules one-shot + toggle, 
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('SQLite v10 structured schedule metadata: persists source/scheduleName, strips schedule prompt from client API, and backfills v9 via schedule_runs + audit_events', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dao-sched-v10-'))
+  try {
+    // 1. Live scheduled run stores structured source='schedule', scheduleId, scheduleName and redacts internal prompt on GET /api/jobs.
+    let executedPrompt = ''
+    const app = createApp(configuration({ DAO_HOME: home, DEEPSEEK_API_KEY: 'test-key', DAO_LOCAL_CALLERS: '0' }), {
+      executor: {
+        id: 'stub',
+        displayName: 'Stub',
+        async run(input, hooks) {
+          executedPrompt = input.prompt
+          hooks.onText('定时执行完成')
+        },
+      },
+    })
+    const host = '127.0.0.1:5370'
+    const pair = await app.inject({
+      method: 'POST',
+      url: '/api/pair',
+      headers: { host, 'x-dao-client': 'test', 'idempotency-key': randomUUID() },
+      payload: { token: app.dao.auth.bootstrapCode!, mode: 'bearer' },
+    })
+    const authHdr = { host, authorization: `Bearer ${pair.json().accessToken}`, 'x-dao-client': 'test' }
+
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/schedules',
+      headers: { ...authHdr, 'idempotency-key': randomUUID() },
+      payload: { name: '早报巡检', cronExpr: '0 9 * * *', prompt: '内部执行规则：读取 /workspace/secret-plan.md' },
+    })
+    const schedId = created.json().schedule.id as string
+
+    const runRes = await app.inject({
+      method: 'POST',
+      url: `/api/schedules/${schedId}/run`,
+      headers: { ...authHdr, 'idempotency-key': randomUUID() },
+      payload: {},
+    })
+    assert.equal(runRes.statusCode, 200)
+    await new Promise(r => setTimeout(r, 80))
+
+    assert.match(executedPrompt, /内部执行规则/, 'executor must still receive the full schedule prompt')
+    const jobsRes = await app.inject({ method: 'GET', url: '/api/jobs', headers: authHdr })
+    const job = jobsRes.json().jobs[0]
+    assert.equal(job.source, 'schedule')
+    assert.equal(job.scheduleId, schedId)
+    assert.equal(job.scheduleName, '早报巡检')
+    assert.equal(job.prompt, '', 'GET /api/jobs must not ship internal schedule prompt instructions to client UI')
+    await app.close()
+
+    // 2. Simulate v9 database backfill from BOTH schedule_runs AND audit_events (for deleted schedules) without prefix regex.
+    const db = openDatabase(home)
+    // Add a second job representing a deleted schedule whose only authoritative trace is audit_events.
+    const deletedJobId = randomUUID()
+    db.prepare(`
+      INSERT INTO jobs (id, prompt, source, schedule_id, schedule_name, status, output, executor, created_at, updated_at)
+      VALUES (?, 'legacy prompt', 'user', NULL, NULL, 'completed', 'ok', 'pi', 1000, 1000)
+    `).run(deletedJobId)
+    db.prepare(`
+      INSERT INTO audit_events (actor, event_type, job_id, approval_id, detail_json, created_at)
+      VALUES ('scheduler', 'schedule.triggered', ?, NULL, ?, 1000)
+    `).run(deletedJobId, JSON.stringify({ id: 'deleted-sched-1', name: '已删除的旧定时任务' }))
+    // Reset first job's v10 columns + user_version=9 to re-run migrateToV10 cleanly.
+    db.exec("UPDATE jobs SET source = 'user', schedule_id = NULL, schedule_name = NULL; PRAGMA user_version = 9;")
+    db.close()
+
+    const migrated = openDatabase(home)
+    assert.equal(Number((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version), SCHEMA_VERSION)
+    const rows = migrated.prepare('SELECT id, source, schedule_id, schedule_name FROM jobs ORDER BY seq ASC').all() as Array<{
+      id: string; source: string; schedule_id: string | null; schedule_name: string | null
+    }>
+    assert.equal(rows[0]?.source, 'schedule')
+    assert.equal(rows[0]?.schedule_id, schedId)
+    assert.equal(rows[0]?.schedule_name, '早报巡检')
+    assert.equal(rows[1]?.id, deletedJobId)
+    assert.equal(rows[1]?.source, 'schedule')
+    assert.equal(rows[1]?.schedule_id, 'deleted-sched-1')
+    assert.equal(rows[1]?.schedule_name, '已删除的旧定时任务')
+    migrated.close()
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})

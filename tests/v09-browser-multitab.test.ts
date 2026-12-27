@@ -355,7 +355,7 @@ test('HTTP /api/browser/input tab controls, closed-tab URL reopen fallback, and 
     const checkDb = openDatabase(dir)
     const ver = (checkDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
     assert.equal(ver, SCHEMA_VERSION)
-    assert.equal(ver, 9)
+    assert.ok(ver >= 9)
     checkDb.close()
 
     // Pair a session.

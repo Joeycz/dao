@@ -344,13 +344,6 @@ const time = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 })
 
-function parseScheduledPrompt(prompt: string): { name: string } | null {
-  const match = prompt.match(/^\s*\[定时任务\s*·\s*([^\]]+)\](?:\r?\n[\s\S]*)?$/)
-  if (!match) return null
-  const name = match[1]!.trim()
-  return name ? { name } : null
-}
-
 function runningStatusText(activities: ToolActivity[]): string {
   const latest = activities.findLast(a => a.status === 'running') ?? activities.at(-1)
   if (!latest) return '正在思考'
@@ -459,14 +452,15 @@ const Turn = memo(function Turn({ job, activities, steers, browserPlan, post, ge
       ? waitingReasonLabels[job.waitingReason]
       : statusLabels[job.status]
 
-  const scheduled = parseScheduledPrompt(job.prompt)
+  const isScheduled = job.source === 'schedule'
+  const scheduleTitle = job.scheduleName?.trim() || '定时任务'
 
   return <article data-job-id={job.id}>
     <time dateTime={new Date(job.createdAt).toISOString()}>{time.format(job.createdAt)}</time>
-    {scheduled
-      ? <div className="schedule-trigger-pill" aria-label={`定时任务：${scheduled.name}`}>
+    {isScheduled
+      ? <div className="schedule-trigger-pill" aria-label={`定时任务：${scheduleTitle}`}>
           <Clock size={13} aria-hidden="true" />
-          <span>定时执行 · {scheduled.name}</span>
+          <span>定时执行 · {scheduleTitle}</span>
         </div>
       : <div className="question">{job.prompt}</div>}
     {steers.length > 0 && <div className="steer-list" aria-label="实时插话纠偏">

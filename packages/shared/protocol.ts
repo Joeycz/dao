@@ -191,10 +191,15 @@ export type JobMediaArtifact = {
   pageUrl?: string | null
 }
 
+export type JobSource = 'user' | 'schedule'
+
 export type Job = {
   seq: number
   id: string
   prompt: string
+  source?: JobSource
+  scheduleId?: string | null
+  scheduleName?: string | null
   status: JobStatus
   waitingReason?: WaitingReason | null
   thinking?: string

@@ -9,6 +9,7 @@ import type {
   ExecutionMode,
   Job,
   JobAttempt,
+  JobSource,
   JobStatus,
   JobUsage,
   StreamEventPayload,
@@ -43,6 +44,9 @@ interface JobRow {
   seq: number
   id: string
   prompt: string
+  source?: JobSource
+  schedule_id?: string | null
+  schedule_name?: string | null
   status: JobStatus
   thinking?: string
   output: string
@@ -142,8 +146,8 @@ export function createTimeline(options: {
   const { db, config, executor, memory, notify, isConfigured, getExecutionMode, onEvent, onJobDone } = options
 
   const insertJob = db.prepare(`
-    INSERT INTO jobs (id, prompt, status, output, error, executor, requested_provider_id, allow_failover, execution_mode, time_zone, created_at, updated_at)
-    VALUES (?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO jobs (id, prompt, source, schedule_id, schedule_name, status, output, error, executor, requested_provider_id, allow_failover, execution_mode, time_zone, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?)
   `)
   const selectJobById = db.prepare('SELECT * FROM jobs WHERE id = ?')
   const selectNextQueued = db.prepare("SELECT * FROM jobs WHERE status = 'queued' ORDER BY seq LIMIT 1")
@@ -307,6 +311,9 @@ export function createTimeline(options: {
       seq: row.seq,
       id: row.id,
       prompt: row.prompt,
+      source: row.source === 'schedule' ? 'schedule' : 'user',
+      scheduleId: row.schedule_id ?? null,
+      scheduleName: row.schedule_name ?? null,
       status: row.status,
       waitingReason: active?.job.id === row.id ? (active.job.waitingReason ?? null) : null,
       thinking: active?.job.id === row.id ? active.emittedThinking : (row.thinking ?? ''),
@@ -734,6 +741,12 @@ export function createTimeline(options: {
     }
   }
 
+  function toClientJob(job: Job): Job {
+    // Never ship internal scheduled-task prompt instructions over the user chat timeline API.
+    if (job.source === 'schedule') return { ...job, prompt: '' }
+    return job
+  }
+
   function page(options: { before?: number; limit?: number } = {}): {
     jobs: Job[]
     hasMore: boolean
@@ -746,7 +759,7 @@ export function createTimeline(options: {
     const hasMore = rows.length > limit
     const slice = hasMore ? rows.slice(0, limit) : rows
     slice.reverse()
-    const jobs = slice.map(hydrateJob)
+    const jobs = slice.map(r => toClientJob(hydrateJob(r)))
     const nextBefore = hasMore && jobs.length > 0 ? jobs[0]!.seq : null
 
     // On initial/reconnect page load, always include active running/waiting jobs even if > `limit` newer jobs are queued,
@@ -757,7 +770,7 @@ export function createTimeline(options: {
       let merged = false
       for (const r of activeRows) {
         if (!presentIds.has(r.id)) {
-          jobs.push(hydrateJob(r))
+          jobs.push(toClientJob(hydrateJob(r)))
           presentIds.add(r.id)
           merged = true
         }
@@ -806,18 +819,26 @@ export function createTimeline(options: {
     }
   }
 
-  function enqueue(id: string, prompt: string, providerId?: string, opts: { allowFailover?: boolean; timeZone?: string } = {}) {
+  function enqueue(
+    id: string,
+    prompt: string,
+    providerId?: string,
+    opts: { allowFailover?: boolean; timeZone?: string; source?: JobSource; scheduleId?: string | null; scheduleName?: string | null } = {},
+  ) {
     const existing = selectJobById.get(id) as unknown as JobRow | undefined
     if (existing) {
       if (existing.prompt !== prompt) throw new RequestError(422, '同一发送标识不能用于不同消息')
-      return hydrateJob(existing)
+      return toClientJob(hydrateJob(existing))
     }
     if (!isConfigured()) throw new RequestError(503, '请先配置模型 API Key')
     const now = Date.now()
     const allowFailover = opts.allowFailover === false ? 0 : 1
     const execMode = getExecutionMode ? getExecutionMode() : config.executionMode
-    insertJob.run(id, prompt, 'queued', executor.id, providerId ?? null, allowFailover, execMode, opts.timeZone ?? null, now, now)
-    const created = hydrateJob(selectJobById.get(id) as unknown as JobRow)
+    const source: JobSource = opts.source === 'schedule' ? 'schedule' : 'user'
+    const scheduleId = source === 'schedule' ? (opts.scheduleId ?? null) : null
+    const scheduleName = source === 'schedule' ? (opts.scheduleName ?? null) : null
+    insertJob.run(id, prompt, source, scheduleId, scheduleName, 'queued', executor.id, providerId ?? null, allowFailover, execMode, opts.timeZone ?? null, now, now)
+    const created = toClientJob(hydrateJob(selectJobById.get(id) as unknown as JobRow))
     emit({ type: 'job.created', data: created })
     start()
     return created

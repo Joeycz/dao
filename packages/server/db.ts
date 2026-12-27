@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 9
+export const SCHEMA_VERSION = 10
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -386,6 +386,65 @@ function migrateToV9(db: DatabaseSync) {
   }
 }
 
+function migrateToV10(db: DatabaseSync) {
+  const jobCols = new Set(
+    (db.prepare('PRAGMA table_info(jobs)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!jobCols.has('source')) {
+    db.exec("ALTER TABLE jobs ADD COLUMN source TEXT NOT NULL DEFAULT 'user';")
+  }
+  if (!jobCols.has('schedule_id')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN schedule_id TEXT;')
+  }
+  if (!jobCols.has('schedule_name')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN schedule_name TEXT;')
+  }
+
+  // Authoritative backfill 1: active schedule_runs ledger joined with schedules.
+  db.exec(`
+    UPDATE jobs
+    SET
+      source = 'schedule',
+      schedule_id = (
+        SELECT r.schedule_id FROM schedule_runs r
+        WHERE r.job_id = jobs.id
+        ORDER BY r.started_at DESC LIMIT 1
+      ),
+      schedule_name = (
+        SELECT s.name FROM schedule_runs r
+        JOIN schedules s ON s.id = r.schedule_id
+        WHERE r.job_id = jobs.id
+        ORDER BY r.started_at DESC LIMIT 1
+      )
+    WHERE EXISTS (SELECT 1 FROM schedule_runs r WHERE r.job_id = jobs.id);
+  `)
+
+  // Authoritative backfill 2: audit_events preserves schedule.triggered snapshots even if the schedule was later deleted.
+  const auditRows = db.prepare(`
+    SELECT job_id, detail_json FROM audit_events
+    WHERE event_type = 'schedule.triggered' AND job_id IS NOT NULL
+    ORDER BY id DESC
+  `).all() as Array<{ job_id: string; detail_json: string }>
+  const updateFromAudit = db.prepare(`
+    UPDATE jobs
+    SET
+      source = 'schedule',
+      schedule_id = COALESCE(schedule_id, ?),
+      schedule_name = COALESCE(schedule_name, ?)
+    WHERE id = ? AND (source != 'schedule' OR schedule_name IS NULL)
+  `)
+  for (const row of auditRows) {
+    try {
+      const detail = JSON.parse(row.detail_json) as { id?: unknown; name?: unknown }
+      const sid = typeof detail.id === 'string' && detail.id ? detail.id : null
+      const sname = typeof detail.name === 'string' && detail.name ? detail.name : null
+      updateFromAudit.run(sid, sname, row.job_id)
+    } catch {
+      updateFromAudit.run(null, null, row.job_id)
+    }
+  }
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -413,6 +472,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 7) migrateToV7(db)
       if (currentVersion < 8) migrateToV8(db)
       if (currentVersion < 9) migrateToV9(db)
+      if (currentVersion < 10) migrateToV10(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

@@ -622,7 +622,12 @@ export function createScheduler(options: {
     const fullPrompt = `[定时任务 · ${row.name}]\n${row.prompt}${gateContext}`
     let job: Job
     try {
-      job = timeline.enqueue(randomUUID(), fullPrompt, undefined, { timeZone: effectiveTz })
+      job = timeline.enqueue(randomUUID(), fullPrompt, undefined, {
+        timeZone: effectiveTz,
+        source: 'schedule',
+        scheduleId: row.id,
+        scheduleName: row.name,
+      })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       recordTerminalFailure(row.id, runId, `任务入队失败：${msg}`)
