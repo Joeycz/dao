@@ -1,0 +1,48 @@
+# 独立端口共存模式（HTTP-01 自动签发证书，不占用 443 端口）：
+# 宿主机映射 80->8080 完成 Let's Encrypt HTTP-01 验证，HTTPS 控制面与内嵌 DERP 运行在自定义端口（默认 8443）。
+listen_addr: 0.0.0.0:8443
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+unix_socket: /var/run/headscale/headscale.sock
+tls_letsencrypt_cache_dir: /var/lib/headscale/cache
+tls_letsencrypt_challenge_type: HTTP-01
+tls_letsencrypt_listen: 0.0.0.0:8080
+acme_url: https://acme-v02.api.letsencrypt.org/directory
+noise:
+  private_key_path: /var/lib/headscale/noise.key
+prefixes:
+  v4: 100.88.0.0/16
+  v6: fd7a:115c:a1e0:da0::/64
+  allocation: random
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+policy:
+  mode: file
+  path: /etc/headscale/policy.hujson
+dns:
+  magic_dns: true
+  base_domain: mesh.internal
+  override_local_dns: false
+  nameservers:
+    global: []
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: dao
+    region_name: Dao
+    verify_clients: true
+    stun_listen_addr: 0.0.0.0:3479
+    private_key_path: /var/lib/headscale/derp.key
+    automatically_add_embedded_derp_region: true
+  urls: []
+  paths: []
+  auto_update_enabled: false
+disable_check_updates: true
+logtail:
+  enabled: false
+taildrop:
+  enabled: false

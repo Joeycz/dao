@@ -1,0 +1,18 @@
+# 独立端口共存覆盖文件（当宿主机 443/3478 已被其他服务占用时使用）：
+# 用法：DAO_MESH_TLS=http01 DAO_MESH_HTTPS_PORT=8443 DAO_MESH_STUN_PORT=3479 ./deploy/mesh/mesh.sh up <domain>
+services:
+  headscale:
+    environment:
+      HEADSCALE_SERVER_URL: https://${DAO_MESH_HOST:?Set DAO_MESH_HOST}:${DAO_MESH_HTTPS_PORT:-8443}
+      HEADSCALE_TLS_LETSENCRYPT_HOSTNAME: ${DAO_MESH_HOST}
+      HEADSCALE_LISTEN_ADDR: 0.0.0.0:${DAO_MESH_HTTPS_PORT:-8443}
+      HEADSCALE_DERP_SERVER_STUN_LISTEN_ADDR: 0.0.0.0:${DAO_MESH_STUN_PORT:-3479}
+      HEADSCALE_DERP_SERVER_IPV4: ${DAO_MESH_PUBLIC_IPV4:-}
+    volumes: !override
+      - ./deploy/mesh/headscale/config.http01.yaml:/etc/headscale/config.yaml:ro
+      - ./deploy/mesh/headscale/policy.hujson:/etc/headscale/policy.hujson:ro
+      - control:/var/lib/headscale
+    ports: !override
+      - "${DAO_MESH_HTTP_PORT:-80}:8080"
+      - "${DAO_MESH_HTTPS_PORT:-8443}:${DAO_MESH_HTTPS_PORT:-8443}"
+      - "${DAO_MESH_STUN_PORT:-3479}:${DAO_MESH_STUN_PORT:-3479}/udp"

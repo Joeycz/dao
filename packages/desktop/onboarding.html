@@ -328,7 +328,7 @@
       </button>
       <button id="pickConnect" class="choice" type="button">
         <strong>我已有 Dao 服务，直接连接</strong>
-        <span>粘贴 <code>dao://connect?...</code> 一键连接串，或直接输入你的服务器地址。</span>
+        <span>粘贴 <code>dao://join?...</code> 一键私网邀请链接（无需装 Tailscale），或直接输入服务器地址。</span>
       </button>
     </div>
 
@@ -375,13 +375,13 @@
 
     <!-- Panel B: Connect Existing Server -->
     <section id="connectPanel" class="panel">
-      <strong style="font-size:14.5px">输入服务器地址或一键连接串</strong>
+      <strong style="font-size:14.5px">粘贴私网邀请链接或输入服务器地址</strong>
       <p style="margin:0;font-size:13px;color:var(--muted);line-height:1.6">
-        推荐直接粘贴服务器生成的 <code>dao://connect?url=...&amp;code=...</code>（会自动校验连接并填好配对码），也可手动输入你的服务器地址。
+        推荐直接粘贴服务器生成的 <code>dao://join?...</code> 邀请链接——客户端已内置私网接入能力，无需安装任何 VPN 或 Tailscale，粘贴即可自动入网并完成设备绑定；也支持输入 <code>dao://connect?...</code> 或直连地址。
       </p>
       <form id="connectForm" style="display:flex;flex-direction:column;gap:10px">
         <div class="input-row">
-          <input id="serverInput" type="text" required placeholder="粘贴 dao://connect?... 或输入服务器地址" />
+          <input id="serverInput" type="text" required placeholder="粘贴 dao://join?... 邀请链接或输入服务器地址" />
           <button id="connectBtn" class="btn primary" type="submit" style="height:44px">连接服务器</button>
         </div>
         <div id="connectStatus" class="status" role="status"></div>
@@ -541,9 +541,10 @@
     document.getElementById('connectForm').onsubmit = async ev => {
       ev.preventDefault();
       connectStatus.className = 'status';
-      connectStatus.textContent = '正在连接服务器…';
+      const val = serverInput.value.trim();
+      connectStatus.textContent = val.startsWith('dao://join?') ? '正在建立加密私网隧道并连接服务器（首次入网约需 5–15 秒）…' : '正在连接服务器…';
       connectBtn.disabled = true;
-      const res = await window.daoSetup.probeAndConnect(serverInput.value);
+      const res = await window.daoSetup.probeAndConnect(val);
       connectBtn.disabled = false;
       if (!res.ok) {
         connectStatus.textContent = res.error || '无法连接服务器';
@@ -562,7 +563,7 @@
         devBtn.style.display = 'inline';
         devBtn.textContent = '填入本机地址 (' + state.devOrigin.replace(/^https?:\/\//, '') + ')';
       }
-      if (state.savedOrigin) serverInput.value = state.savedOrigin;
+      if (state.savedOrigin && state.savedMode !== 'mesh') serverInput.value = state.savedOrigin;
       if (state.offline) {
         renderOffline(state.offline);
         setTab('connect');

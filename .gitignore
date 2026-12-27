@@ -13,4 +13,5 @@ coverage/
 logs/
 tmp/
 backups/
+packages/desktop/bin/
 *.tar.gz

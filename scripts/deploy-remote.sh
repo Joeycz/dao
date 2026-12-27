@@ -25,6 +25,7 @@ rsync -az --delete \
   --exclude '.git' \
   --exclude 'node_modules' \
   --exclude 'packages/desktop/node_modules' \
+  --exclude 'packages/desktop/bin' \
   --exclude 'packages/web/dist' \
   --exclude '.dao' \
   --exclude '.env' \
@@ -36,14 +37,21 @@ rsync -az --delete \
 echo ">>> [2/3] 在 ${HOST} 上构建并重启服务（自动保持 docker-local / private-mesh 模式）..."
 ssh "$HOST" "cd ${REMOTE_DIR} && \
   DC='docker compose'; \
-  if ! docker info >/dev/null 2>&1; then DC='sudo docker compose'; fi; \
+  if ! docker info >/dev/null 2>&1; then DC='sudo -E docker compose'; fi; \
   COMPOSE_ARGS=('-f' 'compose.yaml'); \
   if [ -f deploy/mesh/.env.mesh ]; then \
     MESH_HOST=\$(sed -n 's/^DAO_MESH_HOST=//p' deploy/mesh/.env.mesh); \
     MESH_TLS=\$(sed -n 's/^DAO_MESH_TLS=//p' deploy/mesh/.env.mesh); \
+    MESH_HTTPS_PORT=\$(sed -n 's/^DAO_MESH_HTTPS_PORT=//p' deploy/mesh/.env.mesh); \
+    MESH_STUN_PORT=\$(sed -n 's/^DAO_MESH_STUN_PORT=//p' deploy/mesh/.env.mesh); \
+    MESH_IPV4=\$(sed -n 's/^DAO_MESH_PUBLIC_IPV4=//p' deploy/mesh/.env.mesh); \
     export DAO_MESH_HOST=\"\${MESH_HOST:-mesh.invalid}\"; \
+    if [ -n \"\$MESH_HTTPS_PORT\" ]; then export DAO_MESH_HTTPS_PORT=\"\$MESH_HTTPS_PORT\"; fi; \
+    if [ -n \"\$MESH_STUN_PORT\" ]; then export DAO_MESH_STUN_PORT=\"\$MESH_STUN_PORT\"; fi; \
+    if [ -n \"\$MESH_IPV4\" ]; then export DAO_MESH_PUBLIC_IPV4=\"\$MESH_IPV4\"; fi; \
     COMPOSE_ARGS+=('-f' 'deploy/mesh/compose.yaml'); \
     if [ \"\${MESH_TLS:-acme}\" = 'proxy' ]; then COMPOSE_ARGS+=('-f' 'deploy/mesh/compose.proxy.yaml'); fi; \
+    if [ \"\${MESH_TLS:-acme}\" = 'http01' ]; then COMPOSE_ARGS+=('-f' 'deploy/mesh/compose.http01.yaml'); fi; \
   fi; \
   if [ -f .env ]; then COMPOSE_ARGS+=('--env-file' '.env'); fi; \
   bash deploy/migrate-browser-profile.sh && \
@@ -53,12 +61,21 @@ ssh "$HOST" "cd ${REMOTE_DIR} && \
 echo ">>> [3/3] 运行远端容器自检 ..."
 ssh "$HOST" "cd ${REMOTE_DIR} && \
   DC='docker compose'; \
-  if ! docker info >/dev/null 2>&1; then DC='sudo docker compose'; fi; \
+  if ! docker info >/dev/null 2>&1; then DC='sudo -E docker compose'; fi; \
   COMPOSE_ARGS=('-f' 'compose.yaml'); \
   if [ -f deploy/mesh/.env.mesh ]; then \
     MESH_HOST=\$(sed -n 's/^DAO_MESH_HOST=//p' deploy/mesh/.env.mesh); \
+    MESH_TLS=\$(sed -n 's/^DAO_MESH_TLS=//p' deploy/mesh/.env.mesh); \
+    MESH_HTTPS_PORT=\$(sed -n 's/^DAO_MESH_HTTPS_PORT=//p' deploy/mesh/.env.mesh); \
+    MESH_STUN_PORT=\$(sed -n 's/^DAO_MESH_STUN_PORT=//p' deploy/mesh/.env.mesh); \
+    MESH_IPV4=\$(sed -n 's/^DAO_MESH_PUBLIC_IPV4=//p' deploy/mesh/.env.mesh); \
     export DAO_MESH_HOST=\"\${MESH_HOST:-mesh.invalid}\"; \
+    if [ -n \"\$MESH_HTTPS_PORT\" ]; then export DAO_MESH_HTTPS_PORT=\"\$MESH_HTTPS_PORT\"; fi; \
+    if [ -n \"\$MESH_STUN_PORT\" ]; then export DAO_MESH_STUN_PORT=\"\$MESH_STUN_PORT\"; fi; \
+    if [ -n \"\$MESH_IPV4\" ]; then export DAO_MESH_PUBLIC_IPV4=\"\$MESH_IPV4\"; fi; \
     COMPOSE_ARGS+=('-f' 'deploy/mesh/compose.yaml'); \
+    if [ \"\${MESH_TLS:-acme}\" = 'proxy' ]; then COMPOSE_ARGS+=('-f' 'deploy/mesh/compose.proxy.yaml'); fi; \
+    if [ \"\${MESH_TLS:-acme}\" = 'http01' ]; then COMPOSE_ARGS+=('-f' 'deploy/mesh/compose.http01.yaml'); fi; \
   fi; \
   if [ -f .env ]; then COMPOSE_ARGS+=('--env-file' '.env'); fi; \
   \$DC \"\${COMPOSE_ARGS[@]}\" exec -T dao node packages/server/main.ts doctor"

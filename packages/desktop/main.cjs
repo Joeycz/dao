@@ -17,6 +17,7 @@ const {
   networkSignature,
 } = require('./connect.cjs')
 const { createComputerGuard } = require('./computer-guard.cjs')
+const mesh = require('./mesh.cjs')
 
 const devPort = Number(process.env.DAO_PORT || 5370)
 const devOrigin = new URL(`http://127.0.0.1:${devPort}`).origin
@@ -24,31 +25,56 @@ const debugMode = process.env.DAO_DEBUG === '1' || process.env.DAO_DEBUG === 'tr
 const onboardingFileUrl = pathToFileURL(join(__dirname, 'onboarding.html')).href
 const configPath = () => join(app.getPath('userData'), 'server-url.json')
 
-function loadSavedOrigin() {
+function loadSavedConfig() {
   if (process.env.DAO_SERVER_URL) {
     const parsed = parseConnectInput(process.env.DAO_SERVER_URL)
-    if (parsed.ok) return parsed.origin
+    if (parsed.ok && parsed.origin) return { mode: 'direct', origin: parsed.origin, mesh: null }
   }
   try {
-    if (!existsSync(configPath())) return null
+    if (!existsSync(configPath())) return { mode: null, origin: null, mesh: null }
     const raw = JSON.parse(readFileSync(configPath(), 'utf8'))
+    if (raw?.mode === 'mesh' && raw?.mesh?.control && raw?.mesh?.target && Number(raw?.mesh?.port) > 0) {
+      return {
+        mode: 'mesh',
+        origin: `http://127.0.0.1:${Number(raw.mesh.port)}`,
+        mesh: {
+          control: String(raw.mesh.control),
+          target: String(raw.mesh.target),
+          port: Number(raw.mesh.port),
+        },
+      }
+    }
     const parsed = parseConnectInput(raw?.serverOrigin || raw?.meshOrigin || '')
-    return parsed.ok ? parsed.origin : null
+    return parsed.ok && parsed.origin
+      ? { mode: 'direct', origin: parsed.origin, mesh: null }
+      : { mode: null, origin: null, mesh: null }
   } catch {
-    return null
+    return { mode: null, origin: null, mesh: null }
   }
 }
 
-function saveOrigin(origin) {
-  writeFileSync(configPath(), JSON.stringify({ serverOrigin: origin }, null, 2) + '\n', { mode: 0o600 })
+function saveDirectOrigin(origin) {
+  writeFileSync(configPath(), JSON.stringify({ mode: 'direct', serverOrigin: origin }, null, 2) + '\n', { mode: 0o600 })
 }
 
-async function probeServer(origin) {
+function saveMeshConfig(meshCfg) {
+  writeFileSync(configPath(), JSON.stringify({ mode: 'mesh', mesh: meshCfg }, null, 2) + '\n', { mode: 0o600 })
+}
+
+async function probeServer(origin, extraHeaders = {}) {
   try {
     const res = await fetch(`${origin}/api/health`, {
+      headers: extraHeaders,
       signal: AbortSignal.timeout(6000),
       cache: 'no-store',
     })
+    if (res.status === 502 && res.headers.get(mesh.ERROR_HEADER)) {
+      const kind = res.headers.get(mesh.ERROR_HEADER)
+      if (kind === 'removed') {
+        return { ok: false, stage: 'removed', removed: true, error: '这台设备已从私网中被移除，请粘贴新的 dao://join 邀请链接重新接入。' }
+      }
+      return { ok: false, stage: 'mesh_unreachable', error: '私网隧道暂时无法连到 Dao 服务端，请确认服务器在线且网络通畅。' }
+    }
     if (res.status === 401 || res.status === 403) {
       return { ok: false, stage: 'auth', error: `访问被拒绝（HTTP ${res.status}）：请确认当前设备已接入你的私网，且服务器地址正确。` }
     }
@@ -67,8 +93,16 @@ async function probeServer(origin) {
 }
 
 function startDesktop() {
-  let savedOrigin = loadSavedOrigin()
-  let activeOrigin = savedOrigin
+  const initial = loadSavedConfig()
+  let savedOrigin = initial.mode === 'direct' ? initial.origin : null
+  let savedMesh = initial.mode === 'mesh' ? initial.mesh : null
+  let activeOrigin = initial.origin
+  let meshNode = null
+  let meshStarting = null
+  let meshRestarting = null
+  let meshWakeCheck = null
+  let joiningMesh = false
+  let quitting = false
   let offlineInfo = null
   let setupWindow = null
   let appWindow = null
@@ -83,6 +117,125 @@ function startDesktop() {
   let offlineRetryPaused = false
   let connectingNow = false
   let networkWatchTimer = null
+
+  function meshHeaders() {
+    return meshNode ? { [mesh.HEADER]: meshNode.secret } : {}
+  }
+
+  function displayTargetLabel() {
+    if (savedMesh) {
+      let host = savedMesh.control
+      try { host = new URL(savedMesh.control).host } catch { /* ignore */ }
+      return `${mesh.serverDisplayName(savedMesh.target)} (${host})`
+    }
+    return savedOrigin || ''
+  }
+
+  async function stopMeshAndWait() {
+    const node = meshNode
+    meshNode = null
+    if (!node) return
+    const child = node.child
+    const exited = child && child.exitCode === null && child.signalCode === null
+      ? new Promise(r => child.once('exit', r))
+      : null
+    try { node.stop() } catch { /* ignore */ }
+    if (exited) await Promise.race([exited, new Promise(r => setTimeout(r, 4000))])
+  }
+
+  async function ensureMesh(cfg) {
+    if (!cfg || quitting) return null
+    if (meshNode && savedMesh && savedMesh.control === cfg.control && savedMesh.port === cfg.port) {
+      return meshNode
+    }
+    if (meshStarting) return await meshStarting
+    meshStarting = (async () => {
+      try {
+        await stopMeshAndWait()
+        const bin = mesh.helperPath(__dirname)
+        const free = await mesh.waitPortFree(cfg.port, 5000)
+        if (quitting) return null
+        let port = cfg.port
+        if (!free) {
+          port = await mesh.freePort(0)
+          cfg = { ...cfg, port }
+          savedMesh = cfg
+          saveMeshConfig(cfg)
+        }
+        const state = mesh.stateDir(app.getPath('userData'), cfg.control)
+        const node = await mesh.start({
+          bin,
+          control: cfg.control,
+          target: cfg.target,
+          state,
+          port,
+          log: line => { if (debugMode) console.log('[mesh]', line) },
+        })
+        if (quitting) {
+          node.stop()
+          return null
+        }
+        node.child.on('exit', () => {
+          if (meshNode === node) meshNode = null
+        })
+        meshNode = node
+        activeOrigin = `http://${node.listen}`
+        return node
+      } finally {
+        meshStarting = null
+      }
+    })()
+    return await meshStarting
+  }
+
+  async function restartMesh(why, expectNode = meshNode) {
+    if (!savedMesh || quitting || joiningMesh || meshRestarting) return
+    if (expectNode && meshNode !== expectNode) return
+    meshRestarting = (async () => {
+      try {
+        if (debugMode) console.log(`[mesh] restarting helper (${why})`)
+        await stopMeshAndWait()
+        await session.defaultSession.closeAllConnections().catch(() => {})
+        await ensureMesh(savedMesh)
+        if (appWindow && !appWindow.isDestroyed()) {
+          startDeviceChannel(0)
+        } else if (setupWindow && !setupWindow.isDestroyed() && offlineInfo && !offlineRetryPaused) {
+          void retryOfflineNow(why)
+        }
+      } catch (err) {
+        if (debugMode) console.log(`[mesh] restart failed (${why}):`, err?.message || err)
+      } finally {
+        meshRestarting = null
+      }
+    })()
+    await meshRestarting
+  }
+
+  function recoverMesh(why = 'wake') {
+    if (!savedMesh || !meshNode || meshWakeCheck || meshRestarting || joiningMesh || quitting) return
+    const node = meshNode
+    const origin = `http://${node.listen}`
+    meshWakeCheck = (async () => {
+      try {
+        const verdict = await mesh.afterWake({
+          online: () => net.isOnline(),
+          probe: async () => {
+            const res = await fetch(`${origin}/api/health`, {
+              headers: { [mesh.HEADER]: node.secret },
+              cache: 'no-store',
+              signal: AbortSignal.timeout(4000),
+            })
+            return mesh.probeAnswered(res)
+          },
+        })
+        if (verdict === 'restart' && meshNode === node && !quitting && !joiningMesh) {
+          await restartMesh(why, node)
+        }
+      } catch { /* ignore */ } finally {
+        meshWakeCheck = null
+      }
+    })()
+  }
 
   function stopOfflineRetry() {
     if (offlineRetryTimer) {
@@ -122,8 +275,7 @@ function startDesktop() {
   }
 
   async function retryOfflineNow(why = 'manual') {
-    const target = offlineInfo?.origin || savedOrigin
-    if (!target || connectingNow || (why !== 'manual' && offlineRetryPaused)) {
+    if (connectingNow || joiningMesh || (why !== 'manual' && offlineRetryPaused)) {
       return { ok: false, error: '当前未等待重连' }
     }
     if (why === 'manual' || why === 'wake' || why === 'network') {
@@ -135,6 +287,11 @@ function startDesktop() {
       offlineInfo = { ...offlineInfo, nextRetryAt: null, retrying: true, paused: false }
       pushOfflineState()
     }
+    if (savedMesh && (!offlineInfo?.mode || offlineInfo.mode === 'mesh')) {
+      return await openMeshServer(savedMesh, null, { fromAutoRetry: why !== 'manual' })
+    }
+    const target = offlineInfo?.origin || savedOrigin
+    if (!target) return { ok: false, error: '尚未配置服务器地址' }
     return await openServer(target, null, { fromAutoRetry: why !== 'manual' })
   }
 
@@ -199,6 +356,7 @@ function startDesktop() {
           'X-Dao-Client': 'desktop',
           'Idempotency-Key': randomUUID(),
           Cookie: cookie,
+          ...meshHeaders(),
         },
         body: JSON.stringify({
           granted: st.granted,
@@ -280,7 +438,7 @@ function startDesktop() {
       }
       try {
         const res = await fetch(`${origin}/api/device/channel?platform=${encodeURIComponent(process.platform)}`, {
-          headers: { Cookie: cookie, Accept: 'text/event-stream' },
+          headers: { Cookie: cookie, Accept: 'text/event-stream', ...meshHeaders() },
           signal: controller.signal,
         })
         if (res.status === 401 || res.status === 403) {
@@ -355,6 +513,7 @@ function startDesktop() {
                       'X-Dao-Client': 'desktop',
                       'Idempotency-Key': randomUUID(),
                       Cookie: cookie,
+                      ...meshHeaders(),
                     },
                     body: JSON.stringify(payload),
                     signal: AbortSignal.timeout(10_000),
@@ -438,6 +597,10 @@ function startDesktop() {
     }
     done({ cancel: true })
   })
+  // Attach per-start loopback proxy secret STRICTLY on requests targeting the active built-in mesh proxy.
+  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['http://127.0.0.1/*', 'ws://127.0.0.1/*'] }, (details, cb) => {
+    cb({ requestHeaders: mesh.withSecret(details.requestHeaders, details.url, activeOrigin, meshNode?.secret) })
+  })
 
   function rebuildMenu() {
     Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -445,7 +608,11 @@ function startDesktop() {
       {
         label: '连接',
         submenu: [
-          ...(savedOrigin ? [{ label: `连接上次的服务器 (${savedOrigin})`, click: () => void openServer(savedOrigin) }] : []),
+          ...(savedMesh
+            ? [{ label: `连接私网服务 (${displayTargetLabel()})`, click: () => void openMeshServer(savedMesh) }]
+            : savedOrigin
+              ? [{ label: `连接上次的服务器 (${savedOrigin})`, click: () => void openServer(savedOrigin) }]
+              : []),
           { label: '部署引导 / 切换服务器…', click: () => openOnboarding(null) },
           { type: 'separator' },
           {
@@ -454,7 +621,7 @@ function startDesktop() {
             click: () => {
               if (appWindow && !appWindow.isDestroyed() && activeOrigin) {
                 void reloadAppInPlace()
-              } else if (offlineInfo?.origin || activeOrigin) {
+              } else if (offlineInfo?.origin || savedMesh || activeOrigin) {
                 void retryOfflineNow('manual')
               } else {
                 openOnboarding(null)
@@ -510,7 +677,10 @@ function startDesktop() {
 
   async function reloadAppInPlace() {
     if (!appWindow || appWindow.isDestroyed() || !activeOrigin) return
-    const probe = await probeServer(activeOrigin)
+    if (savedMesh && !meshNode) {
+      try { await ensureMesh(savedMesh) } catch { /* fall through */ }
+    }
+    const probe = await probeServer(activeOrigin, meshHeaders())
     if (probe.ok) {
       await session.defaultSession.closeAllConnections().catch(() => {})
       try {
@@ -519,11 +689,17 @@ function startDesktop() {
       startDeviceChannel(0)
       return
     }
+    if (probe.removed) {
+      openOnboarding({ origin: displayTargetLabel(), reason: probe.error, mode: 'mesh', removed: true })
+      offlineRetryPaused = true
+      stopOfflineRetry()
+      return
+    }
+    if (savedMesh && probe.stage === 'mesh_unreachable') {
+      void restartMesh('manual-reload')
+    }
     // Keep the chat window open while transiently offline (the web client retries every 3s automatically)
     // instead of tearing down the conversation on a brief sleep/Wi-Fi hiccup.
-    try {
-      appWindow.webContents.send('dao:wake')
-    } catch { /* ignore */ }
     if (!channelOnline) startDeviceChannel(0)
   }
 
@@ -578,90 +754,207 @@ function startDesktop() {
     })
   }
 
+  async function loadAppWindow(origin, pairCode = null, displayLabel = origin) {
+    if (setupWindow && !setupWindow.isDestroyed()) {
+      setupWindow.close()
+      setupWindow = null
+    }
+    if (!appWindow || appWindow.isDestroyed()) {
+      // Remote Dao server window carries ZERO preload script for strict isolation.
+      appWindow = new BrowserWindow({
+        width: 1040,
+        height: 780,
+        minWidth: 420,
+        minHeight: 480,
+        title: 'Dao',
+        backgroundColor: '#faf7f0',
+        webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+      })
+      const wc = appWindow.webContents
+      wc.on('will-navigate', event => event.preventDefault())
+      wc.on('will-redirect', event => event.preventDefault())
+      wc.setWindowOpenHandler(({ url }) => {
+        if (/^https?:\/\//i.test(url)) {
+          dialog.showMessageBox(appWindow, {
+            message: '外部链接',
+            detail: url,
+            buttons: ['取消', '复制地址'],
+            cancelId: 0,
+          }).then(({ response }) => { if (response === 1) clipboard.writeText(url) })
+        }
+        return { action: 'deny' }
+      })
+      appWindow.on('closed', () => { appWindow = null })
+    }
+    // Pass one-time pairing code via URL fragment (#pair=...) so it never hits HTTP GET logs.
+    const targetUrl = pairCode ? `${origin}/#pair=${encodeURIComponent(pairCode)}` : origin
+    try {
+      await appWindow.loadURL(targetUrl)
+    } catch {
+      // Stale Chromium connection pool after server restart or OS sleep (Dreamshift #1422): flush and retry once.
+      await session.defaultSession.closeAllConnections().catch(() => {})
+      try {
+        await appWindow.loadURL(targetUrl)
+      } catch {
+        const reason = `加载 ${displayLabel} 失败，请检查网络连接或服务状态。`
+        openOnboarding({ origin: displayLabel, reason, mode: savedMesh ? 'mesh' : 'direct' })
+        return { ok: false, error: reason }
+      }
+    }
+    void refreshDriverProbe()
+    startDeviceChannel(0)
+    return { ok: true }
+  }
+
   async function openServer(origin, pairCode = null, opts = {}) {
     if (connectingNow) return { ok: false, error: '正在连接中…' }
     connectingNow = true
     stopOfflineRetry()
     try {
-      if (activeOrigin && activeOrigin !== origin) {
+      if (savedMesh || (activeOrigin && activeOrigin !== origin)) {
         if (computerGuard.isGranted()) computerGuard.revoke('server-switched')
         stopDeviceChannel()
+        await stopMeshAndWait()
       }
+      savedMesh = null
       activeOrigin = origin
       const probe = await probeServer(origin)
       if (!probe.ok) {
         if (!opts.fromAutoRetry) offlineRetryAttempt = 0
-        openOnboarding({ origin, reason: probe.error })
+        openOnboarding({ origin, reason: probe.error, mode: 'direct' })
         return probe
       }
-
       offlineRetryAttempt = 0
       offlineRetryPaused = false
       offlineInfo = null
       savedOrigin = origin
-      saveOrigin(origin)
+      saveDirectOrigin(origin)
       rebuildMenu()
-
-      if (setupWindow && !setupWindow.isDestroyed()) {
-        setupWindow.close()
-        setupWindow = null
-      }
-
-      if (!appWindow || appWindow.isDestroyed()) {
-        // Remote Dao server window carries ZERO preload script for strict isolation.
-        appWindow = new BrowserWindow({
-          width: 1040,
-          height: 780,
-          minWidth: 420,
-          minHeight: 480,
-          title: 'Dao',
-          backgroundColor: '#faf7f0',
-          webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
-        })
-        const wc = appWindow.webContents
-        wc.on('will-navigate', event => event.preventDefault())
-        wc.on('will-redirect', event => event.preventDefault())
-        wc.setWindowOpenHandler(({ url }) => {
-          if (/^https?:\/\//i.test(url)) {
-            dialog.showMessageBox(appWindow, {
-              message: '外部链接',
-              detail: url,
-              buttons: ['取消', '复制地址'],
-              cancelId: 0,
-            }).then(({ response }) => { if (response === 1) clipboard.writeText(url) })
-          }
-          return { action: 'deny' }
-        })
-        appWindow.on('closed', () => { appWindow = null })
-      }
-
-      // Pass one-time pairing code via URL fragment (#pair=...) so it never hits HTTP GET logs.
-      const targetUrl = pairCode ? `${origin}/#pair=${encodeURIComponent(pairCode)}` : origin
-      try {
-        await appWindow.loadURL(targetUrl)
-      } catch {
-        // Stale Chromium connection pool after server restart or OS sleep (Dreamshift #1422): flush and retry once.
-        await session.defaultSession.closeAllConnections().catch(() => {})
-        try {
-          await appWindow.loadURL(targetUrl)
-        } catch {
-          const reason = `加载 ${origin} 失败，请检查网络连接或服务状态。`
-          openOnboarding({ origin, reason })
-          return { ok: false, error: reason }
-        }
-      }
-      void refreshDriverProbe()
-      startDeviceChannel(0)
-      return { ok: true }
+      return await loadAppWindow(origin, pairCode, origin)
     } finally {
       connectingNow = false
+    }
+  }
+
+  async function openMeshServer(meshCfg, pairCode = null, opts = {}) {
+    if (connectingNow) return { ok: false, error: '正在连接私网…' }
+    connectingNow = true
+    stopOfflineRetry()
+    try {
+      const label = `${mesh.serverDisplayName(meshCfg.target)} (${new URL(meshCfg.control).host})`
+      let node
+      try {
+        node = await ensureMesh(meshCfg)
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : '无法启动内置私网组件'
+        if (err?.removed) {
+          openOnboarding({ origin: label, reason, mode: 'mesh', removed: true })
+          offlineRetryPaused = true
+          stopOfflineRetry()
+        } else {
+          if (!opts.fromAutoRetry) offlineRetryAttempt = 0
+          openOnboarding({ origin: label, reason, mode: 'mesh' })
+        }
+        return { ok: false, error: reason }
+      }
+      if (!node) return { ok: false, error: '私网服务已停止' }
+      const origin = `http://${node.listen}`
+      activeOrigin = origin
+      const probe = await probeServer(origin, meshHeaders())
+      if (!probe.ok) {
+        if (probe.removed) {
+          openOnboarding({ origin: label, reason: probe.error, mode: 'mesh', removed: true })
+          offlineRetryPaused = true
+          stopOfflineRetry()
+        } else {
+          if (!opts.fromAutoRetry) offlineRetryAttempt = 0
+          openOnboarding({ origin: label, reason: probe.error, mode: 'mesh' })
+        }
+        return probe
+      }
+      offlineRetryAttempt = 0
+      offlineRetryPaused = false
+      offlineInfo = null
+      savedOrigin = null
+      savedMesh = { ...meshCfg, port: Number(node.listen.split(':')[1]) }
+      saveMeshConfig(savedMesh)
+      rebuildMenu()
+      return await loadAppWindow(origin, pairCode, label)
+    } finally {
+      connectingNow = false
+    }
+  }
+
+  async function joinMeshServer(parsedJoin) {
+    if (joiningMesh) return { ok: false, error: '正在加入私网中，请稍候…' }
+    const bin = mesh.helperPath(__dirname)
+    if (!bin) {
+      return { ok: false, error: '当前客户端缺少内置私网组件（dao-net），请先运行 scripts/build-mesh-helper.sh 编译。' }
+    }
+    joiningMesh = true
+    stopOfflineRetry()
+    const state = mesh.stateDir(app.getPath('userData'), parsedJoin.control)
+    const fresh = mesh.freshJoinDir(state)
+    let tempNode = null
+    try {
+      const sameControl = Boolean(savedMesh && savedMesh.control === parsedJoin.control)
+      const preferredPort = sameControl ? savedMesh.port : 0
+      const tempPort = await mesh.freePort(0)
+      tempNode = await mesh.start({
+        bin,
+        control: parsedJoin.control,
+        target: parsedJoin.target,
+        state: fresh,
+        port: tempPort,
+        key: parsedJoin.key,
+        log: line => { if (debugMode) console.log('[mesh-join]', line) },
+      })
+      const probe = await probeServer(`http://${tempNode.listen}`, { [mesh.HEADER]: tempNode.secret })
+      if (!probe.ok) {
+        throw new Error(probe.error || '已加入私网，但无法连接到 Dao 服务端。')
+      }
+      // Stage succeeded: stop temporary node, cleanly retire old node (best-effort), and atomically swap state.
+      const tempChild = tempNode.child
+      const tempEnded = tempChild && tempChild.exitCode === null ? new Promise(r => tempChild.once('exit', r)) : null
+      tempNode.stop()
+      tempNode = null
+      if (tempEnded) await Promise.race([tempEnded, new Promise(r => setTimeout(r, 4000))])
+
+      if (computerGuard.isGranted()) computerGuard.revoke('server-switched')
+      stopDeviceChannel()
+      await stopMeshAndWait()
+      if (mesh.hasNode(state)) {
+        await mesh.logout({ bin, control: parsedJoin.control, state })
+      }
+      mesh.replaceState(state)
+
+      const finalPort = await mesh.freePort(preferredPort || mesh.randomPort())
+      const nextMesh = { control: parsedJoin.control, target: parsedJoin.target, port: finalPort }
+      savedMesh = nextMesh
+      savedOrigin = null
+      saveMeshConfig(nextMesh)
+      joiningMesh = false
+      return await openMeshServer(nextMesh, parsedJoin.code)
+    } catch (err) {
+      if (tempNode) {
+        try { tempNode.stop() } catch { /* ignore */ }
+      }
+      setTimeout(() => { try { mesh.removeDir(fresh) } catch { /* ignore */ } }, 2000).unref?.()
+      joiningMesh = false
+      return { ok: false, error: err instanceof Error ? err.message : '加入私网失败' }
     }
   }
 
   function handleSystemWakeOrNetwork(why) {
     // Drop half-open pre-sleep sockets so Chromium & Node fetch immediately establish clean TCP streams.
     void session.defaultSession.closeAllConnections().catch(() => {})
-    if (setupWindow && !setupWindow.isDestroyed() && offlineInfo?.origin && !offlineRetryPaused) {
+    if (savedMesh) {
+      if (meshNode) {
+        recoverMesh(why)
+      } else if (setupWindow && !setupWindow.isDestroyed() && offlineInfo && !offlineRetryPaused) {
+        void retryOfflineNow(why)
+      }
+    } else if (setupWindow && !setupWindow.isDestroyed() && offlineInfo?.origin && !offlineRetryPaused) {
       void retryOfflineNow(why)
       return
     }
@@ -697,7 +990,9 @@ function startDesktop() {
     assertOwnSetup(event)
     return {
       providers: CLOUD_PROVIDERS,
-      savedOrigin,
+      savedOrigin: savedMesh ? displayTargetLabel() : savedOrigin,
+      savedMode: savedMesh ? 'mesh' : (savedOrigin ? 'direct' : null),
+      meshHelperReady: Boolean(mesh.helperPath(__dirname)),
       devOrigin,
       debugMode,
       offline: offlineInfo,
@@ -708,13 +1003,15 @@ function startDesktop() {
     assertOwnSetup(event)
     const parsed = parseConnectInput(rawInput)
     if (!parsed.ok) return parsed
+    if (parsed.mode === 'mesh') {
+      return await joinMeshServer(parsed)
+    }
     return await openServer(parsed.origin, parsed.code)
   })
 
   ipcMain.handle('dao:retry-saved', async event => {
     assertOwnSetup(event)
-    const target = offlineInfo?.origin || savedOrigin
-    if (!target) return { ok: false, error: '尚未配置服务器地址' }
+    if (!savedMesh && !offlineInfo?.origin && !savedOrigin) return { ok: false, error: '尚未配置服务器地址' }
     return await retryOfflineNow('manual')
   })
 
@@ -754,15 +1051,22 @@ function startDesktop() {
   watchNetwork()
 
   app.on('before-quit', () => {
+    quitting = true
     stopOfflineRetry()
     if (networkWatchTimer) clearInterval(networkWatchTimer)
     syncKillSwitchHotkey(false)
     if (computerGuard.isGranted()) computerGuard.revoke('app-quit')
     stopDeviceChannel()
+    if (meshNode) {
+      try { meshNode.stop() } catch { /* ignore */ }
+      meshNode = null
+    }
   })
 
   rebuildMenu()
-  if (savedOrigin) {
+  if (savedMesh) {
+    void openMeshServer(savedMesh)
+  } else if (savedOrigin) {
     void openServer(savedOrigin)
   } else {
     openOnboarding(null)

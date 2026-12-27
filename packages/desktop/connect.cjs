@@ -1,4 +1,5 @@
 // Pure Desktop connection & cloud-onboarding logic (no Electron dependency, unit-testable in Node).
+const mesh = require('./mesh.cjs')
 
 const CLOUD_PROVIDERS = [
   {
@@ -60,20 +61,29 @@ const CLOUD_PROVIDERS = [
 
 function parseConnectInput(raw) {
   if (typeof raw !== 'string' || !raw.trim()) {
-    return { ok: false, error: '请输入服务器地址或 dao://connect 连接串' }
+    return { ok: false, error: '请输入私网邀请链接（dao://join?...）或服务器地址' }
   }
   const trimmed = raw.trim()
+
+  if (mesh.looksLikeJoin(trimmed)) {
+    try {
+      const parsed = mesh.parseJoin(trimmed)
+      return { ok: true, mode: 'mesh', ...parsed }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '私网邀请链接无效' }
+    }
+  }
 
   if (trimmed.startsWith('dao://')) {
     try {
       const parsed = new URL(trimmed)
       if (parsed.hostname !== 'connect') {
-        return { ok: false, error: '无法识别的 Dao 链接，请使用 dao://connect?... 格式' }
+        return { ok: false, error: '无法识别的 Dao 链接，请使用 dao://join?... 或 dao://connect?... 格式' }
       }
       const targetRaw = parsed.searchParams.get('url') || ''
       const code = (parsed.searchParams.get('code') || '').trim() || null
       const inner = parseConnectInput(targetRaw)
-      if (!inner.ok) return { ok: false, error: '连接串中的服务器地址无效' }
+      if (!inner.ok || !inner.origin) return { ok: false, error: '连接串中的服务器地址无效' }
       return { ok: true, origin: inner.origin, code }
     } catch {
       return { ok: false, error: '连接串格式无效，请重新复制' }
@@ -99,9 +109,9 @@ function buildInstallCommand(mode, domain = 'mesh.example.com') {
     return `${clonePrefix}\n./install.sh docker`
   }
   if (mode === 'mesh-proxy') {
-    return `${clonePrefix}\nDAO_MESH_TLS=proxy ./deploy/mesh/mesh.sh up ${safeDomain}\n./deploy/mesh/mesh.sh invite\n./deploy/mesh/mesh.sh pair`
+    return `${clonePrefix}\nDAO_MESH_TLS=proxy ./deploy/mesh/mesh.sh up ${safeDomain}\n./deploy/mesh/mesh.sh join-link`
   }
-  return `${clonePrefix}\n./deploy/mesh/mesh.sh up ${safeDomain}\n./deploy/mesh/mesh.sh invite\n./deploy/mesh/mesh.sh pair`
+  return `${clonePrefix}\n./deploy/mesh/mesh.sh up ${safeDomain}\n./deploy/mesh/mesh.sh join-link`
 }
 
 function buildAgentDeployPrompt(providerName, mode = 'mesh-acme') {

@@ -36,7 +36,7 @@ services:
       - DAO_DEPLOY_PROFILE=private-mesh
       - DAO_HOME=/data
       - DAO_SOCKET=/data/run/http.sock
-      - DAO_ORIGIN=${DAO_ORIGIN:-http://dao.mesh.internal}
+      - DAO_ORIGIN=${DAO_MESH_ORIGIN:-http://dao.mesh.internal}
     volumes:
       - socket:/data/run
     healthcheck:
