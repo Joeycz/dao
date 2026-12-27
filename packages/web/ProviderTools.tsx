@@ -152,6 +152,9 @@ export function ModelPicker({
         onFocus={() => {
           if (models.length > 0) setOpen(true)
         }}
+        onKeyDown={e => {
+          if (e.key === 'Escape') setOpen(false)
+        }}
         onChange={e => {
           onChange(e.target.value)
           if (models.length > 0) {
@@ -165,10 +168,10 @@ export function ModelPicker({
           type="button"
           className="model-picker-toggle"
           onClick={() => { setFilter(''); setOpen(v => !v) }}
-          aria-label="展开模型列表"
-          title="展开模型列表"
+          aria-label={open ? '收起模型列表' : '展开模型列表'}
+          title={open ? '收起模型列表' : '展开模型列表'}
         >
-          <ChevronDown size={15} />
+          <ChevronDown size={15} style={open ? { transform: 'rotate(180deg)', transition: 'transform .15s' } : { transition: 'transform .15s' }} />
         </button>
       )}
       <button
@@ -191,17 +194,36 @@ export function ModelPicker({
 
     {open && models.length > 0 && (
       <div className="model-dropdown" role="listbox" aria-label="可用模型列表">
-        {models.length > 8 && (
-          <div className="model-dropdown-search">
-            <input
-              type="text"
-              value={filter}
-              onChange={e => setFilter(e.target.value)}
-              placeholder={`筛选 ${models.length} 个型号…`}
-              autoFocus
-            />
-          </div>
-        )}
+        <div className="model-dropdown-search">
+          <input
+            type="text"
+            value={filter}
+            onChange={e => setFilter(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                setOpen(false)
+              } else if (e.key === 'Enter') {
+                e.preventDefault()
+                if (filteredModels.length > 0) {
+                  onChange(filteredModels[0]!.id)
+                  setOpen(false)
+                  setFilter('')
+                }
+              }
+            }}
+            placeholder={`筛选 ${models.length} 个型号（回车选首项）…`}
+          />
+          <button
+            type="button"
+            className="model-dropdown-close"
+            onClick={() => setOpen(false)}
+            aria-label="收起模型列表"
+            title="收起"
+          >
+            <X size={14} />
+          </button>
+        </div>
         <div className="model-dropdown-list">
           {filteredModels.length === 0 ? (
             <div className="model-dropdown-empty">未匹配到型号，可直接手动输入任意型号名称</div>
