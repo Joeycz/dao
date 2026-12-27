@@ -1,8 +1,8 @@
 import type { Job, JobMediaArtifact } from '../shared/protocol.ts'
 
 export const NEARBY_BROWSER_WINDOW_MS = 30 * 60 * 1000
+export const CONSECUTIVE_BROWSER_WINDOW_MS = 2 * 60 * 60 * 1000
 export const MAX_INTERVENING_NON_BROWSER_TURNS = 3
-export const MAX_ACTIVE_LIVE_CARDS = 2
 
 export interface AggregatedBrowserCard {
   key: string
@@ -12,10 +12,12 @@ export interface AggregatedBrowserCard {
   title: string | null
   artifact: JobMediaArtifact | null
   visitCount: number
+  lastVisitedAt: number
 }
 
 export interface TurnBrowserPlan {
-  mode: 'none' | 'superseded' | 'active' | 'collapsed'
+  mode: 'none' | 'superseded' | 'card'
+  /** Ordered newest-visited first so items[0] is always the latest page/site. */
   cards: AggregatedBrowserCard[]
   totalVisits: number
   mergedTurns: number
@@ -59,35 +61,38 @@ function aggregateArtifacts(artifacts: JobMediaArtifact[], groupByHost: boolean)
       title: a.title || prev?.title || a.label || null,
       artifact: a,
       visitCount: (prev?.visitCount ?? 0) + 1,
+      lastVisitedAt: Math.max(prev?.lastVisitedAt ?? 0, a.createdAt),
     })
   }
+  // Return newest-visited first so cards[0] always represents the most recent site/tab.
+  const cards = Array.from(map.values()).reverse()
   return {
-    cards: Array.from(map.values()),
-    totalVisits: Math.max(seenPages.size, map.size),
+    cards,
+    totalVisits: Math.max(seenPages.size, cards.length),
   }
 }
 
 /**
- * Computes how browser activity should be presented across the timeline:
- * - Nearby browser turns within `NEARBY_BROWSER_WINDOW_MS` (and <= 3 intervening turns)
- *   are merged into one browser cluster: earlier turns render nothing ('superseded'),
- *   and the cluster's latest turn carries the aggregated summary.
- * - Active turns ('queued' | 'running' | 'waiting') render live preview cards (deduplicated per tab,
- *   UI caps visible live cards at 2 + overflow toggle).
- * - Completed/finished turns NEVER leave large screenshot cards permanently on screen;
- *   they collapse into a single compact 1-line bar deduplicated by hostname, expandable on demand.
+ * Aggregates browser activity into ONE single browser card per session cluster,
+ * keeping each card in its exact chronological position (before the turn's text reply):
+ * - Consecutive browser turns (0 intervening turns) within 2 hours merge into ONE card.
+ * - Nearby browser turns (<= 3 intervening non-browser turns) within 30 minutes merge into ONE card.
+ * - Earlier turns in a merged cluster render no duplicate card ('superseded').
+ * - Multiple pages/sites visited within a turn or cluster are folded inside that single card
+ *   (deduplicated by hostname, newest-visited first, with an inline site switcher).
  */
 export function computeTimelineBrowserPlan(
   jobs: Job[],
   activeBrowserJobId?: string | null,
-  windowMs = NEARBY_BROWSER_WINDOW_MS,
+  options?: { nearbyWindowMs?: number; consecutiveWindowMs?: number },
 ): Map<string, TurnBrowserPlan> {
+  const nearbyWindowMs = options?.nearbyWindowMs ?? NEARBY_BROWSER_WINDOW_MS
+  const consecutiveWindowMs = options?.consecutiveWindowMs ?? CONSECUTIVE_BROWSER_WINDOW_MS
   const plans = new Map<string, TurnBrowserPlan>()
   type Cluster = {
     indices: number[]
     artifacts: JobMediaArtifact[]
     lastUpdatedAt: number
-    hasActive: boolean
   }
   const clusters: Cluster[] = []
 
@@ -106,19 +111,20 @@ export function computeTimelineBrowserPlan(
     const prevIdx = prevCluster ? prevCluster.indices[prevCluster.indices.length - 1]! : -1
     const gapTurns = prevIdx >= 0 ? (i - prevIdx - 1) : Number.POSITIVE_INFINITY
     const gapMs = prevCluster ? Math.max(0, job.createdAt - prevCluster.lastUpdatedAt) : Number.POSITIVE_INFINITY
-    const canMerge = !!prevCluster && gapTurns <= MAX_INTERVENING_NON_BROWSER_TURNS && gapMs <= windowMs
+    const canMerge = !!prevCluster && (
+      (gapTurns === 0 && gapMs <= consecutiveWindowMs)
+      || (gapTurns <= MAX_INTERVENING_NON_BROWSER_TURNS && gapMs <= nearbyWindowMs)
+    )
 
     if (canMerge) {
       prevCluster.indices.push(i)
       prevCluster.artifacts.push(...previews)
       prevCluster.lastUpdatedAt = Math.max(prevCluster.lastUpdatedAt, job.updatedAt || job.createdAt)
-      prevCluster.hasActive = prevCluster.hasActive || active
     } else {
       clusters.push({
         indices: [i],
         artifacts: [...previews],
         lastUpdatedAt: job.updatedAt || job.createdAt,
-        hasActive: active,
       })
     }
   }
@@ -131,50 +137,23 @@ export function computeTimelineBrowserPlan(
     }
     const tailJob = jobs[tailIdx]!
     const tailActive = isJobActive(tailJob.status)
-    if (tailActive) {
-      // Active turn shows its own live tabs (so stale screenshots from an earlier turn don't clutter live view).
-      const tailPreviews = getPreviewArtifacts(tailJob)
-      const agg = aggregateArtifacts(tailPreviews, false)
-      plans.set(tailJob.id, {
-        mode: 'active',
-        cards: agg.cards,
-        totalVisits: agg.totalVisits,
-        mergedTurns: cluster.indices.length,
-      })
-    } else {
-      // Completed cluster aggregates all visited sites by hostname into one compact collapsible summary bar.
-      const agg = aggregateArtifacts(cluster.artifacts, true)
-      plans.set(tailJob.id, {
-        mode: 'collapsed',
-        cards: agg.cards,
-        totalVisits: agg.totalVisits,
-        mergedTurns: cluster.indices.length,
-      })
-    }
+    const sourceArtifacts = tailActive ? getPreviewArtifacts(tailJob) : cluster.artifacts
+    const agg = aggregateArtifacts(sourceArtifacts, !tailActive)
+    plans.set(tailJob.id, {
+      mode: 'card',
+      cards: agg.cards,
+      totalVisits: agg.totalVisits,
+      mergedTurns: cluster.indices.length,
+    })
   }
 
   return plans
 }
 
-export function formatBrowserSummaryLabel(plan: TurnBrowserPlan): string {
-  const names: string[] = []
-  for (let i = plan.cards.length - 1; i >= 0; i--) {
-    const c = plan.cards[i]!
-    const label = (c.title || c.host || '').trim()
-    if (label && !names.includes(label)) names.push(label)
-    if (names.length >= 2) break
-  }
-  const siteCount = plan.cards.length
-  const prefix = plan.mergedTurns > 1 ? `近 ${plan.mergedTurns} 轮共用浏览器 · ` : ''
-  if (siteCount === 0) return `${prefix}已使用远程浏览器`
-  if (names.length === 0) return `${prefix}已保存 ${siteCount} 张页面预览`
-  if (siteCount === 1) {
-    const only = plan.cards[0]!
-    const detail = only.host && only.title && !only.title.includes(only.host) ? `${only.title}（${only.host}）` : names[0]!
-    const pagesNote = only.visitCount > 1 ? ` · ${only.visitCount} 个页面` : ''
-    return `${prefix}已浏览 ${detail}${pagesNote}`
-  }
-  const joined = names.join('、')
-  if (siteCount <= 2) return `${prefix}已浏览 ${joined}`
-  return `${prefix}已浏览 ${joined} 等 ${siteCount} 个站点`
+export function formatBrowserCardBadge(plan: TurnBrowserPlan): string {
+  const parts: string[] = []
+  if (plan.mergedTurns > 1) parts.push(`合并 ${plan.mergedTurns} 轮`)
+  if (plan.cards.length > 1) parts.push(`${plan.cards.length} 个站点`)
+  else if (plan.totalVisits > 1) parts.push(`${plan.totalVisits} 页`)
+  return parts.join(' · ')
 }

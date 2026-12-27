@@ -194,11 +194,12 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
 
   await t.waitFor(() => assert.equal(get('.reply strong')?.textContent, '已保存'))
   await t.waitFor(() => assert.equal(get('.reply .table-wrap table tbody td')?.textContent, '21:28'))
-  // Completed turns keep browser preview collapsed by default to avoid clutter; clicking toggle lazily loads it.
-  assert.equal(get('.browser-card-thumb'), null)
-  assert.ok(get('.browser-summary-toggle'))
-  get('.browser-summary-toggle').click()
+  // Single aggregated browser card renders in chronological order BEFORE .reply (never pushed to the bottom).
   await t.waitFor(() => assert.ok(get('.browser-card-thumb img')?.getAttribute('src')?.startsWith('data:image/png')))
+  assert.equal(window.document.querySelectorAll('.browser-card').length, 1)
+  const cardEl = get('.browser-card')
+  const replyEl = get('.reply')
+  assert.ok((cardEl.compareDocumentPosition(replyEl) & window.Node.DOCUMENT_POSITION_FOLLOWING) !== 0)
   assert.equal(window.document.querySelectorAll('article').length, 1)
   assert.equal(get('.reply img, .reply a'), null)
 

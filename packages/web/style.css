@@ -501,68 +501,48 @@ header { padding: 20px clamp(16px, 3vw, 42px) }
   color: var(--ink);
 }
 .browser-card-btn:enabled:hover { background: var(--tint); border-color: var(--accent) }
-.browser-active-section { margin: 10px 0 12px }
-.browser-active-section .browser-card-grid { margin: 0 }
-.browser-overflow-btn {
-  margin-top: 8px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 11px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 12.5px;
+.browser-card-wrap {
+  margin: 10px 0 12px;
 }
-.browser-overflow-btn:enabled:hover { color: var(--ink); background: var(--tint); border-color: var(--accent) }
-.browser-summary-wrap { margin-top: 10px }
-.browser-summary-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: 10px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  font-size: 12.5px;
-  color: var(--muted);
-  flex-wrap: wrap;
+.browser-card-wrap .browser-card {
+  width: min(350px, 100%);
 }
-.browser-summary-icon {
-  display: inline-flex;
-  align-items: center;
-  color: var(--accent);
+.browser-card-count {
   flex: none;
-}
-.browser-summary-text {
-  flex: 1;
-  min-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-size: 11.5px;
+  color: var(--accent);
+  background: var(--tint);
+  padding: 2px 8px;
+  border-radius: 999px;
   white-space: nowrap;
 }
-.browser-summary-actions {
-  display: inline-flex;
+.browser-card-tabs {
+  display: flex;
   align-items: center;
   gap: 6px;
-  flex: none;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: none;
 }
-.browser-summary-toggle,
-.browser-summary-open {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.browser-card-tabs::-webkit-scrollbar { display: none }
+.browser-card-tab {
+  flex: none;
   padding: 3px 9px;
-  border-radius: 8px;
+  border-radius: 999px;
   border: 1px solid var(--line);
   background: var(--paper);
-  color: var(--ink);
-  font-size: 12px;
+  color: var(--muted);
+  font-size: 11.5px;
   line-height: 1.4;
+  white-space: nowrap;
 }
-.browser-summary-toggle:enabled:hover,
-.browser-summary-open:enabled:hover { background: var(--tint); border-color: var(--accent) }
+.browser-card-tab:enabled:hover { color: var(--ink); border-color: var(--accent) }
+.browser-card-tab.active {
+  background: var(--tint);
+  border-color: var(--accent);
+  color: var(--ink);
+  font-weight: 500;
+}
 
 /* Unified Task Deliverables */
 .deliverable-list {

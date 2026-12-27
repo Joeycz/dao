@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowDown, Check, ChevronDown, ChevronUp, CircleStop, Code2, CornerDownRight, Download, ExternalLink, Eye, FileText, Globe, History, ShieldQuestion, X,
+  ArrowDown, Check, CircleStop, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, ShieldQuestion, X,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -8,9 +8,8 @@ import type { Approval, Job, JobMediaArtifact, ToolActivity } from '../shared/pr
 import {
   computeTimelineBrowserPlan,
   extractHost,
-  formatBrowserSummaryLabel,
+  formatBrowserCardBadge,
   isJobActive,
-  MAX_ACTIVE_LIVE_CARDS,
   type AggregatedBrowserCard,
   type TurnBrowserPlan,
 } from './browser-cards.ts'
@@ -95,21 +94,71 @@ export type OpenBrowserTarget = {
   url?: string | null
 }
 
-function BrowserPreviewCard({ card, active, liveFrame, isLiveStreaming, getArtifact, onOpenBrowserPreview }: {
-  card: AggregatedBrowserCard
+function AggregatedBrowserCardView({ jobId, plan, active, liveFrame, isLiveStreaming, forceShowBrowserCard, getArtifact, onOpenBrowserPreview }: {
+  jobId: string
+  plan: TurnBrowserPlan
   active: boolean
   liveFrame?: LiveBrowserFrame | null
   isLiveStreaming?: boolean
+  forceShowBrowserCard?: boolean
   getArtifact: GetArtifact
   onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
 }) {
-  const { artifact } = card
+  const items = useMemo<AggregatedBrowserCard[]>(() => {
+    const list = [...plan.cards]
+    if (active && forceShowBrowserCard) {
+      if (liveFrame && liveFrame.url && liveFrame.url !== 'about:blank') {
+        const liveTabId = liveFrame.tabId ?? null
+        const alreadyTracked = list.some(c =>
+          (liveTabId && c.tabId === liveTabId)
+          || (!c.tabId && list.length === 1),
+        )
+        if (!alreadyTracked) {
+          list.unshift({
+            key: `live:${liveTabId || jobId}`,
+            tabId: liveTabId,
+            pageUrl: liveFrame.url,
+            host: extractHost(liveFrame.url),
+            title: liveFrame.title || null,
+            artifact: null,
+            visitCount: 1,
+            lastVisitedAt: liveFrame.timestamp,
+          })
+        }
+      } else if (list.length === 0) {
+        list.push({
+          key: `live-init:${jobId}`,
+          tabId: null,
+          pageUrl: null,
+          host: '',
+          title: null,
+          artifact: null,
+          visitCount: 1,
+          lastVisitedAt: 0,
+        })
+      }
+    }
+    return list
+  }, [plan.cards, active, forceShowBrowserCard, liveFrame?.tabId, liveFrame?.url, liveFrame?.title, liveFrame?.timestamp, jobId])
+
+  const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const [src, setSrc] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
   const [expanded, setExpanded] = useState(false)
 
+  // Follow live active tab while running if the user hasn't manually pinned another tab pill.
+  const activeLiveCard = active && liveFrame?.tabId ? items.find(c => c.tabId === liveFrame.tabId) : undefined
+  const selected = (selectedKey ? items.find(c => c.key === selectedKey) : undefined)
+    ?? activeLiveCard
+    ?? items[0]
+  const artifact = selected?.artifact ?? null
+
   useEffect(() => {
-    if (!artifact) return
+    if (!artifact) {
+      setSrc(null)
+      setFailed(false)
+      return
+    }
     let cancelled = false
     setFailed(false)
     void getArtifact(artifact.id).then(res => {
@@ -123,102 +172,83 @@ function BrowserPreviewCard({ card, active, liveFrame, isLiveStreaming, getArtif
     return () => { cancelled = true }
   }, [artifact?.id, artifact?.createdAt, getArtifact])
 
-  // Historical completed turns ALWAYS keep their own saved screenshot and NEVER get overwritten by a later live frame or about:blank.
+  if (!selected) return null
+
   const liveMatchesTab = active
     && !!liveFrame
     && !!liveFrame.src
     && liveFrame.url !== 'about:blank'
-    && (!card.tabId || !liveFrame.tabId || liveFrame.tabId === card.tabId)
+    && (!selected.tabId || !liveFrame.tabId || liveFrame.tabId === selected.tabId)
   const useLive = liveMatchesTab && (!artifact || isLiveStreaming || liveFrame.timestamp >= artifact.createdAt)
   const displaySrc = useLive ? liveFrame!.src : src
-  const displayUrl = (useLive && liveFrame?.url) ? liveFrame.url : (card.pageUrl || artifact?.pageUrl || null)
+  const displayUrl = (useLive && liveFrame?.url) ? liveFrame.url : (selected.pageUrl || artifact?.pageUrl || null)
   const displayTitle = (useLive && liveFrame?.title)
     ? liveFrame.title
-    : (card.title || artifact?.title || artifact?.label || '')
+    : (selected.title || artifact?.title || artifact?.label || '')
   const host = extractHost(displayUrl)
   const heading = displayTitle || host || '远程浏览器'
-  const pagesBadge = !active && card.visitCount > 1 ? ` · ${card.visitCount} 页` : ''
+  const badge = formatBrowserCardBadge(plan)
   const subtitle = useLive
     ? (host ? `实时同步 · ${host}` : '实时同步')
-    : (host ? `${host}${pagesBadge}` : (active ? '正在加载页面…' : '页面预览'))
+    : (host || (active ? '正在加载页面…' : '页面预览'))
 
   const openTarget = () => {
     if (onOpenBrowserPreview) {
-      onOpenBrowserPreview({ tabId: card.tabId ?? (useLive ? liveFrame?.tabId : null), url: displayUrl })
+      // Active turns focus the live tab directly; completed turns open the live browser without reviving dead/expired URLs.
+      if (active) {
+        onOpenBrowserPreview({ tabId: selected.tabId ?? (useLive ? liveFrame?.tabId : null), url: displayUrl })
+      } else {
+        onOpenBrowserPreview()
+      }
     } else {
       setExpanded(v => !v)
     }
   }
 
-  return <div className="browser-card">
-    <div className="browser-card-head">
-      <span className="browser-card-badge" aria-hidden="true"><Globe size={16} /></span>
-      <div className="browser-card-meta">
-        <strong title={heading}>{heading}</strong>
-        <span title={displayUrl || subtitle}>{subtitle}</span>
+  return <div className="browser-card-wrap">
+    <div className="browser-card">
+      <div className="browser-card-head">
+        <span className="browser-card-badge" aria-hidden="true"><Globe size={16} /></span>
+        <div className="browser-card-meta">
+          <strong title={heading}>{heading}</strong>
+          <span title={displayUrl || subtitle}>{subtitle}</span>
+        </div>
+        {badge && <span className="browser-card-count">{badge}</span>}
       </div>
-    </div>
-    <div
-      className={`browser-card-thumb ${expanded ? 'expanded' : ''}`}
-      onClick={openTarget}
-      title={onOpenBrowserPreview ? '点击大屏打开并定位到此标签页' : '点击切换大图'}
-    >
-      {displaySrc
-        ? <img src={displaySrc} alt={heading} loading="lazy" />
-        : <div className="browser-card-skeleton">{failed ? '预览图不可用' : (active ? '正在加载实时画面…' : '加载页面预览…')}</div>}
-    </div>
-    <button
-      type="button"
-      className="browser-card-btn"
-      onClick={openTarget}
-    >
-      {onOpenBrowserPreview ? '大屏查看' : (expanded ? '收起大图' : '查看完整截图')}
-    </button>
-  </div>
-}
-
-function CollapsedBrowserSummary({ plan, getArtifact, onOpenBrowserPreview }: {
-  plan: TurnBrowserPlan
-  getArtifact: GetArtifact
-  onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
-}) {
-  const [expanded, setExpanded] = useState(false)
-  const summaryText = formatBrowserSummaryLabel(plan)
-  const hasRealPage = plan.cards.some(c => Boolean(c.pageUrl || c.tabId))
-
-  return <div className="browser-summary-wrap">
-    <div className="browser-summary-bar">
-      <span className="browser-summary-icon" aria-hidden="true"><Globe size={14} /></span>
-      <span className="browser-summary-text" title={summaryText}>{summaryText}</span>
-      <div className="browser-summary-actions">
-        {plan.cards.length > 0 && <button
-          type="button"
-          className="browser-summary-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded(v => !v)}
-        >
-          {expanded ? <><ChevronUp size={13} />收起预览</> : <><ChevronDown size={13} />查看预览</>}
-        </button>}
-        {onOpenBrowserPreview && hasRealPage && <button
-          type="button"
-          className="browser-summary-open"
-          onClick={() => onOpenBrowserPreview()}
-        >
-          <ExternalLink size={12} />打开浏览器
-        </button>}
+      {items.length > 1 && <div className="browser-card-tabs" role="tablist" aria-label="本次访问的页面">
+        {items.map(item => {
+          const isSel = item.key === selected.key
+          const pillLabel = (item.title || item.host || '页面').slice(0, 14)
+          return <button
+            key={item.key}
+            type="button"
+            role="tab"
+            aria-selected={isSel}
+            className={`browser-card-tab ${isSel ? 'active' : ''}`}
+            title={item.pageUrl || item.title || item.host}
+            onClick={() => setSelectedKey(item.key)}
+          >
+            {pillLabel}{item.visitCount > 1 ? ` (${item.visitCount})` : ''}
+          </button>
+        })}
+      </div>}
+      <div
+        className={`browser-card-thumb ${expanded ? 'expanded' : ''}`}
+        onClick={openTarget}
+        title={onOpenBrowserPreview ? '点击大屏打开云端浏览器' : '点击切换大图'}
+      >
+        {displaySrc
+          ? <img src={displaySrc} alt={heading} loading="lazy" />
+          : <div className="browser-card-skeleton">{failed ? '预览图不可用' : (active ? '正在加载实时画面…' : '加载页面预览…')}</div>}
       </div>
+      <button
+        type="button"
+        className="browser-card-btn"
+        onClick={openTarget}
+      >
+        {onOpenBrowserPreview ? '大屏查看' : (expanded ? '收起大图' : '查看完整截图')}
+      </button>
     </div>
-    {expanded && plan.cards.length > 0 && <div className="browser-card-grid">
-      {plan.cards.map(card => (
-        <BrowserPreviewCard
-          key={card.key}
-          card={card}
-          active={false}
-          getArtifact={getArtifact}
-          onOpenBrowserPreview={onOpenBrowserPreview}
-        />
-      ))}
-    </div>}
   </div>
 }
 
@@ -407,7 +437,6 @@ const Turn = memo(function Turn({ job, activities, steers, browserPlan, post, ge
   forceShowBrowserCard?: boolean
 }) {
   const [busy, setBusy] = useState(false)
-  const [showAllActiveCards, setShowAllActiveCards] = useState(false)
   const cancelKeyRef = useRef<string | null>(null)
   const active = isJobActive(job.status)
   const cancel = async () => {
@@ -415,58 +444,6 @@ const Turn = memo(function Turn({ job, activities, steers, browserPlan, post, ge
     cancelKeyRef.current ??= requestId()
     await post('/jobs/' + job.id + '/cancel', {}, cancelKeyRef.current)
     setBusy(false)
-  }
-
-  // Build active live cards only while the turn is running/waiting; completed turns use CollapsedBrowserSummary below reply.
-  let activeCards: AggregatedBrowserCard[] = []
-  if (browserPlan.mode === 'active') {
-    activeCards = [...browserPlan.cards]
-    if (forceShowBrowserCard) {
-      if (liveBrowserFrame && liveBrowserFrame.url && liveBrowserFrame.url !== 'about:blank') {
-        const liveTabId = liveBrowserFrame.tabId ?? null
-        const alreadyTracked = activeCards.some(c =>
-          (liveTabId && c.tabId === liveTabId)
-          || (!c.tabId && activeCards.length === 1),
-        )
-        if (!alreadyTracked) {
-          activeCards.push({
-            key: `live:${liveTabId || job.id}`,
-            tabId: liveTabId,
-            pageUrl: liveBrowserFrame.url,
-            host: extractHost(liveBrowserFrame.url),
-            title: liveBrowserFrame.title || null,
-            artifact: null,
-            visitCount: 1,
-          })
-        }
-      } else if (activeCards.length === 0) {
-        activeCards.push({
-          key: `live-init:${job.id}`,
-          tabId: null,
-          pageUrl: null,
-          host: '',
-          title: null,
-          artifact: null,
-          visitCount: 1,
-        })
-      }
-    }
-  }
-
-  // Keep live view clean: prioritize the active/latest cards (max 2 by default) so multi-page research never floods the chat.
-  let visibleActiveCards = activeCards
-  let hiddenActiveCount = 0
-  if (activeCards.length > MAX_ACTIVE_LIVE_CARDS && !showAllActiveCards) {
-    const liveTabId = liveBrowserFrame?.tabId ?? null
-    const prioritized: AggregatedBrowserCard[] = []
-    const liveCard = liveTabId ? activeCards.find(c => c.tabId === liveTabId) : null
-    if (liveCard) prioritized.push(liveCard)
-    for (let i = activeCards.length - 1; i >= 0 && prioritized.length < MAX_ACTIVE_LIVE_CARDS; i--) {
-      const candidate = activeCards[i]!
-      if (!prioritized.includes(candidate)) prioritized.push(candidate)
-    }
-    visibleActiveCards = prioritized
-    hiddenActiveCount = activeCards.length - visibleActiveCards.length
   }
 
   const statusText = job.status === 'running'
@@ -491,43 +468,22 @@ const Turn = memo(function Turn({ job, activities, steers, browserPlan, post, ge
       <span className={job.status}>{statusText}</span>
       {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
     </div>
-    {visibleActiveCards.length > 0 && <div className="browser-active-section">
-      <div className="browser-card-grid">
-        {visibleActiveCards.map(card => (
-          <BrowserPreviewCard
-            key={card.key}
-            card={card}
-            active={active}
-            liveFrame={liveBrowserFrame}
-            isLiveStreaming={isLiveStreaming}
-            getArtifact={getArtifact}
-            onOpenBrowserPreview={onOpenBrowserPreview}
-          />
-        ))}
-      </div>
-      {(hiddenActiveCount > 0 || (showAllActiveCards && activeCards.length > MAX_ACTIVE_LIVE_CARDS)) && (
-        <button
-          type="button"
-          className="browser-overflow-btn"
-          onClick={() => setShowAllActiveCards(v => !v)}
-        >
-          {showAllActiveCards
-            ? <><ChevronUp size={13} />收起其余标签页</>
-            : <><ChevronDown size={13} />还有 {hiddenActiveCount} 个浏览中的页面</>}
-        </button>
-      )}
-    </div>}
-    {job.output && <Reply text={job.output} />}
-    {(job.deliverables?.length ?? 0) > 0 && <div className="deliverable-list">
-      {job.deliverables!.map(d => <DeliverableCard key={d.id} item={d} getArtifact={getArtifact} />)}
-    </div>}
-    {browserPlan.mode === 'collapsed' && (
-      <CollapsedBrowserSummary
+    {browserPlan.mode === 'card' && (
+      <AggregatedBrowserCardView
+        jobId={job.id}
         plan={browserPlan}
+        active={active}
+        liveFrame={liveBrowserFrame}
+        isLiveStreaming={isLiveStreaming}
+        forceShowBrowserCard={forceShowBrowserCard}
         getArtifact={getArtifact}
         onOpenBrowserPreview={onOpenBrowserPreview}
       />
     )}
+    {job.output && <Reply text={job.output} />}
+    {(job.deliverables?.length ?? 0) > 0 && <div className="deliverable-list">
+      {job.deliverables!.map(d => <DeliverableCard key={d.id} item={d} getArtifact={getArtifact} />)}
+    </div>}
     {job.approvals.map(item =>
       <Permission key={item.id} item={item} waiting={job.status === 'waiting'} post={post} getArtifact={getArtifact} />,
     )}

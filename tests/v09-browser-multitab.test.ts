@@ -11,7 +11,7 @@ import { configuration } from '../packages/server/config.ts'
 import { openDatabase, SCHEMA_VERSION } from '../packages/server/db.ts'
 import { createWorkspaceTools } from '../packages/server/executors/workspace-tools.ts'
 import type { Job } from '../packages/shared/protocol.ts'
-import { computeTimelineBrowserPlan, formatBrowserSummaryLabel } from '../packages/web/browser-cards.ts'
+import { computeTimelineBrowserPlan, formatBrowserCardBadge } from '../packages/web/browser-cards.ts'
 
 function encodeWsText(text: string): Buffer {
   const payload = Buffer.from(text, 'utf8')
@@ -532,7 +532,7 @@ test('Anti-tab-explosion: newTab=true reuses exact URL, caps same-origin tabs at
   }
 })
 
-test('Timeline browser aggregation: merges nearby turns, deduplicates by hostname, and collapses completed turns', () => {
+test('Timeline browser aggregation: merges consecutive/nearby historical turns into ONE card with newest site first', () => {
   const base = 1_700_000_000_000
   const makeJob = (id: string, seq: number, status: Job['status'], offsetMin: number, media: NonNullable<Job['mediaArtifacts']>): Job => ({
     seq,
@@ -555,13 +555,13 @@ test('Timeline browser aggregation: merges nearby turns, deduplicates by hostnam
     { id: 'a3', mimeType: 'image/jpeg', createdAt: base + 3000, tabId: 't3', pageUrl: 'https://search.example.com/q=2', title: '搜索2' },
     { id: 'a4', mimeType: 'image/jpeg', createdAt: base + 4000, tabId: 't4', pageUrl: 'https://www.docs.example.com/s?wd=x', title: '资料库' },
   ])
-  // Turn 2 (t=5m, nearby!): visits social.example.com -> merges with Turn 1; Turn 1 is superseded!
-  const j2 = makeJob('j2', 2, 'completed', 5, [
-    { id: 'a5', mimeType: 'image/jpeg', createdAt: base + 310_000, tabId: 't5', pageUrl: 'https://social.example.com/u/1', title: '个人主页' },
+  // Turn 2 (t=55m, consecutive scheduled run within 2h): visits social.example.com -> merges with Turn 1!
+  const j2 = makeJob('j2', 2, 'completed', 55, [
+    { id: 'a5', mimeType: 'image/jpeg', createdAt: base + 3_310_000, tabId: 't5', pageUrl: 'https://social.example.com/u/1', title: '个人主页' },
   ])
-  // Turn 3 (t=65m, >30m gap -> new independent cluster)
-  const j3 = makeJob('j3', 3, 'running', 65, [
-    { id: 'a6', mimeType: 'image/jpeg', createdAt: base + 3_900_000, tabId: 't6', pageUrl: 'https://news.example/1', title: '新闻' },
+  // Turn 3 (t=240m, >2h gap -> new independent cluster)
+  const j3 = makeJob('j3', 3, 'running', 240, [
+    { id: 'a6', mimeType: 'image/jpeg', createdAt: base + 14_400_000, tabId: 't6', pageUrl: 'https://news.example/1', title: '新闻' },
   ])
 
   const plans = computeTimelineBrowserPlan([j1, j2, j3], 'j3')
@@ -569,18 +569,16 @@ test('Timeline browser aggregation: merges nearby turns, deduplicates by hostnam
   assert.equal(plans.get('j1')?.cards.length, 0)
 
   const p2 = plans.get('j2')!
-  assert.equal(p2.mode, 'collapsed')
+  assert.equal(p2.mode, 'card')
   assert.equal(p2.mergedTurns, 2)
-  assert.equal(p2.cards.length, 3, 'search.example.com (3 visits), docs.example.com (1), social.example.com (1) -> 3 host cards')
-  assert.equal(p2.cards[0]?.host, 'search.example.com')
-  assert.equal(p2.cards[0]?.visitCount, 3)
-  assert.equal(p2.cards[2]?.host, 'social.example.com', 'most-recently-visited host must sit at the tail')
-  assert.match(formatBrowserSummaryLabel(p2), /近 2 轮共用浏览器/)
-  assert.match(formatBrowserSummaryLabel(p2), /个人主页/)
-  assert.match(formatBrowserSummaryLabel(p2), /3 个站点/)
+  assert.equal(p2.cards.length, 3, 'search.example.com (3 visits), docs.example.com (1), social.example.com (1) -> 3 host tabs inside ONE card')
+  assert.equal(p2.cards[0]?.host, 'social.example.com', 'newest-visited host must be first/default tab in the single card')
+  assert.equal(p2.cards[2]?.host, 'search.example.com')
+  assert.equal(p2.cards[2]?.visitCount, 3)
+  assert.equal(formatBrowserCardBadge(p2), '合并 2 轮 · 3 个站点')
 
   const p3 = plans.get('j3')!
-  assert.equal(p3.mode, 'active')
+  assert.equal(p3.mode, 'card')
   assert.equal(p3.cards.length, 1)
 })
 
