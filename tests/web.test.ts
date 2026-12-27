@@ -210,8 +210,12 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
   get('.drawer-toggle').click()
   await t.waitFor(() => assert.match(get('.audit-list')?.textContent ?? '', /已允许一次 · 计划\.md/))
 
-  // Navigate to dedicated Settings page via top status pill, verify device management, pairing code, and logout.
-  get('.connection').click()
+  // Online header keeps minimal chrome: no redundant browser chip or online status pill.
+  assert.equal(get('.stage-chip'), null)
+  assert.equal(get('.connection'), null)
+
+  // Navigate to dedicated Settings page via left rail Settings button, verify device management, pairing code, and logout.
+  get('.rail [aria-label="设置"]').click()
   await t.waitFor(() => assert.ok(get('.settings-nav')))
   await t.waitFor(() => assert.ok(get('.device-list li')))
   get('.dialog-subtitle .mini').click()

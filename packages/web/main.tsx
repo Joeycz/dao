@@ -713,7 +713,7 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
                       <option key={p.id} value={p.id}>{p.name}</option>
                     ))}
                   </select>
-                ) : (state.executionMode === 'confirm-writes' ? '每步执行前先确认' : '准备就绪')}
+                ) : (state.executionMode === 'confirm-writes' ? '每步执行前先确认' : null)}
             </span>
           </div>
           <div className="toolbar-actions">
@@ -967,24 +967,16 @@ function App() {
             <strong>{editingModel ? 'AI 服务设置' : VIEW_TITLES[activeView]}</strong>
           </div>
           <div className="stage-actions">
-            {state.browserConfigured && (
+            {offline && (
               <button
                 type="button"
-                className="stage-chip"
-                onClick={() => toggleDrawerTab('browser')}
-                title="展开/收起云端浏览器"
+                className="connection"
+                onClick={() => navigate('settings')}
+                title="连接暂时中断，点击查看设置"
               >
-                <Globe size={15} /><span>浏览器</span>
+                <WifiOff size={15} />正在重连
               </button>
             )}
-            <button
-              type="button"
-              className="connection"
-              onClick={() => navigate('settings')}
-              title="打开设置与设备管理"
-            >
-              {offline ? <><WifiOff size={15} />正在重连</> : <><ShieldCheck size={16} />已连接</>}
-            </button>
             <button
               type="button"
               className={`drawer-toggle ${drawerOpen ? 'active' : ''}`}
