@@ -264,6 +264,25 @@ test('Consumer UX (Web): hides completed thinking, translates schedules/memory/n
   })
   getAll('.choices .primary').at(-1)!.click()
 
+  // Scheduled job: must render compact .schedule-trigger-pill with task name only, hiding internal prompt body!
+  const scheduledJob = {
+    seq: 99,
+    id: 'job-sched-ui',
+    prompt: '[定时任务 · 每日行业简报 09:00]\n硬性规则：读取 /workspace/notes.md 并调用 memory_save 写入关键事实。',
+    status: 'completed',
+    output: '今天的行业简报已经整理好了。',
+    error: null,
+    executor: 'pi',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    approvals: [],
+  }
+  events!.dispatchEvent(new window.MessageEvent('job.created', { data: JSON.stringify(scheduledJob) }))
+  await t.waitFor(() => assert.match(get('.schedule-trigger-pill')?.textContent ?? '', /定时执行 · 每日行业简报 09:00/))
+  const schedArticle = window.document.querySelector('article[data-job-id="job-sched-ui"]')!
+  assert.equal(schedArticle.querySelector('.question'), null)
+  assert.doesNotMatch(schedArticle.textContent ?? '', /硬性规则|\/workspace\/notes\.md|memory_save/)
+
   // Long-term memory view: hides internal slug and shows plain Chinese categories
   navButtons.find(b => (b.getAttribute('title') || '').includes('长期记忆'))!.click()
   await t.waitFor(() => assert.match(get('.workspace-page')?.textContent ?? '', /配图风格偏好/))

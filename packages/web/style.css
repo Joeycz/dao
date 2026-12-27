@@ -782,6 +782,22 @@ textarea { display: block; resize: none; padding: 0; line-height: 1.6; max-heigh
 article { padding: 12px 0 30px; overflow-wrap: anywhere; line-height: 1.8 }
 time { display: block; font-size: 12px; color: var(--muted); text-align: center; margin-bottom: 16px }
 .question { width: fit-content; max-width: 88%; margin-left: auto; background: var(--tint); border-radius: 18px 18px 3px 18px; padding: 10px 16px; white-space: pre-wrap }
+.schedule-trigger-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 90%;
+  margin: -6px auto 2px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.schedule-trigger-pill svg { color: var(--accent); flex: none }
 .steer-list { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-top: 6px }
 .steer-note { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--accent); background: var(--surface); border: 1px dashed var(--accent); border-radius: 10px; padding: 3px 10px; max-width: 85% }
 .turn-head { display: flex; gap: 8px; align-items: center; margin: 22px 0 8px; font-size: 13px; color: var(--muted) }

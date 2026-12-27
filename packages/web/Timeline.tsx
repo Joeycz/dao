@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowDown, Check, CircleStop, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, ShieldQuestion, X,
+  ArrowDown, Check, CircleStop, Clock, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, ShieldQuestion, X,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -344,6 +344,13 @@ const time = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 })
 
+function parseScheduledPrompt(prompt: string): { name: string } | null {
+  const match = prompt.match(/^\s*\[定时任务\s*·\s*([^\]]+)\](?:\r?\n[\s\S]*)?$/)
+  if (!match) return null
+  const name = match[1]!.trim()
+  return name ? { name } : null
+}
+
 function runningStatusText(activities: ToolActivity[]): string {
   const latest = activities.findLast(a => a.status === 'running') ?? activities.at(-1)
   if (!latest) return '正在思考'
@@ -452,9 +459,16 @@ const Turn = memo(function Turn({ job, activities, steers, browserPlan, post, ge
       ? waitingReasonLabels[job.waitingReason]
       : statusLabels[job.status]
 
+  const scheduled = parseScheduledPrompt(job.prompt)
+
   return <article data-job-id={job.id}>
     <time dateTime={new Date(job.createdAt).toISOString()}>{time.format(job.createdAt)}</time>
-    <div className="question">{job.prompt}</div>
+    {scheduled
+      ? <div className="schedule-trigger-pill" aria-label={`定时任务：${scheduled.name}`}>
+          <Clock size={13} aria-hidden="true" />
+          <span>定时执行 · {scheduled.name}</span>
+        </div>
+      : <div className="question">{job.prompt}</div>}
     {steers.length > 0 && <div className="steer-list" aria-label="实时插话纠偏">
       {steers.map((s, idx) => (
         <div key={idx} className="steer-note"><CornerDownRight size={13} /><span>插话：{s.note}</span></div>
