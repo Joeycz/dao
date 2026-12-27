@@ -358,17 +358,21 @@ export function useServer() {
           const target = current.jobs[index]!
           if (artifact.kind === 'deliverable') {
             const existing = target.deliverables ?? []
-            if (existing.some(a => a.id === artifact.id)) return current
+            const next = existing.some(a => a.id === artifact.id)
+              ? existing.map(a => (a.id === artifact.id ? artifact : a))
+              : [...existing, artifact]
             return {
               ...current,
-              jobs: current.jobs.with(index, { ...target, deliverables: [...existing, artifact] }),
+              jobs: current.jobs.with(index, { ...target, deliverables: next }),
             }
           }
           const existing = target.mediaArtifacts ?? []
-          if (existing.some(a => a.id === artifact.id)) return current
+          const next = existing.some(a => a.id === artifact.id)
+            ? existing.map(a => (a.id === artifact.id ? artifact : a))
+            : [...existing, artifact]
           return {
             ...current,
-            jobs: current.jobs.with(index, { ...target, mediaArtifacts: [...existing, artifact] }),
+            jobs: current.jobs.with(index, { ...target, mediaArtifacts: next }),
           }
         })
       })

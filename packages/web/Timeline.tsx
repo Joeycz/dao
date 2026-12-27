@@ -1,10 +1,19 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowDown, Check, CircleStop, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, ShieldQuestion, X,
+  ArrowDown, Check, ChevronDown, ChevronUp, CircleStop, Code2, CornerDownRight, Download, ExternalLink, Eye, FileText, Globe, History, ShieldQuestion, X,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { Approval, Job, JobMediaArtifact, ToolActivity } from '../shared/protocol.ts'
+import {
+  computeTimelineBrowserPlan,
+  extractHost,
+  formatBrowserSummaryLabel,
+  isJobActive,
+  MAX_ACTIVE_LIVE_CARDS,
+  type AggregatedBrowserCard,
+  type TurnBrowserPlan,
+} from './browser-cards.ts'
 import type { LiveBrowserFrame } from './BrowserModals.tsx'
 import { requestId, type GetArtifact, type Post, type SteerNote } from './client.ts'
 import { InkOrb, InkStaticMark } from './InkOrb.tsx'
@@ -86,25 +95,8 @@ export type OpenBrowserTarget = {
   url?: string | null
 }
 
-function extractHost(url?: string | null): string {
-  if (!url || !/^https?:\/\//i.test(url)) return ''
-  try {
-    return new URL(url).hostname.replace(/^www\./, '')
-  } catch {
-    return ''
-  }
-}
-
-interface BrowserCardItem {
-  key: string
-  tabId: string | null
-  pageUrl: string | null
-  title: string | null
-  artifact: JobMediaArtifact | null
-}
-
 function BrowserPreviewCard({ card, active, liveFrame, isLiveStreaming, getArtifact, onOpenBrowserPreview }: {
-  card: BrowserCardItem
+  card: AggregatedBrowserCard
   active: boolean
   liveFrame?: LiveBrowserFrame | null
   isLiveStreaming?: boolean
@@ -129,7 +121,7 @@ function BrowserPreviewCard({ card, active, liveFrame, isLiveStreaming, getArtif
       }
     })
     return () => { cancelled = true }
-  }, [artifact?.id, getArtifact])
+  }, [artifact?.id, artifact?.createdAt, getArtifact])
 
   // Historical completed turns ALWAYS keep their own saved screenshot and NEVER get overwritten by a later live frame or about:blank.
   const liveMatchesTab = active
@@ -145,9 +137,10 @@ function BrowserPreviewCard({ card, active, liveFrame, isLiveStreaming, getArtif
     : (card.title || artifact?.title || artifact?.label || '')
   const host = extractHost(displayUrl)
   const heading = displayTitle || host || '远程浏览器'
+  const pagesBadge = !active && card.visitCount > 1 ? ` · ${card.visitCount} 页` : ''
   const subtitle = useLive
     ? (host ? `实时同步 · ${host}` : '实时同步')
-    : (host || (active ? '正在加载页面…' : '页面预览'))
+    : (host ? `${host}${pagesBadge}` : (active ? '正在加载页面…' : '页面预览'))
 
   const openTarget = () => {
     if (onOpenBrowserPreview) {
@@ -181,6 +174,52 @@ function BrowserPreviewCard({ card, active, liveFrame, isLiveStreaming, getArtif
     >
       {onOpenBrowserPreview ? '大屏查看' : (expanded ? '收起大图' : '查看完整截图')}
     </button>
+  </div>
+}
+
+function CollapsedBrowserSummary({ plan, getArtifact, onOpenBrowserPreview }: {
+  plan: TurnBrowserPlan
+  getArtifact: GetArtifact
+  onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const latest = plan.cards[plan.cards.length - 1]
+  const summaryText = formatBrowserSummaryLabel(plan)
+  const hasRealPage = plan.cards.some(c => Boolean(c.pageUrl || c.tabId))
+
+  return <div className="browser-summary-wrap">
+    <div className="browser-summary-bar">
+      <span className="browser-summary-icon" aria-hidden="true"><Globe size={14} /></span>
+      <span className="browser-summary-text" title={summaryText}>{summaryText}</span>
+      <div className="browser-summary-actions">
+        {plan.cards.length > 0 && <button
+          type="button"
+          className="browser-summary-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(v => !v)}
+        >
+          {expanded ? <><ChevronUp size={13} />收起预览</> : <><ChevronDown size={13} />查看预览</>}
+        </button>}
+        {onOpenBrowserPreview && hasRealPage && <button
+          type="button"
+          className="browser-summary-open"
+          onClick={() => onOpenBrowserPreview({ tabId: latest?.tabId ?? null, url: latest?.pageUrl ?? null })}
+        >
+          <ExternalLink size={12} />打开浏览器
+        </button>}
+      </div>
+    </div>
+    {expanded && plan.cards.length > 0 && <div className="browser-card-grid">
+      {plan.cards.map(card => (
+        <BrowserPreviewCard
+          key={card.key}
+          card={card}
+          active={false}
+          getArtifact={getArtifact}
+          onOpenBrowserPreview={onOpenBrowserPreview}
+        />
+      ))}
+    </div>}
   </div>
 }
 
@@ -356,10 +395,11 @@ function DeliverableCard({ item, getArtifact }: { item: JobMediaArtifact; getArt
   </div>
 }
 
-const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard }: {
+const Turn = memo(function Turn({ job, activities, steers, browserPlan, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard }: {
   job: Job
   activities: ToolActivity[]
   steers: SteerNote[]
+  browserPlan: TurnBrowserPlan
   post: Post
   getArtifact: GetArtifact
   onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
@@ -368,56 +408,66 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
   forceShowBrowserCard?: boolean
 }) {
   const [busy, setBusy] = useState(false)
+  const [showAllActiveCards, setShowAllActiveCards] = useState(false)
   const cancelKeyRef = useRef<string | null>(null)
-  const active = ['queued', 'running', 'waiting'].includes(job.status)
+  const active = isJobActive(job.status)
   const cancel = async () => {
     setBusy(true)
     cancelKeyRef.current ??= requestId()
     await post('/jobs/' + job.id + '/cancel', {}, cancelKeyRef.current)
     setBusy(false)
   }
-  const approvalArtifactIds = new Set(job.approvals.map(a => a.artifactId).filter(Boolean))
-  const previewArtifacts = (job.mediaArtifacts ?? []).filter(a => !approvalArtifactIds.has(a.id))
 
-  // Deduplicate browser cards per tab (preserving first-seen chronological order, displaying latest screenshot per tab).
-  const cardMap = new Map<string, BrowserCardItem>()
-  for (const a of previewArtifacts) {
-    const key = a.tabId ? `tab:${a.tabId}` : (a.pageUrl ? `url:${a.pageUrl}` : 'legacy')
-    const prev = cardMap.get(key)
-    cardMap.set(key, {
-      key,
-      tabId: a.tabId ?? prev?.tabId ?? null,
-      pageUrl: a.pageUrl ?? prev?.pageUrl ?? null,
-      title: a.title || prev?.title || a.label || null,
-      artifact: a,
-    })
-  }
-  const browserCards = Array.from(cardMap.values())
-  if (active && forceShowBrowserCard) {
-    if (liveBrowserFrame && liveBrowserFrame.url && liveBrowserFrame.url !== 'about:blank') {
-      const liveTabId = liveBrowserFrame.tabId ?? null
-      const alreadyTracked = browserCards.some(c =>
-        (liveTabId && c.tabId === liveTabId)
-        || (!c.tabId && browserCards.length === 1),
-      )
-      if (!alreadyTracked) {
-        browserCards.push({
-          key: `live:${liveTabId || job.id}`,
-          tabId: liveTabId,
-          pageUrl: liveBrowserFrame.url,
-          title: liveBrowserFrame.title || null,
+  // Build active live cards only while the turn is running/waiting; completed turns use CollapsedBrowserSummary below reply.
+  let activeCards: AggregatedBrowserCard[] = []
+  if (browserPlan.mode === 'active') {
+    activeCards = [...browserPlan.cards]
+    if (forceShowBrowserCard) {
+      if (liveBrowserFrame && liveBrowserFrame.url && liveBrowserFrame.url !== 'about:blank') {
+        const liveTabId = liveBrowserFrame.tabId ?? null
+        const alreadyTracked = activeCards.some(c =>
+          (liveTabId && c.tabId === liveTabId)
+          || (!c.tabId && activeCards.length === 1),
+        )
+        if (!alreadyTracked) {
+          activeCards.push({
+            key: `live:${liveTabId || job.id}`,
+            tabId: liveTabId,
+            pageUrl: liveBrowserFrame.url,
+            host: extractHost(liveBrowserFrame.url),
+            title: liveBrowserFrame.title || null,
+            artifact: null,
+            visitCount: 1,
+          })
+        }
+      } else if (activeCards.length === 0) {
+        activeCards.push({
+          key: `live-init:${job.id}`,
+          tabId: null,
+          pageUrl: null,
+          host: '',
+          title: null,
           artifact: null,
+          visitCount: 1,
         })
       }
-    } else if (browserCards.length === 0) {
-      browserCards.push({
-        key: `live-init:${job.id}`,
-        tabId: null,
-        pageUrl: null,
-        title: null,
-        artifact: null,
-      })
     }
+  }
+
+  // Keep live view clean: prioritize the active/latest cards (max 2 by default) so multi-page research never floods the chat.
+  let visibleActiveCards = activeCards
+  let hiddenActiveCount = 0
+  if (activeCards.length > MAX_ACTIVE_LIVE_CARDS && !showAllActiveCards) {
+    const liveTabId = liveBrowserFrame?.tabId ?? null
+    const prioritized: AggregatedBrowserCard[] = []
+    const liveCard = liveTabId ? activeCards.find(c => c.tabId === liveTabId) : null
+    if (liveCard) prioritized.push(liveCard)
+    for (let i = activeCards.length - 1; i >= 0 && prioritized.length < MAX_ACTIVE_LIVE_CARDS; i--) {
+      const candidate = activeCards[i]!
+      if (!prioritized.includes(candidate)) prioritized.push(candidate)
+    }
+    visibleActiveCards = prioritized
+    hiddenActiveCount = activeCards.length - visibleActiveCards.length
   }
 
   const statusText = job.status === 'running'
@@ -442,29 +492,51 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
       <span className={job.status}>{statusText}</span>
       {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
     </div>
-    {browserCards.length > 0 && <div className="browser-card-grid">
-      {browserCards.map(card => (
-        <BrowserPreviewCard
-          key={card.key}
-          card={card}
-          active={active}
-          liveFrame={liveBrowserFrame}
-          isLiveStreaming={isLiveStreaming}
-          getArtifact={getArtifact}
-          onOpenBrowserPreview={onOpenBrowserPreview}
-        />
-      ))}
+    {visibleActiveCards.length > 0 && <div className="browser-active-section">
+      <div className="browser-card-grid">
+        {visibleActiveCards.map(card => (
+          <BrowserPreviewCard
+            key={card.key}
+            card={card}
+            active={active}
+            liveFrame={liveBrowserFrame}
+            isLiveStreaming={isLiveStreaming}
+            getArtifact={getArtifact}
+            onOpenBrowserPreview={onOpenBrowserPreview}
+          />
+        ))}
+      </div>
+      {(hiddenActiveCount > 0 || (showAllActiveCards && activeCards.length > MAX_ACTIVE_LIVE_CARDS)) && (
+        <button
+          type="button"
+          className="browser-overflow-btn"
+          onClick={() => setShowAllActiveCards(v => !v)}
+        >
+          {showAllActiveCards
+            ? <><ChevronUp size={13} />收起其余标签页</>
+            : <><ChevronDown size={13} />还有 {hiddenActiveCount} 个浏览中的页面</>}
+        </button>
+      )}
     </div>}
     {job.output && <Reply text={job.output} />}
     {(job.deliverables?.length ?? 0) > 0 && <div className="deliverable-list">
       {job.deliverables!.map(d => <DeliverableCard key={d.id} item={d} getArtifact={getArtifact} />)}
     </div>}
+    {browserPlan.mode === 'collapsed' && (
+      <CollapsedBrowserSummary
+        plan={browserPlan}
+        getArtifact={getArtifact}
+        onOpenBrowserPreview={onOpenBrowserPreview}
+      />
+    )}
     {job.approvals.map(item =>
       <Permission key={item.id} item={item} waiting={job.status === 'waiting'} post={post} getArtifact={getArtifact} />,
     )}
     {job.error && <p role="alert">{job.error}</p>}
   </article>
 })
+
+const EMPTY_BROWSER_PLAN: TurnBrowserPlan = { mode: 'none', cards: [], totalVisits: 0, mergedTurns: 0 }
 
 export function Timeline({ jobs, activities, steers, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId }: {
   jobs: Job[]
@@ -482,6 +554,10 @@ export function Timeline({ jobs, activities, steers, hasMore, loadingMore, loadM
 }) {
   const scroll = useRef<HTMLDivElement>(null)
   const [paused, setPaused] = useState(false)
+  const browserPlans = useMemo(
+    () => computeTimelineBrowserPlan(jobs, activeBrowserJobId),
+    [jobs, activeBrowserJobId],
+  )
   useLayoutEffect(() => {
     const el = scroll.current!
     if (!paused) el.scrollTop = el.scrollHeight
@@ -503,6 +579,7 @@ export function Timeline({ jobs, activities, steers, hasMore, loadingMore, loadM
             job={job}
             activities={activities[job.id] ?? []}
             steers={steers[job.id] ?? []}
+            browserPlan={browserPlans.get(job.id) ?? EMPTY_BROWSER_PLAN}
             post={post}
             getArtifact={getArtifact}
             onOpenBrowserPreview={onOpenBrowserPreview}

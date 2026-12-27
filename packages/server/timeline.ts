@@ -172,6 +172,11 @@ export function createTimeline(options: {
     INSERT INTO artifacts (id, job_id, mime_type, byte_size, sha256, content, filename, title, kind, meta_json, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
+  const updateArtifactById = db.prepare(`
+    UPDATE artifacts
+    SET mime_type = ?, byte_size = ?, sha256 = ?, content = ?, filename = ?, title = ?, meta_json = ?, created_at = ?
+    WHERE id = ?
+  `)
   const insertApproval = db.prepare(`
     INSERT INTO approvals (id, job_id, kind, title, target, summary, action_hash, artifact_id, decision, created_at, decided_at, expires_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)
@@ -210,7 +215,6 @@ export function createTimeline(options: {
     mimeType = 'text/plain; charset=utf-8',
     meta: { filename?: string; title?: string; kind?: ArtifactKind; tabId?: string | null; pageUrl?: string | null } = {},
   ): string {
-    const artifactId = randomUUID()
     const sha = createHash('sha256').update(content, 'utf8').digest('hex')
     const bytes = Buffer.byteLength(content, 'utf8')
     const now = Date.now()
@@ -218,7 +222,23 @@ export function createTimeline(options: {
     const tabId = meta.tabId?.trim() || null
     const pageUrl = meta.pageUrl?.trim() || null
     const metaJson = tabId || pageUrl ? JSON.stringify({ ...(tabId ? { tabId } : {}), ...(pageUrl ? { pageUrl } : {}) }) : null
-    insertArtifact.run(artifactId, jobId, mimeType, bytes, sha, content, meta.filename ?? null, meta.title ?? null, kind, metaJson, now)
+
+    // Upsert browser preview screenshots in place per (jobId, tabId) so repeated navigations
+    // on the same tab overwrite the stale preview instead of bloating SQLite with dozens of images.
+    let artifactId: string | null = null
+    if (kind === 'media' && tabId) {
+      const existingRows = selectImageArtifactsByJob.all(jobId) as Array<{ id: string; meta_json: string | null }>
+      const match = existingRows.find(r => parseArtifactMeta(r.meta_json).tabId === tabId)
+      if (match) {
+        artifactId = match.id
+        updateArtifactById.run(mimeType, bytes, sha, content, meta.filename ?? null, meta.title ?? null, metaJson, now, artifactId)
+      }
+    }
+    if (!artifactId) {
+      artifactId = randomUUID()
+      insertArtifact.run(artifactId, jobId, mimeType, bytes, sha, content, meta.filename ?? null, meta.title ?? null, kind, metaJson, now)
+    }
+
     if (mimeType.startsWith('image/') || kind === 'deliverable') {
       emit({
         type: 'job.artifact',

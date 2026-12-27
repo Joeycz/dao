@@ -1037,9 +1037,10 @@ export function createCdpBrowserManager(options: {
     } else if (isBlankUrl(url) && !openOpts.newTab) {
       targetTab = await resolveTab()
       reused = true
-    } else if (!openOpts.newTab) {
+    } else {
       const allTabs = Array.from(tabPool.values())
-      // 1. Exact URL match (same origin + path + query, ignoring #hash): reuse idle tab directly.
+      // 1. Exact URL match (same origin + path + query, ignoring #hash): ALWAYS reuse idle tab directly,
+      // even if the model redundantly passed newTab=true for the exact same page.
       if (wanted) {
         const exactMatches = allTabs
           .filter(t => normalizeUrlForMatch(t.url)?.exact === wanted.exact)
@@ -1052,18 +1053,25 @@ export function createCdpBrowserManager(options: {
           }
         }
       }
-      // 2. Same-origin idle tab: reuse without spawning redundant tabs for the same website.
+      // 2. Same-origin reuse:
+      //    - When newTab is not set: reuse any existing tab on the same origin.
+      //    - When newTab=true: still cap same-origin tabs at 2 so an agent doing sequential searches
+      //      cannot spam 5-15 duplicate tabs for the same website (genuine 2-tab comparison still works).
       if (!targetTab && wanted) {
         const originMatches = allTabs
           .filter(t => normalizeUrlForMatch(t.url)?.origin === wanted.origin)
           .sort((a, b) => (b.id === activeTabId ? 1 : 0) - (a.id === activeTabId ? 1 : 0) || b.lastActivityAt - a.lastActivityAt)
-        if (originMatches[0]) {
+        if (!openOpts.newTab && originMatches[0]) {
           targetTab = originMatches[0]
+          reused = true
+        } else if (openOpts.newTab && originMatches.length >= 2) {
+          const oldestSameOrigin = [...originMatches].sort((a, b) => a.lastActivityAt - b.lastActivityAt)
+          targetTab = oldestSameOrigin.find(t => t.id !== activeTabId) ?? oldestSameOrigin[0]!
           reused = true
         }
       }
       // 3. Idle about:blank tab: reuse blank tab before opening a new one.
-      if (!targetTab) {
+      if (!targetTab && !openOpts.newTab) {
         const blankMatches = allTabs
           .filter(t => isBlankUrl(t.url) && !openOpts.pinnedTabIds?.has(t.id))
           .sort((a, b) => (b.id === activeTabId ? 1 : 0) - (a.id === activeTabId ? 1 : 0) || b.lastActivityAt - a.lastActivityAt)
@@ -1628,7 +1636,10 @@ export function createCdpBrowserManager(options: {
     }
   }
 
-  async function screenshot(tabId?: string): Promise<{ base64Png: string; tabId: string; url: string; title: string }> {
+  async function screenshot(
+    tabId?: string,
+    opts?: { format?: 'png' | 'jpeg'; quality?: number },
+  ): Promise<{ base64: string; base64Png: string; mimeType: 'image/png' | 'image/jpeg'; tabId: string; url: string; title: string }> {
     const tab = await resolveTab(tabId)
     await connectTab(tab)
     // Background tabs in Chromium may throttle compositor frames; activate target briefly when capturing another tab.
@@ -1636,16 +1647,21 @@ export function createCdpBrowserManager(options: {
       await sendOnTab(tab, 'Target.activateTarget', { targetId: tab.id }).catch(() => {})
     }
     const meta = await getPageMeta(tab.id).catch(() => ({ tabId: tab.id, url: tab.url, title: tab.title }))
-    // Mask any blind-filled secret fields visually right before capturing PNG so secret pixels cannot leak.
+    // Mask any blind-filled secret fields visually right before capturing screenshot so secret pixels cannot leak.
     await sendOnTab(tab, 'Runtime.evaluate', {
       expression: '(() => { document.querySelectorAll("[data-dao-blind-filled], input[type=password]").forEach(el => { el.dataset.daoPrevFilter = el.style.filter || ""; el.style.filter = "blur(8px)"; }); })()',
       returnByValue: true,
     }).catch(() => {})
+    const format = opts?.format === 'jpeg' ? 'jpeg' : 'png'
+    const cdpParams: Record<string, unknown> = format === 'jpeg'
+      ? { format: 'jpeg', quality: Math.max(30, Math.min(95, opts?.quality ?? 60)) }
+      : { format: 'png' }
     try {
-      const res = await sendOnTab(tab, 'Page.captureScreenshot', { format: 'png' })
+      const res = await sendOnTab(tab, 'Page.captureScreenshot', cdpParams)
       const data = String(res.data || '')
       if (!data) throw new Error('页面截图失败')
-      return { base64Png: data, tabId: tab.id, url: meta.url || tab.url, title: meta.title || tab.title }
+      const mimeType: 'image/png' | 'image/jpeg' = format === 'jpeg' ? 'image/jpeg' : 'image/png'
+      return { base64: data, base64Png: data, mimeType, tabId: tab.id, url: meta.url || tab.url, title: meta.title || tab.title }
     } finally {
       await sendOnTab(tab, 'Runtime.evaluate', {
         expression: '(() => { document.querySelectorAll("[data-dao-blind-filled], input[type=password]").forEach(el => { el.style.filter = el.dataset.daoPrevFilter || ""; delete el.dataset.daoPrevFilter; }); })()',

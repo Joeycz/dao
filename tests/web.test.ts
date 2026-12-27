@@ -194,6 +194,10 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
 
   await t.waitFor(() => assert.equal(get('.reply strong')?.textContent, '已保存'))
   await t.waitFor(() => assert.equal(get('.reply .table-wrap table tbody td')?.textContent, '21:28'))
+  // Completed turns keep browser preview collapsed by default to avoid clutter; clicking toggle lazily loads it.
+  assert.equal(get('.browser-card-thumb'), null)
+  assert.ok(get('.browser-summary-toggle'))
+  get('.browser-summary-toggle').click()
   await t.waitFor(() => assert.ok(get('.browser-card-thumb img')?.getAttribute('src')?.startsWith('data:image/png')))
   assert.equal(window.document.querySelectorAll('article').length, 1)
   assert.equal(get('.reply img, .reply a'), null)

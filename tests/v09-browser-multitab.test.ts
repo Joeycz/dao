@@ -9,6 +9,8 @@ import { createApp } from '../packages/server/app.ts'
 import { createCdpBrowserManager } from '../packages/server/browser/cdp.ts'
 import { configuration } from '../packages/server/config.ts'
 import { openDatabase, SCHEMA_VERSION } from '../packages/server/db.ts'
+import type { Job } from '../packages/shared/protocol.ts'
+import { computeTimelineBrowserPlan, formatBrowserSummaryLabel } from '../packages/web/browser-cards.ts'
 
 function encodeWsText(text: string): Buffer {
   const payload = Buffer.from(text, 'utf8')
@@ -446,4 +448,135 @@ test('HTTP /api/browser/input tab controls, closed-tab URL reopen fallback, and 
     await mock.close()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('Anti-tab-explosion: newTab=true reuses exact URL, caps same-origin tabs at 2, supports JPEG preview, and upserts per-tab artifacts', async () => {
+  const mock = await startMultiTabMockCdp()
+  const browser = createCdpBrowserManager({ endpoint: mock.endpoint, maxTabs: 6, reuseNoReloadMs: 60_000 })
+  const dir = mkdtempSync(join(tmpdir(), 'dao-upsert-'))
+  const config = configuration({
+    DAO_HOME: dir,
+    DEEPSEEK_API_KEY: 'test-key-local',
+    DAO_MODEL: 'deepseek-chat',
+    DAO_EXECUTION_MODE: 'autonomous',
+    DAO_LOCAL_CALLERS: 'off',
+  })
+  const app = createApp(config, {
+    executor: {
+      id: 'stub',
+      displayName: 'Stub',
+      async run(_input, hooks) {
+        hooks.onSaveArtifact?.({
+          content: 'data:image/jpeg;base64,AAAA',
+          mimeType: 'image/jpeg',
+          title: 'First Page',
+          tabId: 'tab-same',
+          pageUrl: 'https://s.example.com/1',
+        })
+        hooks.onSaveArtifact?.({
+          content: 'data:image/jpeg;base64,BBBB',
+          mimeType: 'image/jpeg',
+          title: 'Second Page',
+          tabId: 'tab-same',
+          pageUrl: 'https://s.example.com/2',
+        })
+        hooks.onText('完成')
+      },
+    },
+  })
+  try {
+    const a1 = await browser.open('https://search.example/top')
+    const a1Dup = await browser.open('https://search.example/top', { newTab: true })
+    assert.equal(a1Dup.tabId, a1.tabId, 'exact URL must reuse existing tab even when newTab=true')
+    assert.equal(a1Dup.reused, true)
+    assert.equal(a1Dup.tabs.length, 1)
+
+    const a2 = await browser.open('https://search.example/q=1', { newTab: true })
+    assert.notEqual(a2.tabId, a1.tabId, 'second same-origin tab is allowed for comparison')
+    assert.equal(a2.tabs.length, 2)
+
+    const a3 = await browser.open('https://search.example/q=2', { newTab: true })
+    assert.equal(a3.reused, true, '3rd same-origin tab must reuse oldest same-origin tab instead of spamming')
+    assert.equal(a3.tabs.length, 2)
+
+    const jpeg = await browser.screenshot(a3.tabId, { format: 'jpeg', quality: 60 })
+    assert.equal(jpeg.mimeType, 'image/jpeg')
+    assert.ok(jpeg.base64.length > 0)
+
+    const pairRes = await app.inject({
+      method: 'POST',
+      url: '/api/pair',
+      headers: { host: config.origin.host, 'x-dao-client': '1', 'idempotency-key': randomUUID() },
+      payload: { token: app.dao.auth.bootstrapCode!, deviceName: 'Upsert Test', mode: 'bearer' },
+    })
+    const token = pairRes.json().accessToken as string
+    const authHeaders = { host: config.origin.host, authorization: `Bearer ${token}`, 'x-dao-client': '1' }
+    await app.inject({
+      method: 'POST',
+      url: '/api/jobs',
+      headers: { ...authHeaders, 'idempotency-key': randomUUID() },
+      payload: { prompt: '测试同 tab 预览覆盖' },
+    })
+    await new Promise(r => setTimeout(r, 80))
+    const jobsRes = await app.inject({ method: 'GET', url: '/api/jobs', headers: authHeaders })
+    const media = jobsRes.json().jobs[0].mediaArtifacts as Array<{ title?: string; pageUrl?: string }>
+    assert.equal(media.length, 1, 'repeated previews on same (jobId, tabId) must overwrite in place')
+    assert.equal(media[0]?.title, 'Second Page')
+    assert.equal(media[0]?.pageUrl, 'https://s.example.com/2')
+  } finally {
+    await app.close()
+    await browser.close()
+    await mock.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Timeline browser aggregation: merges nearby turns, deduplicates by hostname, and collapses completed turns', () => {
+  const base = 1_700_000_000_000
+  const makeJob = (id: string, seq: number, status: Job['status'], offsetMin: number, media: NonNullable<Job['mediaArtifacts']>): Job => ({
+    seq,
+    id,
+    prompt: `turn-${seq}`,
+    status,
+    output: 'done',
+    error: null,
+    executor: 'pi',
+    createdAt: base + offsetMin * 60_000,
+    updatedAt: base + (offsetMin + 1) * 60_000,
+    approvals: [],
+    mediaArtifacts: media,
+  })
+
+  // Turn 1 (t=0): visits 3 pages on search.example.com + 1 on docs.example.com
+  const j1 = makeJob('j1', 1, 'completed', 0, [
+    { id: 'a1', mimeType: 'image/jpeg', createdAt: base + 1000, tabId: 't1', pageUrl: 'https://search.example.com/top', title: '热榜' },
+    { id: 'a2', mimeType: 'image/jpeg', createdAt: base + 2000, tabId: 't2', pageUrl: 'https://search.example.com/q=1', title: '搜索1' },
+    { id: 'a3', mimeType: 'image/jpeg', createdAt: base + 3000, tabId: 't3', pageUrl: 'https://search.example.com/q=2', title: '搜索2' },
+    { id: 'a4', mimeType: 'image/jpeg', createdAt: base + 4000, tabId: 't4', pageUrl: 'https://www.docs.example.com/s?wd=x', title: '资料库' },
+  ])
+  // Turn 2 (t=5m, nearby!): visits social.example.com -> merges with Turn 1; Turn 1 is superseded!
+  const j2 = makeJob('j2', 2, 'completed', 5, [
+    { id: 'a5', mimeType: 'image/jpeg', createdAt: base + 310_000, tabId: 't5', pageUrl: 'https://social.example.com/u/1', title: '个人主页' },
+  ])
+  // Turn 3 (t=65m, >30m gap -> new independent cluster)
+  const j3 = makeJob('j3', 3, 'running', 65, [
+    { id: 'a6', mimeType: 'image/jpeg', createdAt: base + 3_900_000, tabId: 't6', pageUrl: 'https://news.example/1', title: '新闻' },
+  ])
+
+  const plans = computeTimelineBrowserPlan([j1, j2, j3], 'j3')
+  assert.equal(plans.get('j1')?.mode, 'superseded')
+  assert.equal(plans.get('j1')?.cards.length, 0)
+
+  const p2 = plans.get('j2')!
+  assert.equal(p2.mode, 'collapsed')
+  assert.equal(p2.mergedTurns, 2)
+  assert.equal(p2.cards.length, 3, 'search.example.com (3 visits), docs.example.com (1), social.example.com (1) -> 3 host cards')
+  assert.equal(p2.cards[0]?.host, 'search.example.com')
+  assert.equal(p2.cards[0]?.visitCount, 3)
+  assert.match(formatBrowserSummaryLabel(p2), /近 2 轮共用浏览器/)
+  assert.match(formatBrowserSummaryLabel(p2), /3 个站点/)
+
+  const p3 = plans.get('j3')!
+  assert.equal(p3.mode, 'active')
+  assert.equal(p3.cards.length, 1)
 })
