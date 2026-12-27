@@ -185,6 +185,34 @@ function canInvokeSetupIpc(senderUrl, onboardingFileUrl) {
   }
 }
 
+/**
+ * Exponential reconnect backoff (1s -> 2s -> 4s -> 8s -> 15s, ±20% jitter),
+ * modeled after Dreamshift's desktop auto-recovery loop.
+ */
+function reconnectBackoff(attempt, random = Math.random) {
+  const base = Math.min(15_000, 1000 * Math.pow(2, Math.max(0, attempt)))
+  return Math.round(base * (0.8 + 0.4 * random()))
+}
+
+/**
+ * Deterministic fingerprint of active non-internal network interfaces so the desktop
+ * client detects Wi-Fi switches, hotspot changes, and slow wake-up DHCP renewal even
+ * when Electron's net.isOnline() flag did not toggle.
+ */
+function networkSignature(interfaces) {
+  if (!interfaces || typeof interfaces !== 'object') return ''
+  const entries = []
+  for (const [name, list] of Object.entries(interfaces)) {
+    if (!Array.isArray(list)) continue
+    for (const addr of list) {
+      if (!addr || addr.internal || !addr.address) continue
+      entries.push(`${name}:${addr.family || ''}:${addr.address}`)
+    }
+  }
+  entries.sort()
+  return entries.join('|')
+}
+
 module.exports = {
   CLOUD_PROVIDERS,
   parseConnectInput,
@@ -194,4 +222,6 @@ module.exports = {
   isAllowedDownloadUrl,
   classifyProbeFailure,
   canInvokeSetupIpc,
+  reconnectBackoff,
+  networkSignature,
 }

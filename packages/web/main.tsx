@@ -7,6 +7,7 @@ import {
 import type { ProviderApi, ProviderStatus } from '../shared/protocol.ts'
 import { BlindInputModal, RemoteBrowserModal, useLiveBrowserStream, type LiveBrowserFrame } from './BrowserModals.tsx'
 import { requestId, useServer, type ClientState, type GetArtifact, type Post } from './client.ts'
+import { deriveInkMood, InkOrb, type InkMood } from './InkOrb.tsx'
 import { RightDrawer, type DrawerTab } from './RightDrawer.tsx'
 import { SettingsPage } from './SettingsPage.tsx'
 import { Timeline, type OpenBrowserTarget } from './Timeline.tsx'
@@ -89,15 +90,15 @@ function Pair({ post }: { post: Post }) {
   if (busy && initialCode) {
     return <main className="welcome" role="status">
       <StepBar step={2} />
-      <img className="art" src="/landscape.svg" alt="" />
+      <div className="ink-hero-stage"><InkOrb mood="working" size={146} /></div>
       <h1>正在配对设备…</h1>
-      <p>正在使用连接串自动绑定 <code>{location.host}</code>，完成后将直接进入。</p>
+      <p>正在使用连接信息自动绑定 <code>{location.host}</code>，完成后将直接进入。</p>
     </main>
   }
 
   return <main className="welcome">
     <StepBar step={2} />
-    <img className="art" src="/landscape.svg" alt="" />
+    <div className="ink-hero-stage"><InkOrb mood="idle" size={156} interactive title="轻滑拨动水墨，点击滴入新墨" /></div>
     <h1>连接你的 Dao</h1>
     <p>已连上你的服务器，输入一次性配对码即可开始使用。</p>
     <form className="pair" onSubmit={async event => {
@@ -352,9 +353,10 @@ function readPending(name: string): Pending | null {
   }
 }
 
-function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId }: {
+function Chat({ state, online, inkMood, post, loadMore, loadingMore, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId }: {
   state: ClientState
   online: boolean
+  inkMood: InkMood
   post: Post
   loadMore: () => void
   loadingMore: boolean
@@ -432,7 +434,9 @@ function Chat({ state, online, post, loadMore, loadingMore, getArtifact, onOpenB
 
   return <main className={empty ? 'welcome' : 'chat'}>
     {empty ? <>
-      <img className="art" src="/landscape.svg" alt="" />
+      <div className="ink-hero-stage">
+        <InkOrb mood={inkMood} size={172} interactive title="轻滑拨动水墨，点击滴入新墨" />
+      </div>
       <h1>今天想做点什么？</h1>
     </> : <Timeline
       jobs={state.jobs}
@@ -517,14 +521,37 @@ function App() {
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('approvals')
   const [browserModalOpen, setBrowserModalOpen] = useState(false)
   const [editingModel, setEditingModel] = useState(false)
+  const [doneBurstAt, setDoneBurstAt] = useState<number | null>(null)
   const handledTakeoverIdRef = useRef<string | null>(null)
+  const prevActiveJobIdRef = useRef<string | null>(null)
 
   const offline = phase === 'offline'
   const needsModelSetup = !!state && !state.configured && !state.providerLocked
 
   // Detect whether the currently running/waiting turn is actively using the cloud browser,
   // so the inline chat Browser Card streams live even while the right sidebar is closed!
-  const activeJob = state?.jobs.findLast(j => ['running', 'waiting'].includes(j.status)) ?? null
+  const activeJob = state?.jobs.findLast(j => ['queued', 'running', 'waiting'].includes(j.status)) ?? null
+
+  useEffect(() => {
+    const prevId = prevActiveJobIdRef.current
+    const curId = activeJob?.id ?? null
+    prevActiveJobIdRef.current = curId
+    if (prevId && !curId) {
+      const finished = state?.jobs.find(j => j.id === prevId)
+      if (finished?.status === 'completed') {
+        setDoneBurstAt(Date.now())
+        const timer = window.setTimeout(() => setDoneBurstAt(null), 4200)
+        return () => clearTimeout(timer)
+      }
+    }
+  }, [activeJob?.id, state?.jobs])
+
+  const inkMood: InkMood = deriveInkMood({
+    online: !offline,
+    activeStatus: activeJob?.status ?? null,
+    hasPendingAction: Boolean(state?.pendingTakeover || state?.pendingBlindInput),
+    lastCompletedAt: doneBurstAt,
+  })
   const activeJobUsesBrowser = !!activeJob && (
     (state?.activities[activeJob.id] ?? []).some(a => a.tool.startsWith('browser_'))
     || (activeJob.mediaArtifacts?.length ?? 0) > 0
@@ -598,12 +625,15 @@ function App() {
   if (!state || needsModelSetup) {
     return <>
       <header>
-        <div className="brand"><img src="/dao.svg" width="33" height="33" alt="道" />Dao</div>
+        <div className="brand"><InkOrb mood={offline ? 'error' : 'idle'} size={34} />Dao</div>
       </header>
       {state && needsModelSetup
         ? <ModelSetup state={state} post={post} applyProvider={applyProvider} />
         : phase === 'pair' ? <Pair post={post} />
-        : <main className="welcome" role="status">{offline ? '无法连接服务器，正在重试…' : '正在连接…'}</main>}
+        : <main className="welcome" role="status">
+            <div className="ink-hero-stage"><InkOrb mood={offline ? 'error' : 'working'} size={136} /></div>
+            <p>{offline ? '暂时无法连接服务器，正在自动重连…' : '正在连接你的 Dao…'}</p>
+          </main>}
       {error && <div className="toast" role="alert">{error}<button aria-label="关闭提示" onClick={() => setError('')}><X size={17} /></button></div>}
     </>
   }
@@ -618,7 +648,7 @@ function App() {
           title="Dao 对话"
           aria-label="Dao 主页"
         >
-          <img src="/dao.svg" width="28" height="28" alt="道" />
+          <InkOrb mood={inkMood} size={34} />
         </button>
 
         <div className="rail-group">
@@ -735,6 +765,7 @@ function App() {
               key={state.instanceId}
               state={state}
               online={!offline}
+              inkMood={inkMood}
               post={post}
               loadMore={loadMore}
               loadingMore={loadingMore}
@@ -766,6 +797,7 @@ function App() {
         <RightDrawer
           state={state}
           online={!offline}
+          inkMood={inkMood}
           tab={drawerTab}
           onTabChange={setDrawerTab}
           onClose={() => setDrawerOpen(false)}

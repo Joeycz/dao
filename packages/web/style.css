@@ -1,32 +1,34 @@
 :root {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft Yahei", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   color-scheme: light dark;
-  --paper: #f9f8f4;
-  --surface: #fffefa;
-  --ink: #222d28;
-  --primary: #233e34;
-  --on-primary: #fffefa;
-  --muted: #666f69;
-  --line: #dedfd7;
-  --tint: #e9efe9;
-  --accent: #457160;
-  --warning: #a24628;
-  --shadow: 0 8px 26px #20342408, 0 2px 4px #20342403;
+  --paper: #faf7f0;
+  --surface: #ffffff;
+  --ink: #22302b;
+  --primary: #3f7a63;
+  --on-primary: #ffffff;
+  --muted: #687570;
+  --line: #e6e0d5;
+  --tint: #e5f0eb;
+  --accent: #3f7a63;
+  --warning: #de7847;
+  --shadow: 0 10px 28px rgba(34, 48, 43, 0.06), 0 2px 6px rgba(34, 48, 43, 0.03);
   background: var(--paper);
   color: var(--ink);
+  -webkit-font-smoothing: antialiased;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --paper: #181c1b;
-    --surface: #232826;
-    --ink: #ecece4;
-    --primary: #b4d3c4;
-    --on-primary: #1a2a23;
-    --muted: #a5b0aa;
-    --line: #3e4742;
-    --tint: #2a3b34;
-    --accent: #99c5ae;
-    --warning: #f4a381;
+    --paper: #141918;
+    --surface: #1c2321;
+    --ink: #ecece6;
+    --primary: #6eb396;
+    --on-primary: #111a17;
+    --muted: #9aa7a1;
+    --line: #2f3a36;
+    --tint: #22352e;
+    --accent: #7ec2a5;
+    --warning: #f09362;
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
   }
 }
 * { box-sizing: border-box }
@@ -58,8 +60,29 @@ header, .toolbar, .dialog-title {
   justify-content: space-between;
 }
 header { padding: 20px clamp(16px, 3vw, 42px) }
-.brand { display: flex; align-items: center; gap: 9px; font: bold 27px Georgia, serif; letter-spacing: -.8px }
-.connection { font-size: 13px; color: var(--accent); border: 1px solid var(--line); background: var(--surface); border-radius: 999px; min-height: 32px; padding: 0 11px }
+.brand { display: flex; align-items: center; gap: 10px; font-size: 23px; font-weight: 700; letter-spacing: -.02em }
+.connection { font-size: 13px; color: var(--accent); border: 1px solid var(--line); background: var(--surface); border-radius: 999px; min-height: 32px; padding: 0 12px }
+
+/* 3D Ink-in-Water Presence */
+.ink-orb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  overflow: hidden;
+  flex-shrink: 0;
+  user-select: none;
+}
+.ink-orb canvas { display: block; border-radius: 50% }
+.ink-orb.interactive { cursor: grab }
+.ink-orb.interactive:active { cursor: grabbing }
+.ink-static { display: block; flex-shrink: 0 }
+.ink-hero-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 10px;
+}
 
 /* 3-Column App Shell (v0.8.0) */
 .shell { flex: 1; min-height: 0; display: flex; overflow: hidden }
@@ -235,7 +258,8 @@ header { padding: 20px clamp(16px, 3vw, 42px) }
 }
 .drawer-agent strong {
   display: block;
-  font: bold 15px Georgia, serif;
+  font-size: 15px;
+  font-weight: 700;
   line-height: 1.2;
 }
 .drawer-agent small {
@@ -653,8 +677,10 @@ header { padding: 20px clamp(16px, 3vw, 42px) }
 .welcome > * { flex-shrink: 0 }
 .art { width: min(390px, 88%); margin-bottom: 16px }
 h1 {
-  font: 600 clamp(28px, 4vw, 36px)/1.4 Georgia, "Songti SC", "STSong", "Noto Serif CJK SC", serif;
-  letter-spacing: .04em;
+  font-size: clamp(26px, 3.6vw, 34px);
+  font-weight: 700;
+  line-height: 1.38;
+  letter-spacing: -.015em;
   text-align: center;
 }
 .welcome > p { margin-top: 10px; color: var(--muted); font-size: 15px; text-align: center }
@@ -716,8 +742,8 @@ time { display: block; font-size: 12px; color: var(--muted); text-align: center;
 .question { width: fit-content; max-width: 88%; margin-left: auto; background: var(--tint); border-radius: 18px 18px 3px 18px; padding: 10px 16px; white-space: pre-wrap }
 .steer-list { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-top: 6px }
 .steer-note { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--accent); background: var(--surface); border: 1px dashed var(--accent); border-radius: 10px; padding: 3px 10px; max-width: 85% }
-.turn-head { display: flex; gap: 8px; align-items: center; margin: 23px 0 8px; font-size: 13px; color: var(--muted) }
-.turn-head strong { font: bold 19px Georgia, serif; color: var(--ink) }
+.turn-head { display: flex; gap: 8px; align-items: center; margin: 22px 0 8px; font-size: 13px; color: var(--muted) }
+.turn-head strong { font-size: 16px; font-weight: 700; color: var(--ink); letter-spacing: -.01em }
 .turn-head button { margin-left: auto; font-size: 13px }
 .usage-line { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; font-size: 11.5px; color: var(--muted) }
 .running { color: var(--accent) }

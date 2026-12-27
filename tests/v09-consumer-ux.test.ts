@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -11,6 +12,12 @@ import { createMemoryTools } from '../packages/server/executors/memory-tools.ts'
 import { classifyError } from '../packages/server/executors/retry-policy.ts'
 import { computeActionHash } from '../packages/server/executors/types.ts'
 import { createMemoryStore } from '../packages/server/memory.ts'
+
+const require = createRequire(import.meta.url)
+const connectHelpers = require('../packages/desktop/connect.cjs') as {
+  reconnectBackoff: (attempt: number, random?: () => number) => number
+  networkSignature: (ifaces: Record<string, Array<{ internal?: boolean; family?: string; address?: string }>>) => string
+}
 
 test('Consumer UX: memory tools hide internal slugs, retry-policy avoids jargon, and desktop hides dev shortcuts by default', async () => {
   const home = mkdtempSync(join(tmpdir(), 'dao-consumer-unit-'))
@@ -59,6 +66,35 @@ test('Consumer UX: memory tools hide internal slugs, retry-policy avoids jargon,
   const onboardingHtml = readFileSync(join(root, 'packages/desktop/onboarding.html'), 'utf8')
   assert.match(onboardingHtml, /id="devLocalBtn"[^>]*style="display:none"/)
   assert.doesNotMatch(onboardingHtml, /零信任私网|执行工作站|控制面密钥/)
+  assert.match(onboardingHtml, /onOfflineState/)
+  assert.match(onboardingHtml, /setRetryPaused/)
+
+  // Dreamshift-inspired Desktop & Web wake-up / auto-reconnect resilience checks
+  assert.equal(connectHelpers.reconnectBackoff(0, () => 0.5), 1000)
+  assert.equal(connectHelpers.reconnectBackoff(1, () => 0.5), 2000)
+  assert.equal(connectHelpers.reconnectBackoff(2, () => 0.5), 4000)
+  assert.equal(connectHelpers.reconnectBackoff(10, () => 0.5), 15000)
+  assert.equal(
+    connectHelpers.networkSignature({
+      lo0: [{ internal: true, family: 'IPv4', address: '127.0.0.1' }],
+      en0: [{ internal: false, family: 'IPv4', address: '192.168.1.20' }],
+    }),
+    'en0:IPv4:192.168.1.20',
+  )
+  assert.match(mainCjs, /powerMonitor\.on\('resume'/)
+  assert.match(mainCjs, /watchNetwork\(\)/)
+  assert.match(mainCjs, /scheduleOfflineRetry/)
+  assert.match(mainCjs, /closeAllConnections/)
+  assert.match(mainCjs, /reloadAppInPlace/)
+
+  const clientTs = readFileSync(join(root, 'packages/web/client.ts'), 'utf8')
+  assert.match(clientTs, /addEventListener\('online'/)
+  assert.match(clientTs, /addEventListener\('focus'/)
+  assert.match(clientTs, /addEventListener\('visibilitychange'/)
+
+  const mainTsx = readFileSync(join(root, 'packages/web/main.tsx'), 'utf8')
+  assert.doesNotMatch(mainTsx, /landscape\.svg/)
+  assert.match(mainTsx, /<InkOrb/)
 })
 
 test('Consumer UX (Web): hides completed thinking, translates schedules/memory/nav, and distinguishes one-shot vs 15m approval buttons', async t => {
@@ -164,11 +200,14 @@ test('Consumer UX (Web): hides completed thinking, translates schedules/memory/n
     element.dispatchEvent(new window.Event('input', { bubbles: true }))
   }
 
-  // Pair
+  // Pair — InkOrb renders gracefully with static SVG fallback in non-WebGL environments
   await t.waitFor(() => assert.ok(get('#token')))
+  assert.ok(get('.ink-hero-stage .ink-orb-static'))
   type(get('#token'), app.dao.auth.bootstrapCode!)
   get('.pair button.primary').click()
   await t.waitFor(() => assert.ok(get('textarea')))
+  assert.ok(get('.rail-brand .ink-orb'))
+  assert.ok(get('.welcome .ink-hero-stage .ink-orb'))
 
   // Left nav rail should have 4 primary buttons (对话/浏览器/长期记忆/定时任务) + 2 bottom buttons (操作记录/设置), without standalone 金库/MCP
   const navButtons = getAll('.rail .rail-btn')
@@ -187,6 +226,7 @@ test('Consumer UX (Web): hides completed thinking, translates schedules/memory/n
   })
   events!.dispatchEvent(new window.MessageEvent('job.created', { data: JSON.stringify(job1!) }))
   await t.waitFor(() => assert.match(get('.choices .primary')?.textContent ?? '', /仅允许本次/))
+  assert.equal(get('.rail-brand .ink-orb')?.getAttribute('data-mood'), 'waiting')
   assert.doesNotMatch(get('.timeline')?.textContent ?? '', /browser_open/)
 
   // Approve Job 1 and complete it (with thinking persisted in DB)

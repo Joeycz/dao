@@ -8,31 +8,31 @@
   <style>
     :root {
       color-scheme: light dark;
-      --paper: #f9f8f4;
-      --surface: #fffefa;
-      --ink: #222d28;
-      --primary: #233e34;
-      --on-primary: #fffefa;
-      --muted: #666f69;
-      --line: #dedfd7;
-      --tint: #e9efe9;
-      --accent: #457160;
-      --warning: #a24628;
-      --shadow: 0 8px 26px #2034240a, 0 2px 4px #20342405;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft Yahei", sans-serif;
+      --paper: #faf7f0;
+      --surface: #ffffff;
+      --ink: #22302b;
+      --primary: #3f7a63;
+      --on-primary: #ffffff;
+      --muted: #687570;
+      --line: #e6e0d5;
+      --tint: #e5f0eb;
+      --accent: #3f7a63;
+      --warning: #de7847;
+      --shadow: 0 10px 28px rgba(34, 48, 43, 0.06), 0 2px 6px rgba(34, 48, 43, 0.03);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --paper: #181c1b;
-        --surface: #232826;
-        --ink: #ecece4;
-        --primary: #b4d3c4;
-        --on-primary: #1a2a23;
-        --muted: #a5b0aa;
-        --line: #3e4742;
-        --tint: #2a3b34;
-        --accent: #99c5ae;
-        --warning: #f4a381;
+        --paper: #141918;
+        --surface: #1c2321;
+        --ink: #ecece6;
+        --primary: #6eb396;
+        --on-primary: #111a17;
+        --muted: #9aa7a1;
+        --line: #2f3a36;
+        --tint: #22352e;
+        --accent: #7ec2a5;
+        --warning: #f09362;
       }
     }
     * { box-sizing: border-box; }
@@ -54,18 +54,26 @@
       display: flex;
       align-items: center;
       gap: 10px;
-      font: 700 22px Georgia, serif;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
     }
     .mark {
-      width: 30px;
-      height: 30px;
-      border-radius: 8px;
-      background: var(--primary);
-      color: var(--on-primary);
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 38% 36%, #6cb095 0%, #3a725d 56%, #1f3d33 100%);
+      box-shadow: 0 3px 10px rgba(63, 122, 99, 0.28);
       display: grid;
       place-items: center;
-      font-size: 15px;
-      font-family: "Songti SC", Georgia, serif;
+    }
+    .mark::after {
+      content: "";
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 35%, rgba(255,255,255,0.65), rgba(255,255,255,0) 70%);
+      transform: translate(-3px, -3px);
     }
     .stepbar {
       display: flex;
@@ -97,8 +105,10 @@
     }
     h1 {
       margin: 0;
-      font: 600 28px/1.35 Georgia, "Songti SC", serif;
-      letter-spacing: .03em;
+      font-size: 26px;
+      font-weight: 700;
+      line-height: 1.35;
+      letter-spacing: -0.01em;
     }
     .lead {
       margin: 0;
@@ -286,7 +296,7 @@
 </head>
 <body>
   <header>
-    <div class="brand"><span class="mark">道</span>Dao</div>
+    <div class="brand"><span class="mark" aria-hidden="true"></span>Dao</div>
     <div class="stepbar">
       <span class="step current">1. 部署/连接服务</span>
       <span>›</span>
@@ -302,7 +312,7 @@
       <p id="offlineDetail"></p>
       <div class="guide-row">
         <button id="retryBtn" class="btn primary" type="button">立即重试连接</button>
-        <span style="font-size:12px;color:var(--muted)">云端后台任务不受本机断线影响，重连后会自动同步最新进度。</span>
+        <span id="retryCountdown" style="font-size:12px;color:var(--muted)">云端后台任务不受本机断线影响，网络恢复后会自动重连。</span>
       </div>
     </div>
 
@@ -439,10 +449,52 @@
       document.getElementById('cmdSection').style.display = cur.comingSoon ? 'none' : 'block';
     }
 
-    pickDeploy.onclick = () => setTab('deploy');
+    let offlineTimer = null;
+    function renderOffline(info) {
+      if (!info) return;
+      state.offline = info;
+      document.getElementById('offlineBanner').classList.add('show');
+      document.getElementById('offlineTitle').textContent = '暂时无法连接 ' + info.origin;
+      document.getElementById('offlineDetail').textContent = info.reason || '正在等待服务响应';
+      const btn = document.getElementById('retryBtn');
+      const hint = document.getElementById('retryCountdown');
+      btn.disabled = Boolean(info.retrying);
+      btn.textContent = info.retrying ? '正在重连…' : '立即重试连接';
+      if (offlineTimer) { clearInterval(offlineTimer); offlineTimer = null; }
+      const updateHint = () => {
+        if (info.retrying) {
+          hint.textContent = '正在尝试自动重连…（云端任务不受影响）';
+        } else if (info.paused) {
+          hint.textContent = '已暂停自动重连；你可以切换其他服务器，或随时点击左侧手动重试。';
+        } else if (info.nextRetryAt) {
+          const left = Math.max(1, Math.ceil((info.nextRetryAt - Date.now()) / 1000));
+          const tryStr = info.attempt ? '（第 ' + info.attempt + ' 次）' : '';
+          hint.textContent = '将在 ' + left + ' 秒后自动重连' + tryStr + ' · 云端后台任务不受影响';
+        } else {
+          hint.textContent = '云端后台任务不受本机断线影响，网络恢复后会自动重连。';
+        }
+      };
+      updateHint();
+      if (info.nextRetryAt && !info.retrying && !info.paused) {
+        offlineTimer = setInterval(updateHint, 500);
+      }
+    }
+
+    pickDeploy.onclick = () => {
+      setTab('deploy');
+      if (state.offline) void window.daoSetup.setRetryPaused(true);
+    };
     pickConnect.onclick = () => setTab('connect');
     document.getElementById('goConnectBtn').onclick = () => setTab('connect');
-    document.getElementById('backDeployBtn').onclick = () => setTab('deploy');
+    document.getElementById('backDeployBtn').onclick = () => {
+      setTab('deploy');
+      if (state.offline) void window.daoSetup.setRetryPaused(true);
+    };
+    serverInput.addEventListener('input', () => {
+      if (state.offline && serverInput.value.trim() && serverInput.value.trim() !== state.offline.origin) {
+        void window.daoSetup.setRetryPaused(true);
+      }
+    });
 
     document.querySelectorAll('#modeTabs .tab').forEach(btn => {
       btn.onclick = () => {
@@ -501,6 +553,8 @@
       }
     };
 
+    window.daoSetup.onOfflineState(info => renderOffline(info));
+
     window.daoSetup.getState().then(async s => {
       state = s;
       if (state.debugMode) {
@@ -510,9 +564,7 @@
       }
       if (state.savedOrigin) serverInput.value = state.savedOrigin;
       if (state.offline) {
-        document.getElementById('offlineBanner').classList.add('show');
-        document.getElementById('offlineTitle').textContent = '暂时无法连接 ' + state.offline.origin;
-        document.getElementById('offlineDetail').textContent = state.offline.reason;
+        renderOffline(state.offline);
         setTab('connect');
       } else if (state.savedOrigin) {
         setTab('connect');

@@ -89,6 +89,7 @@ export function useServer() {
   const [loadingMore, setLoadingMore] = useState(false)
   const lastEventIdRef = useRef(0)
   const bootIdRef = useRef('')
+  const lastAliveAtRef = useRef(0)
   const artifactCache = useRef(new Map<string, ArtifactPayload>())
 
   function unpair() {
@@ -104,6 +105,7 @@ export function useServer() {
     let events: EventSource | undefined
     let retry: number
     let heartbeat: number
+    let awaitingPair = false
 
     function reconnect() {
       if (controller.signal.aborted) return
@@ -114,6 +116,7 @@ export function useServer() {
     }
 
     function alive(event?: Event) {
+      lastAliveAtRef.current = Date.now()
       if (event instanceof MessageEvent && event.lastEventId && /^\d+$/.test(event.lastEventId)) {
         lastEventIdRef.current = Math.max(lastEventIdRef.current, Number(event.lastEventId))
       }
@@ -125,6 +128,7 @@ export function useServer() {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
       const response = await fetch('/api/jobs?limit=30', { headers, signal, cache: 'no-store' })
       if (response.status === 401) {
+        awaitingPair = true
         unpair()
         return null
       }
@@ -167,6 +171,7 @@ export function useServer() {
         steers: prev?.instanceId === page.instanceId ? prev.steers : {},
       }))
       setPhase('online')
+      lastAliveAtRef.current = Date.now()
 
       // Silently report user's device IANA timezone to the server so scheduled tasks run in local time
       // without requiring any manual timezone setting.
@@ -479,12 +484,39 @@ export function useServer() {
       events.onerror = reconnect
     }
 
+    // Dreamshift-style instant wake/focus/network-return recovery:
+    // never wait 50s for a stale pre-sleep SSE heartbeat to time out when the laptop lid opens.
+    let wakeRefreshQueued = false
+    const wakeCheck = (forceIfOfflineOnly = false) => {
+      if (controller.signal.aborted || wakeRefreshQueued || awaitingPair) return
+      const isClosedOrDead = !events || events.readyState === 2
+      const staleAfterSleep = lastAliveAtRef.current > 0 && (Date.now() - lastAliveAtRef.current > 28_000)
+      if (isClosedOrDead || (!forceIfOfflineOnly && staleAfterSleep)) {
+        wakeRefreshQueued = true
+        clearTimeout(heartbeat)
+        clearTimeout(retry)
+        events?.close()
+        refresh(v => v + 1)
+      }
+    }
+    const onOnline = () => wakeCheck(false)
+    const onFocus = () => wakeCheck(false)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') wakeCheck(false)
+    }
+    window.addEventListener('online', onOnline)
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisible)
+
     connect().catch(reconnect)
     return () => {
       controller.abort()
       events?.close()
       clearTimeout(heartbeat)
       clearTimeout(retry)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisible)
     }
   }, [revision])
 

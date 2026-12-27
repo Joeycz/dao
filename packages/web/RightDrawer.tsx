@@ -5,6 +5,7 @@ import {
 import type { AuditEvent, LiveGrant } from '../shared/protocol.ts'
 import { LiveBrowserViewport, type LiveBrowserStreamState } from './BrowserModals.tsx'
 import type { ClientState, Post } from './client.ts'
+import { InkOrb, type InkMood } from './InkOrb.tsx'
 
 export type DrawerTab = 'browser' | 'approvals' | 'status'
 
@@ -83,6 +84,7 @@ function describeAuditEvent(ev: AuditEvent): { title: string; detail: string } |
 export function RightDrawer({
   state,
   online,
+  inkMood = 'idle',
   tab,
   onTabChange,
   onClose,
@@ -95,6 +97,7 @@ export function RightDrawer({
 }: {
   state: ClientState
   online: boolean
+  inkMood?: InkMood
   tab: DrawerTab
   onTabChange: (t: DrawerTab) => void
   onClose: () => void
@@ -156,7 +159,7 @@ export function RightDrawer({
     />
     <div className="drawer-head">
       <div className="drawer-agent">
-        <img src="/dao.svg" width="28" height="28" alt="道" />
+        <InkOrb mood={inkMood} size={30} />
         <div>
           <strong>Dao</strong>
           <small className={online ? 'online-dot' : 'offline-dot'}>

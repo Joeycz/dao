@@ -1,5 +1,22 @@
-<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
-  <rect width="40" height="40" rx="12" fill="#233830"/>
-  <circle cx="26" cy="12" r="5" fill="#ed7752"/>
-  <path fill="#faf8ec" d="M4 29Q10 24 16 13Q20 17 24 23L28 19L36 29Q31 27 28 24L24 29Q21 24 16 20Q12 26 4 29"/>
+<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <radialGradient id="bg" cx="45%" cy="40%" r="60%">
+      <stop offset="0%" stop-color="#faf7f0"/>
+      <stop offset="100%" stop-color="#ebe5d8"/>
+    </radialGradient>
+    <radialGradient id="inkA" cx="42%" cy="38%" r="54%">
+      <stop offset="0%" stop-color="#19332b" stop-opacity="0.95"/>
+      <stop offset="52%" stop-color="#3f7a63" stop-opacity="0.72"/>
+      <stop offset="88%" stop-color="#8bb8a7" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#8bb8a7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="inkB" cx="62%" cy="62%" r="48%">
+      <stop offset="0%" stop-color="#2c5b4b" stop-opacity="0.72"/>
+      <stop offset="65%" stop-color="#6fa38f" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#6fa38f" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="64" height="64" rx="18" fill="url(#bg)"/>
+  <path d="M34 11C46 12 53 21 51 33C49 45 40 53 28 52C16 51 10 41 13 29C16 19 23 10 34 11Z" fill="url(#inkA)"/>
+  <path d="M23 27C30 18 44 20 46 31C48 41 38 49 28 46C19 43 16 35 23 27Z" fill="url(#inkB)"/>
 </svg>

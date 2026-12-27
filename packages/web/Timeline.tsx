@@ -7,6 +7,7 @@ import remarkGfm from 'remark-gfm'
 import type { Approval, Job, JobMediaArtifact, ToolActivity } from '../shared/protocol.ts'
 import type { LiveBrowserFrame } from './BrowserModals.tsx'
 import { requestId, type GetArtifact, type Post, type SteerNote } from './client.ts'
+import { InkOrb, InkStaticMark } from './InkOrb.tsx'
 
 const statusLabels = {
   queued: '排队中', running: '正在处理', waiting: '等待确认',
@@ -434,7 +435,9 @@ const Turn = memo(function Turn({ job, activities, steers, post, getArtifact, on
       ))}
     </div>}
     <div className="turn-head">
-      <img src="/dao.svg" width="24" height="24" alt="道" />
+      {active
+        ? <InkOrb mood={job.status === 'waiting' ? 'waiting' : 'working'} size={28} />
+        : <InkStaticMark size={24} mood={job.status === 'failed' ? 'error' : 'idle'} />}
       <strong>Dao</strong>
       <span className={job.status}>{statusText}</span>
       {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}

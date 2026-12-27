@@ -1,5 +1,6 @@
-const { app, BrowserWindow, Menu, Notification, dialog, clipboard, globalShortcut, ipcMain, session } = require('electron')
+const { app, BrowserWindow, Menu, Notification, dialog, clipboard, globalShortcut, ipcMain, net, powerMonitor, session } = require('electron')
 const { randomUUID } = require('node:crypto')
+const os = require('node:os')
 const { join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { existsSync, readFileSync, writeFileSync } = require('node:fs')
@@ -12,6 +13,8 @@ const {
   isAllowedDownloadUrl,
   classifyProbeFailure,
   canInvokeSetupIpc,
+  reconnectBackoff,
+  networkSignature,
 } = require('./connect.cjs')
 const { createComputerGuard } = require('./computer-guard.cjs')
 
@@ -75,6 +78,65 @@ function startDesktop() {
   let pairedOnline = false
   let killSwitchHotkeyRegistered = false
   let driverState = { installed: false, ready: false, detail: '尚未检测本机操作支持' }
+  let offlineRetryTimer = null
+  let offlineRetryAttempt = 0
+  let offlineRetryPaused = false
+  let connectingNow = false
+  let networkWatchTimer = null
+
+  function stopOfflineRetry() {
+    if (offlineRetryTimer) {
+      clearTimeout(offlineRetryTimer)
+      offlineRetryTimer = null
+    }
+  }
+
+  function pushOfflineState() {
+    if (setupWindow && !setupWindow.isDestroyed() && offlineInfo) {
+      try { setupWindow.webContents.send('dao:offline-state', offlineInfo) } catch { /* ignore */ }
+    }
+  }
+
+  function scheduleOfflineRetry(origin, reason) {
+    stopOfflineRetry()
+    if (!origin || offlineRetryPaused) {
+      offlineInfo = { origin, reason, attempt: offlineRetryAttempt, nextRetryAt: null, retrying: false, paused: offlineRetryPaused }
+      pushOfflineState()
+      return
+    }
+    const wait = reconnectBackoff(offlineRetryAttempt)
+    offlineRetryAttempt += 1
+    offlineInfo = {
+      origin,
+      reason,
+      attempt: offlineRetryAttempt,
+      nextRetryAt: Date.now() + wait,
+      retrying: false,
+      paused: false,
+    }
+    pushOfflineState()
+    offlineRetryTimer = setTimeout(() => {
+      offlineRetryTimer = null
+      void retryOfflineNow('timer')
+    }, wait)
+  }
+
+  async function retryOfflineNow(why = 'manual') {
+    const target = offlineInfo?.origin || savedOrigin
+    if (!target || connectingNow || (why !== 'manual' && offlineRetryPaused)) {
+      return { ok: false, error: '当前未等待重连' }
+    }
+    if (why === 'manual' || why === 'wake' || why === 'network') {
+      offlineRetryPaused = false
+      offlineRetryAttempt = Math.min(offlineRetryAttempt, 1)
+    }
+    stopOfflineRetry()
+    if (offlineInfo) {
+      offlineInfo = { ...offlineInfo, nextRetryAt: null, retrying: true, paused: false }
+      pushOfflineState()
+    }
+    return await openServer(target, null, { fromAutoRetry: why !== 'manual' })
+  }
 
   function syncKillSwitchHotkey(granted) {
     try { globalShortcut.unregister('CommandOrControl+Shift+K') } catch { /* ignore */ }
@@ -244,53 +306,65 @@ function startDesktop() {
         // Execute computer commands sequentially on a background promise chain so the SSE reader loop
         // NEVER blocks and can immediately process `computer.revoke` to kill an in-flight cua-driver child!
         let cmdQueue = Promise.resolve()
-        while (!controller.signal.aborted) {
-          const { done, value } = await reader.read()
-          if (done) break
-          buf += decoder.decode(value, { stream: true })
-          const frames = buf.split('\n\n')
-          buf = frames.pop() || ''
-          for (const frame of frames) {
-            let evType = 'message'
-            let dataStr = ''
-            for (const line of frame.split('\n')) {
-              if (line.startsWith('event:')) evType = line.slice(6).trim()
-              else if (line.startsWith('data:')) dataStr += line.slice(5).trim()
-            }
-            if (evType === 'notification' && dataStr) {
-              try { showDesktopNotification(JSON.parse(dataStr)) } catch { /* ignore */ }
-              continue
-            }
-            if (evType === 'computer.revoke') {
-              computerGuard.revoke('remote-kill-switch')
-              continue
-            }
-            if (evType === 'computer.command' && dataStr) {
-              let cmd
-              try { cmd = JSON.parse(dataStr) } catch { continue }
-              cmdQueue = cmdQueue.then(async () => {
-                if (controller.signal.aborted || activeOrigin !== origin) return
-                let payload
-                try {
-                  payload = await computerGuard.execute(cmd.tool, cmd.args)
-                } catch (err) {
-                  payload = { ok: false, error: err instanceof Error ? err.message : String(err) }
-                }
-                if (controller.signal.aborted || activeOrigin !== origin) return
-                await fetch(`${origin}/api/device/results/${encodeURIComponent(cmd.commandId)}`, {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    'X-Dao-Client': 'desktop',
-                    'Idempotency-Key': randomUUID(),
-                    Cookie: cookie,
-                  },
-                  body: JSON.stringify(payload),
-                  signal: AbortSignal.timeout(10_000),
-                }).catch(() => {})
-              })
+        // Server heartbeats every 20s; abort half-open pre-sleep TCP streams after 55s of total silence.
+        let readWatchdog = null
+        const resetReadWatchdog = () => {
+          if (readWatchdog) clearTimeout(readWatchdog)
+          readWatchdog = setTimeout(() => controller.abort(), 55_000)
+        }
+        resetReadWatchdog()
+        try {
+          while (!controller.signal.aborted) {
+            const { done, value } = await reader.read()
+            if (done) break
+            resetReadWatchdog()
+            buf += decoder.decode(value, { stream: true })
+            const frames = buf.split('\n\n')
+            buf = frames.pop() || ''
+            for (const frame of frames) {
+              let evType = 'message'
+              let dataStr = ''
+              for (const line of frame.split('\n')) {
+                if (line.startsWith('event:')) evType = line.slice(6).trim()
+                else if (line.startsWith('data:')) dataStr += line.slice(5).trim()
+              }
+              if (evType === 'notification' && dataStr) {
+                try { showDesktopNotification(JSON.parse(dataStr)) } catch { /* ignore */ }
+                continue
+              }
+              if (evType === 'computer.revoke') {
+                computerGuard.revoke('remote-kill-switch')
+                continue
+              }
+              if (evType === 'computer.command' && dataStr) {
+                let cmd
+                try { cmd = JSON.parse(dataStr) } catch { continue }
+                cmdQueue = cmdQueue.then(async () => {
+                  if (controller.signal.aborted || activeOrigin !== origin) return
+                  let payload
+                  try {
+                    payload = await computerGuard.execute(cmd.tool, cmd.args)
+                  } catch (err) {
+                    payload = { ok: false, error: err instanceof Error ? err.message : String(err) }
+                  }
+                  if (controller.signal.aborted || activeOrigin !== origin) return
+                  await fetch(`${origin}/api/device/results/${encodeURIComponent(cmd.commandId)}`, {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'X-Dao-Client': 'desktop',
+                      'Idempotency-Key': randomUUID(),
+                      Cookie: cookie,
+                    },
+                    body: JSON.stringify(payload),
+                    signal: AbortSignal.timeout(10_000),
+                  }).catch(() => {})
+                })
+              }
             }
           }
+        } finally {
+          if (readWatchdog) clearTimeout(readWatchdog)
         }
         channelOnline = false
         rebuildMenu()
@@ -374,7 +448,19 @@ function startDesktop() {
           ...(savedOrigin ? [{ label: `连接上次的服务器 (${savedOrigin})`, click: () => void openServer(savedOrigin) }] : []),
           { label: '部署引导 / 切换服务器…', click: () => openOnboarding(null) },
           { type: 'separator' },
-          { label: '重新连接', accelerator: 'CmdOrCtrl+R', click: () => void (activeOrigin ? openServer(activeOrigin) : openOnboarding(null)) },
+          {
+            label: '重新连接',
+            accelerator: 'CmdOrCtrl+R',
+            click: () => {
+              if (appWindow && !appWindow.isDestroyed() && activeOrigin) {
+                void reloadAppInPlace()
+              } else if (offlineInfo?.origin || activeOrigin) {
+                void retryOfflineNow('manual')
+              } else {
+                openOnboarding(null)
+              }
+            },
+          },
           ...(debugMode ? [{ label: `连接本机服务 (${devOrigin})`, click: () => void openServer(devOrigin) }] : []),
           { type: 'separator' },
           { role: 'quit', label: '退出 Dao' },
@@ -422,18 +508,49 @@ function startDesktop() {
     ]))
   }
 
+  async function reloadAppInPlace() {
+    if (!appWindow || appWindow.isDestroyed() || !activeOrigin) return
+    const probe = await probeServer(activeOrigin)
+    if (probe.ok) {
+      await session.defaultSession.closeAllConnections().catch(() => {})
+      try {
+        appWindow.webContents.reloadIgnoringCache()
+      } catch { /* ignore */ }
+      startDeviceChannel(0)
+      return
+    }
+    // Keep the chat window open while transiently offline (the web client retries every 3s automatically)
+    // instead of tearing down the conversation on a brief sleep/Wi-Fi hiccup.
+    try {
+      appWindow.webContents.send('dao:wake')
+    } catch { /* ignore */ }
+    if (!channelOnline) startDeviceChannel(0)
+  }
+
   function openOnboarding(offline = null) {
     if (computerGuard.isGranted()) computerGuard.revoke('server-switched')
     stopDeviceChannel()
-    offlineInfo = offline
+    stopOfflineRetry()
+    offlineRetryPaused = !offline
+    if (!offline) {
+      offlineRetryAttempt = 0
+      offlineInfo = null
+    }
     if (appWindow && !appWindow.isDestroyed()) {
       appWindow.close()
       appWindow = null
     }
     if (setupWindow && !setupWindow.isDestroyed()) {
-      setupWindow.focus()
-      void setupWindow.loadURL(onboardingFileUrl)
+      if (offline) {
+        scheduleOfflineRetry(offline.origin, offline.reason)
+      } else {
+        setupWindow.focus()
+        void setupWindow.loadURL(onboardingFileUrl)
+      }
       return
+    }
+    if (offline) {
+      offlineInfo = { origin: offline.origin, reason: offline.reason, attempt: offlineRetryAttempt, nextRetryAt: null, retrying: false, paused: false }
     }
     setupWindow = new BrowserWindow({
       width: 880,
@@ -441,7 +558,7 @@ function startDesktop() {
       minWidth: 640,
       minHeight: 560,
       title: 'Dao — 云服务引导',
-      backgroundColor: '#f9f8f4',
+      backgroundColor: '#faf7f0',
       webPreferences: {
         sandbox: true,
         contextIsolation: true,
@@ -452,71 +569,121 @@ function startDesktop() {
     const wc = setupWindow.webContents
     wc.on('will-navigate', event => event.preventDefault())
     wc.setWindowOpenHandler(() => ({ action: 'deny' }))
-    setupWindow.on('closed', () => { setupWindow = null })
-    void setupWindow.loadURL(onboardingFileUrl)
+    setupWindow.on('closed', () => {
+      stopOfflineRetry()
+      setupWindow = null
+    })
+    void setupWindow.loadURL(onboardingFileUrl).then(() => {
+      if (offline) scheduleOfflineRetry(offline.origin, offline.reason)
+    })
   }
 
-  async function openServer(origin, pairCode = null) {
-    if (activeOrigin && activeOrigin !== origin) {
-      if (computerGuard.isGranted()) computerGuard.revoke('server-switched')
-      stopDeviceChannel()
-    }
-    activeOrigin = origin
-    const probe = await probeServer(origin)
-    if (!probe.ok) {
-      openOnboarding({ origin, reason: probe.error })
-      return probe
-    }
-
-    savedOrigin = origin
-    saveOrigin(origin)
-    rebuildMenu()
-
-    if (setupWindow && !setupWindow.isDestroyed()) {
-      setupWindow.close()
-      setupWindow = null
-    }
-
-    if (!appWindow || appWindow.isDestroyed()) {
-      // Remote Dao server window carries ZERO preload script for strict isolation.
-      appWindow = new BrowserWindow({
-        width: 1040,
-        height: 780,
-        minWidth: 420,
-        minHeight: 480,
-        title: 'Dao',
-        backgroundColor: '#f9f8f4',
-        webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
-      })
-      const wc = appWindow.webContents
-      wc.on('will-navigate', event => event.preventDefault())
-      wc.on('will-redirect', event => event.preventDefault())
-      wc.setWindowOpenHandler(({ url }) => {
-        if (/^https?:\/\//i.test(url)) {
-          dialog.showMessageBox(appWindow, {
-            message: '外部链接',
-            detail: url,
-            buttons: ['取消', '复制地址'],
-            cancelId: 0,
-          }).then(({ response }) => { if (response === 1) clipboard.writeText(url) })
-        }
-        return { action: 'deny' }
-      })
-      appWindow.on('closed', () => { appWindow = null })
-    }
-
-    // Pass one-time pairing code via URL fragment (#pair=...) so it never hits HTTP GET logs.
-    const targetUrl = pairCode ? `${origin}/#pair=${encodeURIComponent(pairCode)}` : origin
+  async function openServer(origin, pairCode = null, opts = {}) {
+    if (connectingNow) return { ok: false, error: '正在连接中…' }
+    connectingNow = true
+    stopOfflineRetry()
     try {
-      await appWindow.loadURL(targetUrl)
+      if (activeOrigin && activeOrigin !== origin) {
+        if (computerGuard.isGranted()) computerGuard.revoke('server-switched')
+        stopDeviceChannel()
+      }
+      activeOrigin = origin
+      const probe = await probeServer(origin)
+      if (!probe.ok) {
+        if (!opts.fromAutoRetry) offlineRetryAttempt = 0
+        openOnboarding({ origin, reason: probe.error })
+        return probe
+      }
+
+      offlineRetryAttempt = 0
+      offlineRetryPaused = false
+      offlineInfo = null
+      savedOrigin = origin
+      saveOrigin(origin)
+      rebuildMenu()
+
+      if (setupWindow && !setupWindow.isDestroyed()) {
+        setupWindow.close()
+        setupWindow = null
+      }
+
+      if (!appWindow || appWindow.isDestroyed()) {
+        // Remote Dao server window carries ZERO preload script for strict isolation.
+        appWindow = new BrowserWindow({
+          width: 1040,
+          height: 780,
+          minWidth: 420,
+          minHeight: 480,
+          title: 'Dao',
+          backgroundColor: '#faf7f0',
+          webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+        })
+        const wc = appWindow.webContents
+        wc.on('will-navigate', event => event.preventDefault())
+        wc.on('will-redirect', event => event.preventDefault())
+        wc.setWindowOpenHandler(({ url }) => {
+          if (/^https?:\/\//i.test(url)) {
+            dialog.showMessageBox(appWindow, {
+              message: '外部链接',
+              detail: url,
+              buttons: ['取消', '复制地址'],
+              cancelId: 0,
+            }).then(({ response }) => { if (response === 1) clipboard.writeText(url) })
+          }
+          return { action: 'deny' }
+        })
+        appWindow.on('closed', () => { appWindow = null })
+      }
+
+      // Pass one-time pairing code via URL fragment (#pair=...) so it never hits HTTP GET logs.
+      const targetUrl = pairCode ? `${origin}/#pair=${encodeURIComponent(pairCode)}` : origin
+      try {
+        await appWindow.loadURL(targetUrl)
+      } catch {
+        // Stale Chromium connection pool after server restart or OS sleep (Dreamshift #1422): flush and retry once.
+        await session.defaultSession.closeAllConnections().catch(() => {})
+        try {
+          await appWindow.loadURL(targetUrl)
+        } catch {
+          const reason = `加载 ${origin} 失败，请检查网络连接或服务状态。`
+          openOnboarding({ origin, reason })
+          return { ok: false, error: reason }
+        }
+      }
       void refreshDriverProbe()
-      startDeviceChannel()
+      startDeviceChannel(0)
       return { ok: true }
-    } catch {
-      const reason = `加载 ${origin} 失败，请检查网络连接或服务状态。`
-      openOnboarding({ origin, reason })
-      return { ok: false, error: reason }
+    } finally {
+      connectingNow = false
     }
+  }
+
+  function handleSystemWakeOrNetwork(why) {
+    // Drop half-open pre-sleep sockets so Chromium & Node fetch immediately establish clean TCP streams.
+    void session.defaultSession.closeAllConnections().catch(() => {})
+    if (setupWindow && !setupWindow.isDestroyed() && offlineInfo?.origin && !offlineRetryPaused) {
+      void retryOfflineNow(why)
+      return
+    }
+    if (appWindow && !appWindow.isDestroyed() && activeOrigin) {
+      startDeviceChannel(0)
+    }
+  }
+
+  function watchNetwork() {
+    let wasOnline = net.isOnline()
+    let lastSig = networkSignature(os.networkInterfaces())
+    networkWatchTimer = setInterval(() => {
+      const online = net.isOnline()
+      const sig = networkSignature(os.networkInterfaces())
+      const changed = online && (!wasOnline || (sig && sig !== lastSig))
+      wasOnline = online
+      if (sig) lastSig = sig
+      if (changed) {
+        handleSystemWakeOrNetwork('network')
+      }
+    }, 2000)
+    networkWatchTimer.unref?.()
   }
 
   function assertOwnSetup(event) {
@@ -548,7 +715,22 @@ function startDesktop() {
     assertOwnSetup(event)
     const target = offlineInfo?.origin || savedOrigin
     if (!target) return { ok: false, error: '尚未配置服务器地址' }
-    return await openServer(target)
+    return await retryOfflineNow('manual')
+  })
+
+  ipcMain.handle('dao:retry-paused', (event, paused) => {
+    assertOwnSetup(event)
+    offlineRetryPaused = Boolean(paused)
+    if (offlineRetryPaused) {
+      stopOfflineRetry()
+      if (offlineInfo) {
+        offlineInfo = { ...offlineInfo, nextRetryAt: null, paused: true }
+        pushOfflineState()
+      }
+    } else if (offlineInfo?.origin) {
+      scheduleOfflineRetry(offlineInfo.origin, offlineInfo.reason)
+    }
+    return { ok: true }
   })
 
   ipcMain.handle('dao:copy-text', (event, text) => {
@@ -567,7 +749,13 @@ function startDesktop() {
     return buildAgentDeployPrompt(providerName, mode)
   })
 
+  powerMonitor.on('resume', () => handleSystemWakeOrNetwork('wake'))
+  powerMonitor.on('unlock-screen', () => handleSystemWakeOrNetwork('wake'))
+  watchNetwork()
+
   app.on('before-quit', () => {
+    stopOfflineRetry()
+    if (networkWatchTimer) clearInterval(networkWatchTimer)
     syncKillSwitchHotkey(false)
     if (computerGuard.isGranted()) computerGuard.revoke('app-quit')
     stopDeviceChannel()
