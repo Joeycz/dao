@@ -15,6 +15,7 @@ services:
     environment:
       HEADSCALE_SERVER_URL: https://${DAO_MESH_HOST:?Set DAO_MESH_HOST}
       HEADSCALE_TLS_LETSENCRYPT_HOSTNAME: ${DAO_MESH_HOST}
+      HEADSCALE_DERP_SERVER_IPV4: ${DAO_MESH_PUBLIC_IPV4:-}
     networks:
       mesh-net:
         aliases: [ "${DAO_MESH_HOST}" ]
