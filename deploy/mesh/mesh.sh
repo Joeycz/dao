@@ -73,7 +73,13 @@ owner_login=${DAO_OWNER_LOGIN:-owner@dao.invalid}
 
 DOCKER_CMD=(docker)
 if ! docker info >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
-  DOCKER_CMD=(sudo -E docker)
+  DOCKER_CMD=(sudo env
+    "DAO_MESH_HOST=${DAO_MESH_HOST}"
+    "DAO_MESH_TLS=${tls_mode}"
+    "DAO_MESH_HTTPS_PORT=${DAO_MESH_HTTPS_PORT}"
+    "DAO_MESH_STUN_PORT=${DAO_MESH_STUN_PORT}"
+    "DAO_MESH_PUBLIC_IPV4=${DAO_MESH_PUBLIC_IPV4}"
+    docker)
 fi
 
 # Unified Compose project (`name: dao`) anchored to REPO_ROOT so all relative bind mounts
