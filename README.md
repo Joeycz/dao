@@ -1,24 +1,37 @@
 <div align="center">
 
 <a href="#quickstart">
-  <img src="docs/assets/dao-hero.gif" alt="Dao — Self-Hosted Autonomous Personal Assistant" width="840" />
+  <img src="docs/assets/dao-hero.gif" alt="Dao — Self-Hosted Autonomous Personal Assistant" width="880" />
 </a>
 
 <br />
+<br />
 
-**English** · **[简体中文](README.zh-CN.md)**
+**English** &nbsp;·&nbsp; **[简体中文](README.zh-CN.md)**
 
 <p>
-  <a href="https://github.com/Joeycz/dao/releases"><img src="https://img.shields.io/badge/version-v0.9.0-3f7a63?style=flat-square" alt="Version v0.9.0" /></a>
+  <a href="https://github.com/Joeycz/dao/releases"><img src="https://img.shields.io/badge/release-v0.9.0-2d5e4c?style=flat-square" alt="Release v0.9.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4f6b5f?style=flat-square" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/node-%3E%3D24.12-2d634f?style=flat-square" alt="Node.js >= 24.12" />
+  <img src="https://img.shields.io/badge/node-%3E%3D24.12-2d5e4c?style=flat-square" alt="Node.js >= 24.12" />
   <img src="https://img.shields.io/badge/tests-88%20passing-3f7a63?style=flat-square" alt="88 Automated Tests" />
-  <img src="https://img.shields.io/badge/deployment-100%25%20Self--Hosted-22302b?style=flat-square" alt="100% Self-Hosted" />
+  <img src="https://img.shields.io/badge/hosting-100%25%20self--hosted-1e2c27?style=flat-square" alt="100% Self-Hosted" />
+</p>
+
+<h3>One user. One long-lived autonomous assistant. One continuous timeline.</h3>
+
+<p>
+  Delegate tasks in plain language, close your laptop, and walk away.<br />
+  Dao keeps working 24/7 on your own server — browsing, analyzing files, running schedules, and delivering finished results — notifying you only when work completes or needs your decision.
 </p>
 
 <p>
-  <strong>One user. One long-lived autonomous assistant. One continuous timeline — running 24/7 on your own server.</strong><br />
-  Close your laptop and walk away. Dao keeps browsing, researching, scheduling, and preparing deliverables in the background, notifying you only when it finishes or needs your decision.
+  <a href="#see-dao-in-action">Demo</a> &nbsp;·&nbsp;
+  <a href="#living-3d-ink-presence">3D Ink Presence</a> &nbsp;·&nbsp;
+  <a href="#why-dao">Why Dao</a> &nbsp;·&nbsp;
+  <a href="#capabilities">Capabilities</a> &nbsp;·&nbsp;
+  <a href="#architecture--security">Architecture &amp; Security</a> &nbsp;·&nbsp;
+  <a href="#quickstart">Quickstart</a> &nbsp;·&nbsp;
+  <a href="#documentation">Docs</a>
 </p>
 
 </div>
@@ -27,30 +40,80 @@
 
 ## See Dao in Action
 
+> Recorded end-to-end on a clean local Dao workspace — attaching `春季预订.csv`, generating a structured allocation table and downloadable deliverable, pausing at a human approval gate, and switching models via auto-discovery and subscription login.
+
 <div align="center">
-  <img src="docs/assets/dao-demo-workspace.gif" alt="Dao Interactive Workspace Demo — Attachments, Cloud Browser, Deliverables, Approval & OAuth Models" width="840" />
+  <img src="docs/assets/dao-demo-workspace.gif" alt="Dao Interactive Workspace Demo — File Attachments, Structured Deliverables, Human Approval Gate, Model Discovery & Subscription Login" width="880" />
 </div>
 
 <br />
 
 <table>
   <tr>
-    <td width="210" align="center" valign="middle">
-      <img src="docs/assets/dao-icon-motion.gif" alt="Dao 3D WebGL Ink-in-Water App Icon" width="168" />
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/dao-approval.png"><img src="docs/assets/dao-approval.png" alt="Deliverable card and one-click human approval gate" width="100%" /></a>
+      <br />
+      <sub><strong>Deliverables &amp; Approval Gate</strong><br />Preview/download outputs and confirm side effects</sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/dao-models.png"><img src="docs/assets/dao-models.png" alt="Automatic model discovery and inline search dropdown" width="100%" /></a>
+      <br />
+      <sub><strong>Auto Model Discovery</strong><br />Fetch &amp; filter models from OpenAI / Anthropic gateways</sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <a href="docs/assets/dao-accounts.png"><img src="docs/assets/dao-accounts.png" alt="Built-in OAuth login for Codex, Claude Code, Copilot and Kimi" width="100%" /></a>
+      <br />
+      <sub><strong>Direct Subscription Login</strong><br />Encrypted OAuth for Codex, Claude, Copilot &amp; Kimi</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Living 3D Ink Presence
+
+<table>
+  <tr>
+    <td width="220" align="center" valign="middle">
+      <img src="docs/assets/dao-icon-motion.gif" alt="Dao 3D WebGL Ink-in-Water App Icon" width="192" />
     </td>
     <td valign="middle">
-      <h3>Living 3D Ink-in-Water Presence</h3>
       <p>
-        Instead of a noisy developer console or a cartoonish bot avatar, Dao renders a real-time <strong>3D volumetric WebGL ink-in-water presence</strong> (<em>InkOrb</em>) that shifts fluidly across states:
+        Instead of a noisy developer console or static bot avatar, Dao renders a real-time <strong>3D volumetric WebGL ink-in-water presence</strong> (<em>InkOrb</em>) across Web and the native macOS app:
       </p>
-      <ul>
-        <li><strong>Idle</strong> — calm, breathing Xuan-paper ink plume ready for delegation.</li>
-        <li><strong>Working</strong> — swirling Taiji-like vortex while running background tools &amp; cloud browsing.</li>
-        <li><strong>Waiting</strong> — warm cinnabar-vermilion ripple signaling a human approval, login, or takeover.</li>
-        <li><strong>Done</strong> — gentle ink diffusion settling back once deliverables arrive.</li>
-      </ul>
+      <table>
+        <thead>
+          <tr>
+            <th align="left">State</th>
+            <th align="left">Visual Expression</th>
+            <th align="left">Meaning</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Idle</strong></td>
+            <td>Calm, breathing Xuan-paper ink plume</td>
+            <td>Ready for delegation</td>
+          </tr>
+          <tr>
+            <td><strong>Working</strong></td>
+            <td>Swirling Taiji-like volumetric vortex</td>
+            <td>Running background tools or cloud browser</td>
+          </tr>
+          <tr>
+            <td><strong>Waiting</strong></td>
+            <td>Warm cinnabar-vermilion ripple</td>
+            <td>Needs your approval, login, or live takeover</td>
+          </tr>
+          <tr>
+            <td><strong>Done</strong></td>
+            <td>Gentle ink diffusion settling back</td>
+            <td>Deliverables ready in your timeline</td>
+          </tr>
+        </tbody>
+      </table>
       <p>
-        Native <strong>macOS Desktop App</strong> with frameless traffic-light chrome, built-in userspace private mesh (<code>tsnet</code>, zero system VPN required), and matching WebGL-rendered app icon.
+        Pairs with the native <strong>macOS Desktop App (<code>Dao.app</code>)</strong> — frameless traffic-light chrome, matching WebGL-rendered icon, native notifications, and built-in userspace private mesh (<code>tsnet</code>) requiring zero system VPN changes.
       </p>
     </td>
   </tr>
@@ -60,77 +123,65 @@
 
 ## Why Dao
 
-- **CLI agents are fragile**: close your terminal and the task dies; no durable queue, no scheduled check-ins, no remote browser takeover, and no audited boundary for risky actions.
-- **Multi-bot platforms are bloated**: dozens of threads, bot handoffs, and admin dashboards turn a personal assistant into a second job.
-- **Cloud assistants lock you in**: Dao brings the clean single-timeline autonomous assistant experience to **your own hardware, your own private mesh, and your own AI accounts** with zero dependency on any Dao cloud service.
+| Capability | Terminal CLI Agents | Multi-Bot Platforms | Closed Cloud Assistants | **Dao** |
+| :--- | :---: | :---: | :---: | :---: |
+| Keeps running after closing laptop | No | Partial | Yes | **Yes (24/7 server)** |
+| Single continuous timeline (zero thread sprawl) | No | No | Partial | **Yes** |
+| Live headful browser takeover &amp; blind password fill | No | Rare | Yes | **Yes (CDP Isolated World)** |
+| Explicit human approval gate &amp; global kill switch | Partial | Partial | Limited | **Yes (`Cmd+Shift+K`)** |
+| 100% self-hosted with private WireGuard mesh | Local only | Self-hostable | No | **Yes (Headscale + DERP)** |
+| Subscription OAuth + OpenAI / Anthropic gateways | Partial | API keys only | Locked | **Yes (both)** |
 
 ---
 
-## Key Capabilities
+## Capabilities
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h4>Continuous Single-Timeline Runtime</h4>
-      <ul>
-        <li>Durable SQLite WAL timeline with cursor pagination &amp; incremental SSE replay</li>
-        <li>Mid-run live steering without aborting the active job</li>
-        <li>Long-term memory (<code>MEMORY.md</code> + FTS5) with automatic pre-compaction archiving</li>
-        <li>Timezone-aware cron &amp; one-shot scheduler with misfire catch-up and cheap shell gates</li>
-      </ul>
-    </td>
-    <td width="50%" valign="top">
-      <h4>Attachments, Cloud Browser &amp; Deliverables</h4>
-      <ul>
-        <li>Drag-and-drop, paste, or pick <strong>any file type</strong> (images, PDF, Office, CSV, ZIP, code); multimodal models see images natively</li>
-        <li>Headful Xvfb Chromium with single-tab reuse, chronological inline preview cards &amp; fullscreen live takeover</li>
-        <li><strong>CDP Isolated World Blind Fill</strong>: enter passwords/OTPs without secrets ever entering LLM context</li>
-        <li>First-class <code>deliver_file</code> cards with in-chat preview &amp; authenticated download</li>
-      </ul>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h4>Flexible AI Models &amp; Subscription Login</h4>
-      <ul>
-        <li>Built on official <strong>Pi SDK</strong> (no reinvented tool loop)</li>
-        <li><strong>Automatic model discovery</strong> (<code>/v1/models</code>) for OpenAI-compatible &amp; Anthropic-compatible gateways</li>
-        <li>Built-in <strong>OAuth subscription login</strong> for <strong>Codex (ChatGPT Plus/Pro)</strong>, <strong>Claude Code (Claude Pro/Max)</strong>, <strong>GitHub Copilot</strong>, and <strong>Kimi Code</strong></li>
-        <li>Multi-provider failover with strict <code>private → external</code> data-boundary isolation</li>
-      </ul>
-    </td>
-    <td width="50%" valign="top">
-      <h4>Zero-Trust Mesh &amp; Defense in Depth</h4>
-      <ul>
-        <li>Self-hosted <strong>Headscale + embedded DERP</strong> (<code>443/tcp</code> &amp; <code>3478/udp</code>); no public Web/API port needed</li>
-        <li>Desktop bundles a userspace <code>tsnet</code> helper — paste one <code>dao://join</code> link and connect without touching system Tailscale</li>
-        <li>Control Plane (<code>dao</code>) and Agent Workstation (<code>sandbox</code>) split into isolated containers &amp; networks</li>
-        <li>3-tier encrypted Secrets Vault (<code>auto</code> / <code>ask</code> / <code>never</code>), MCP Host, and Desktop global kill switch (<code>Cmd+Shift+K</code>)</li>
-      </ul>
-    </td>
-  </tr>
-</table>
+### 1. Continuous Single-Timeline Runtime
+- **Durable State &amp; Replay**: SQLite WAL timeline with cursor pagination and incremental SSE catch-up across Web and Desktop devices.
+- **Live Mid-Run Steering**: Send follow-up instructions while a job is running without aborting or losing context.
+- **Real Long-Term Memory**: Structured `MEMORY.md` + SQLite FTS5 full-text recall, plus automatic pre-compaction archiving before long sessions grow bloated.
+- **Timezone-Aware Automation**: Recurring cron and one-shot scheduled jobs with misfire catch-up, failure alerting, auto-pause, and lightweight shell pre-checks.
+
+### 2. Attachments, Cloud Browser &amp; Deliverables
+- **Arbitrary File Uploads**: Pick, drag-and-drop, or paste images, PDFs, Office docs, CSVs, ZIPs, or source files; multimodal models inspect images natively.
+- **Takeover-Ready Cloud Browser**: Headful Xvfb Chromium with single-tab reuse, chronological inline preview cards, and one-click fullscreen human takeover.
+- **Blind Credential Fill**: Passwords and OTPs are injected via a CDP Isolated World directly into the target page — secrets never enter chat history, logs, or LLM context.
+- **First-Class Deliverables**: Files produced via `deliver_file` appear as clean preview and authenticated download cards directly in the conversation.
+
+### 3. Open AI Runtime &amp; Subscription Accounts
+- **Official Pi SDK Core**: Built directly on `@earendil-works/pi-coding-agent` without reinventing an agent loop.
+- **Automatic Model Discovery**: Query `/v1/models` on OpenAI-compatible and Anthropic-compatible gateways with inline search filtering.
+- **Built-In Subscription Login**: Encrypted OAuth flows with auto-refresh for **Codex (ChatGPT Plus/Pro)**, **Claude Code (Claude Pro/Max)**, **GitHub Copilot**, and **Kimi Code**.
+- **Strict Failover Boundary**: Automatic failover across configured providers while strictly preventing `private` model jobs from spilling over to external public endpoints.
+
+### 4. Zero-Trust Private Mesh &amp; Defense in Depth
+- **No Public Web/API Port**: Self-hosted **Headscale + embedded DERP** needs only `443/tcp` and `3478/udp`; all control-plane traffic stays inside WireGuard and Unix sockets.
+- **One-Link Desktop Join**: Paste a `dao://join` link into `Dao.app` to connect via the bundled userspace `tsnet` helper without touching your host's Tailscale setup.
+- **Encrypted Vault &amp; Extensibility**: 3-tier Secrets Vault (`auto` / `ask` / `never`), standard MCP Host (Streamable HTTP / Stdio), and local Desktop CUA with explicit lease &amp; `Cmd+Shift+K` kill switch.
 
 ---
 
-## Architecture & Security Boundary
+## Architecture &amp; Security
 
 <div align="center">
   <img src="docs/assets/dao-architecture.svg" alt="Dao Zero-Trust Self-Hosted Architecture" width="880" />
 </div>
 
-### Honest Security Boundaries
-- **Control Plane vs. Workstation Isolation**: In Docker / Private Mesh modes, the Control Plane (`dao`) owns `dao.db`, encrypted provider keys, OAuth tokens, and the Secrets Vault, while the Agent Workstation (`sandbox`, housing the execution shell and headful Chromium) has **zero access** to `/data`, API keys, or host PIDs, and is blocked from reaching internal control-plane endpoints.
-- **Shared Workstation Boundary (Deploy on a Clean Host)**: To keep file workflows (`browser_upload`, `/workspace/uploads/`, `/workspace/downloads/`) seamless, the sandbox shell and cloud browser share `/workspace` inside the workstation container. We recommend deploying Dao on a dedicated clean host and avoiding banking/root cloud consoles in the same browser session as untrusted scripts.
-- **Native Local Mode**: Defaults to `confirm-writes` (per-action approval) with local kernel caller verification and high-risk command guards; use Docker mode for autonomous execution.
+<br />
+
+| Layer / Mode | Isolation Guarantee | Recommended Practice |
+| :--- | :--- | :--- |
+| **Control Plane (`dao`) vs. Workstation (`sandbox`)** | Control Plane exclusively owns `dao.db`, AES-256-GCM provider keys, OAuth tokens, and the Secrets Vault. The Workstation container has **zero access** to `/data`, API keys, host PIDs, or internal control-plane endpoints. | Preferred production deployment via `./install.sh docker` or `./install.sh mesh`. |
+| **Shared `/workspace` inside Workstation** | Sandbox shell and headful Chromium share `/workspace` so attachments, `browser_upload`, and `/workspace/downloads/` work seamlessly without manual transfers. | Deploy on a dedicated clean server; avoid logging into banking or root cloud consoles alongside untrusted scripts. |
+| **Native Local Mode (`native-local`)** | Defaults to `confirm-writes` (per-action confirmation) with kernel local-caller verification and high-risk command guards, without OS-level container isolation. | Great for local trial; switch to Docker / Private Mesh for autonomous 24/7 execution. |
 
 ---
 
 <a id="quickstart"></a>
 
-## Quickstart (3 Self-Hosted Modes)
+## Quickstart
 
-All modes ship with the official Pi SDK pre-bundled (no separate Agent CLI needed) and support domestic mirror acceleration out of the box.
+All modes bundle the official Pi SDK (no separate Agent CLI required) and support domestic mirror acceleration out of the box.
 
 ### 1. Local Quick Trial (macOS / Linux)
 ```bash
@@ -138,61 +189,72 @@ git clone https://github.com/Joeycz/dao.git && cd dao
 ./install.sh local
 ```
 
-### 2. Full Docker Deployment (Recommended for NAS / Home Server / VPS)
+### 2. Full Docker Deployment (NAS / Home Server / VPS)
 ```bash
 git clone https://github.com/Joeycz/dao.git && cd dao
 ./install.sh docker
-# Zero-SSH Ubuntu 24.04 cloud provisioning: paste deploy/cloud-init.yaml into User Data
+# Zero-SSH Ubuntu 24.04 cloud init: paste deploy/cloud-init.yaml into your provider's User Data
 ```
 
 ### 3. Self-Hosted Private Mesh (Headscale + Embedded DERP)
-Shares the exact same business data volumes as Docker local mode — switch back and forth without losing history, memories, or credentials.
+Reuses the exact same business data volumes as Docker local mode — switch freely without losing history, memories, or credentials.
 ```bash
-# Automatic ACME TLS on 443/tcp + STUN on 3478/udp
+# Direct ACME TLS on 443/tcp + STUN on 3478/udp
 ./install.sh mesh mesh.example.com
 
-# Behind an existing reverse proxy (Nginx / Caddy)
+# Behind an existing Nginx / Caddy reverse proxy
 DAO_MESH_TLS=proxy ./deploy/mesh/mesh.sh up mesh.example.com
 
-# Generate one-click join link for Dao Desktop & one-time pairing code
+# Generate one-click join link & one-time pairing code for Dao Desktop
 ./deploy/mesh/mesh.sh join-link
 ```
 
 ### 4. macOS Desktop App
 ```bash
-npm run desktop          # Run in development mode
-npm run desktop:package  # Build standalone macOS Dao.app with built-in tsnet & WebGL icon
+npm --prefix packages/desktop install
+./scripts/build-mesh-helper.sh    # Builds bundled tsnet helper (requires Go; needed for Private Mesh)
+npm run desktop                   # Launch in development mode
+npm run desktop:package           # Package standalone macOS Dao.app with WebGL icon
 ```
 
-### 5. Day-2 Operations & Maintenance
+<details>
+<summary><strong>Day-2 Operations, Online Backup &amp; Maintenance</strong></summary>
+
 ```bash
-./install.sh status               # Service health & status
-./install.sh doctor               # Check SQLite, sandbox, Chromium, provider & disk
-./install.sh backup               # Online SQLite VACUUM INTO snapshot + SHA-256 checksum
-./install.sh restore <file.tar.gz> # Verified restore (revokes stale device sessions)
-./install.sh update               # Auto-backup first, then rebuild & restart
-./install.sh pair [device-name]   # Issue 10-minute one-time pairing link
+./install.sh status                # Container & service status
+./install.sh doctor                # Verify SQLite, sandbox, Chromium, provider & disk health
+./install.sh backup                # Online SQLite VACUUM INTO snapshot + SHA-256 checksum
+./install.sh restore <file.tar.gz> # Verified restore (revokes stale device sessions by default)
+./install.sh update                # Auto-backup first, then rebuild & restart cleanly
+./install.sh pair [device-name]    # Issue a 10-minute one-time device pairing link
 ```
 
----
+</details>
 
-## Development & Verification
+<details>
+<summary><strong>Development &amp; Automated Verification (88 Tests)</strong></summary>
 
 ```bash
 npm run check   # Strict TypeScript check
 npm test        # Build web bundle & run all 88 automated tests
 ```
 
-## Documentation
-
-- [01 — Landscape & Benchmark Research](docs/01-landscape-and-benchmark-research.md)
-- [02 — Architecture, Executor, Private Mesh & Zero-Trust Design](docs/02-architecture-and-security-design.md)
-- [03 — Tech Stack, Engineering Inventory & Roadmap](docs/03-tech-stack-and-phased-roadmap.md)
-- [04 — Mobile v1 Protocol, Restart Recovery & Mesh Evolution](docs/04-mobile-protocol-and-v09-architecture.md)
-- [Interactive Architecture Diagram](docs/architecture-diagram.html)
+</details>
 
 ---
 
-## License
+## Documentation
 
-[MIT](LICENSE) © 2026 Cheng Zheng
+| Document | Topic |
+| :--- | :--- |
+| [01 — Landscape &amp; Benchmark Research](docs/01-landscape-and-benchmark-research.md) | Product benchmarks and architectural lessons |
+| [02 — Architecture &amp; Zero-Trust Design](docs/02-architecture-and-security-design.md) | Executor isolation, Headscale private mesh, Vault &amp; approval model |
+| [03 — Tech Stack &amp; Roadmap](docs/03-tech-stack-and-phased-roadmap.md) | Engineering inventory and release progression |
+| [04 — Mobile v1 Protocol &amp; Restart Recovery](docs/04-mobile-protocol-and-v09-architecture.md) | Cross-client API contract, long-job recovery &amp; mesh evolution |
+| [Interactive Architecture Diagram](docs/architecture-diagram.html) | Standalone interactive visual blueprint |
+
+---
+
+<div align="center">
+  <a href="LICENSE">MIT License</a> © 2026 Cheng Zheng
+</div>
