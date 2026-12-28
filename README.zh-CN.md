@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="#快速部署">
-  <img src="docs/assets/dao-hero.gif" alt="道（Dao）— 100% 自部署个人自主智能体" width="880" />
+  <img src="docs/assets/dao-hero.gif" alt="Dao — 100% 自部署个人自主智能体" width="880" />
 </a>
 
 <br />
@@ -40,7 +40,15 @@
 
 ## 界面与实操演示
 
-> 基于干净隔离的本地 Dao 实例端到端实录：上传 `春季预订.csv` 附件 → 生成配货对比表格与可下载交付物 → 关键外发前触发人工审批确认 → 设置页自动获取可用模型与订阅账号直连。
+### 1. 云端浏览器、隐私盲填登录与三栏实时接管
+> 基于 1280×800 宽屏窗口使用 Openscreen 实录：Dao 打开供应商后台 → 遇登录页弹出 **CDP 隔离环境隐私盲填**（密码直填网页，不进对话与模型上下文）→ 全屏云端浏览器人工核验与交还 → 三栏同屏查看实时浏览器与低库存报告。
+
+<div align="center">
+  <img src="docs/assets/dao-demo-browser.gif" alt="Dao 云端浏览器演示：时间线实时预览卡、隐私盲填登录、全屏接管与三栏同屏工作台" width="880" />
+</div>
+
+### 2. 附件上传、正式交付物、人工审批与模型/账号直连
+> 上传 `春季预订.csv` 附件 → 生成配货对比表格与可下载交付物 → 关键外发前触发人工审批确认 → 设置页自动获取可用模型与主流订阅账号 OAuth 直连。
 
 <div align="center">
   <img src="docs/assets/dao-demo-workspace.gif" alt="Dao 完整交互实录：附件上传、结构化交付物、人工审批门禁、模型自动发现与订阅账号直连" width="880" />
@@ -50,17 +58,24 @@
 
 <table>
   <tr>
-    <td width="33.3%" align="center" valign="top">
+    <td width="50%" align="center" valign="top">
+      <a href="docs/assets/dao-browser.png"><img src="docs/assets/dao-browser.png" alt="三栏工作台：对话时间线、浏览器卡片与右侧实时云端浏览器同屏" width="100%" /></a>
+      <br />
+      <sub><strong>云端浏览器与三栏同屏工作台</strong><br />对话内实时预览卡与右侧可交互浏览器无缝联动</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
       <a href="docs/assets/dao-approval.png"><img src="docs/assets/dao-approval.png" alt="结构化交付物卡片与人工审批确认界面" width="100%" /></a>
       <br />
       <sub><strong>正式交付物与审批门禁</strong><br />对话内直接预览下载，外发/高危操作先确认</sub>
     </td>
-    <td width="33.3%" align="center" valign="top">
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
       <a href="docs/assets/dao-models.png"><img src="docs/assets/dao-models.png" alt="自动获取可用模型列表并实时检索切换" width="100%" /></a>
       <br />
       <sub><strong>自动获取模型列表</strong><br />兼容 OpenAI / Anthropic 协议与自建网关</sub>
     </td>
-    <td width="33.3%" align="center" valign="top">
+    <td width="50%" align="center" valign="top">
       <a href="docs/assets/dao-accounts.png"><img src="docs/assets/dao-accounts.png" alt="Codex、Claude Code、GitHub Copilot 与 Kimi 订阅账号直连" width="100%" /></a>
       <br />
       <sub><strong>主流订阅账号直连</strong><br />Codex / Claude / Copilot / Kimi 加密续期</sub>
@@ -123,7 +138,7 @@
 
 ## 为什么选择 Dao
 
-| 关键维度 | 终端 CLI 智能体 | 多 Bot / 多会话平台 | 闭源云端助理 | **Dao（道）** |
+| 关键维度 | 终端 CLI 智能体 | 多 Bot / 多会话平台 | 闭源云端助理 | **Dao** |
 | :--- | :---: | :---: | :---: | :---: |
 | 合盖离机后继续在后台跑完 | 不支持 | 部分支持 | 支持 | **支持（7×24 服务器）** |
 | 单时间线零心智负担（无会话海） | 不支持 | 不支持 | 部分支持 | **原生单时间线** |

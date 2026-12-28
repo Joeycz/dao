@@ -40,7 +40,15 @@
 
 ## See Dao in Action
 
-> Recorded end-to-end on a clean local Dao workspace — attaching `春季预订.csv`, generating a structured allocation table and downloadable deliverable, pausing at a human approval gate, and switching models via auto-discovery and subscription login.
+### 1. Live Cloud Browser, Blind Credential Fill &amp; Human Takeover
+> Recorded on a 1280×800 Dao workspace with Openscreen — Dao opens an internal supplier portal, pauses at the login page with a **CDP Isolated World Blind Fill** modal (credentials never enter chat or LLM context), hands over the fullscreen live browser, and returns to a 3-column split view with a structured low-stock summary.
+
+<div align="center">
+  <img src="docs/assets/dao-demo-browser.gif" alt="Dao Cloud Browser Demo — Live Preview Card, CDP Isolated World Blind Fill, Fullscreen Takeover & 3-Column Workspace" width="880" />
+</div>
+
+### 2. Attachments, Structured Deliverables, Approval Gate &amp; Models
+> Attaching `春季预订.csv`, generating a structured allocation table and downloadable deliverable, confirming an external send at the approval gate, and configuring models via auto-discovery and subscription login.
 
 <div align="center">
   <img src="docs/assets/dao-demo-workspace.gif" alt="Dao Interactive Workspace Demo — File Attachments, Structured Deliverables, Human Approval Gate, Model Discovery & Subscription Login" width="880" />
@@ -50,17 +58,24 @@
 
 <table>
   <tr>
-    <td width="33.3%" align="center" valign="top">
+    <td width="50%" align="center" valign="top">
+      <a href="docs/assets/dao-browser.png"><img src="docs/assets/dao-browser.png" alt="3-column workspace with live cloud browser drawer and inline preview card" width="100%" /></a>
+      <br />
+      <sub><strong>Live Cloud Browser &amp; 3-Column Split View</strong><br />Inline timeline card synced side-by-side with interactive Chromium</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
       <a href="docs/assets/dao-approval.png"><img src="docs/assets/dao-approval.png" alt="Deliverable card and one-click human approval gate" width="100%" /></a>
       <br />
-      <sub><strong>Deliverables &amp; Approval Gate</strong><br />Preview/download outputs and confirm side effects</sub>
+      <sub><strong>Deliverables &amp; Approval Gate</strong><br />Preview/download outputs and confirm external side effects</sub>
     </td>
-    <td width="33.3%" align="center" valign="top">
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
       <a href="docs/assets/dao-models.png"><img src="docs/assets/dao-models.png" alt="Automatic model discovery and inline search dropdown" width="100%" /></a>
       <br />
       <sub><strong>Auto Model Discovery</strong><br />Fetch &amp; filter models from OpenAI / Anthropic gateways</sub>
     </td>
-    <td width="33.3%" align="center" valign="top">
+    <td width="50%" align="center" valign="top">
       <a href="docs/assets/dao-accounts.png"><img src="docs/assets/dao-accounts.png" alt="Built-in OAuth login for Codex, Claude Code, Copilot and Kimi" width="100%" /></a>
       <br />
       <sub><strong>Direct Subscription Login</strong><br />Encrypted OAuth for Codex, Claude, Copilot &amp; Kimi</sub>
