@@ -360,6 +360,67 @@ export type JobsPage = {
   jobs: Job[]
 }
 
+export type TimelineEpisodeEntry = {
+  kind: 'episode'
+  key: string
+  dayKey: string
+  title: string
+  preview: string
+  turnCount: number
+  firstSeq: number
+  lastSeq: number
+  firstJobId: string
+  lastJobId: string
+  startedAt: number
+  endedAt: number
+  timeLabel: string
+  hasActive: boolean
+  hasError: boolean
+}
+
+export type TimelineScheduleRunRef = {
+  seq: number
+  jobId: string
+  createdAt: number
+  timeLabel: string
+  status: JobStatus
+  scheduleName: string
+}
+
+export type TimelineScheduleGroupEntry = {
+  kind: 'schedule_group'
+  key: string
+  dayKey: string
+  familyName: string
+  runCount: number
+  failedCount: number
+  firstSeq: number
+  lastSeq: number
+  firstJobId: string
+  lastJobId: string
+  startedAt: number
+  endedAt: number
+  timeLabel: string
+  hasActive: boolean
+  runs: TimelineScheduleRunRef[]
+}
+
+export type TimelineDirectoryEntry = TimelineEpisodeEntry | TimelineScheduleGroupEntry
+
+export type TimelineDayGroup = {
+  dayKey: string
+  dayLabel: string
+  episodeCount: number
+  scheduleRunCount: number
+  entries: TimelineDirectoryEntry[]
+}
+
+export type DailyTimelineIndex = {
+  timeZone: string
+  totalJobs: number
+  days: TimelineDayGroup[]
+}
+
 export type ProviderStatus = {
   executor: string
   baseUrl: string

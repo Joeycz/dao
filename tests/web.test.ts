@@ -210,6 +210,13 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
   get('.drawer-toggle').click()
   await t.waitFor(() => assert.match(get('.audit-list')?.textContent ?? '', /已允许一次 · 计划\.md/))
 
+  // Open left daily conversation directory and verify day-grouped episode renders and is clickable.
+  get('.dir-toggle').click()
+  await t.waitFor(() => assert.ok(get('.timeline-dir .dir-day')))
+  await t.waitFor(() => assert.match(get('.timeline-dir')?.textContent ?? '', /本周计划/))
+  get('.timeline-dir-close').click()
+  await t.waitFor(() => assert.ok(!get('.timeline-dir')))
+
   // Online header keeps minimal chrome: no redundant browser chip or online status pill.
   assert.equal(get('.stage-chip'), null)
   assert.equal(get('.connection'), null)

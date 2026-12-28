@@ -7,6 +7,7 @@ import type {
   BlindInputRequest,
   BrowserTakeoverRequest,
   CompactionRecord,
+  DailyTimelineIndex,
   DeployProfile,
   DiscoveredModel,
   ExecutionMode,
@@ -45,6 +46,27 @@ export function requestId() {
 
 const headers = { 'X-Dao-Client': 'web' }
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  parentSignal?: AbortSignal,
+): Promise<Response> {
+  const ac = new AbortController()
+  const onParentAbort = () => ac.abort(parentSignal?.reason)
+  if (parentSignal) {
+    if (parentSignal.aborted) ac.abort(parentSignal.reason)
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true })
+  }
+  const timer = window.setTimeout(() => ac.abort(new Error('timeout')), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: ac.signal })
+  } finally {
+    window.clearTimeout(timer)
+    parentSignal?.removeEventListener('abort', onParentAbort)
+  }
+}
+
 export interface SteerNote {
   note: string
   at: number
@@ -56,6 +78,7 @@ export interface ClientState {
   model: string
   baseUrl: string
   api: ProviderApi
+  userTimeZone: string | null
   configured: boolean
   providerLocked: boolean
   executionMode: ExecutionMode
@@ -92,6 +115,11 @@ export function useServer() {
   const [error, setError] = useState('')
   const [revision, refresh] = useState(0)
   const [loadingMore, setLoadingMore] = useState(false)
+  const [detachedHistory, setDetachedHistory] = useState(false)
+  const stateRef = useRef<ClientState | undefined>(undefined)
+  stateRef.current = state
+  const detachedHistoryRef = useRef(false)
+  detachedHistoryRef.current = detachedHistory
   const lastEventIdRef = useRef(0)
   const bootIdRef = useRef('')
   const lastAliveAtRef = useRef(0)
@@ -104,6 +132,7 @@ export function useServer() {
     lastEventIdRef.current = 0
     bootIdRef.current = ''
     setState(undefined)
+    setDetachedHistory(false)
     setPhase('pair')
   }
 
@@ -132,8 +161,12 @@ export function useServer() {
     }
 
     async function loadInitial(): Promise<JobsPage | null> {
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
-      const response = await fetch('/api/jobs?limit=30&includeThinking=0', { headers, signal, cache: 'no-store' })
+      const response = await fetchWithTimeout(
+        '/api/jobs?limit=30&includeThinking=0',
+        { headers, cache: 'no-store' },
+        30_000,
+        controller.signal,
+      )
       if (response.status === 401) {
         awaitingPair = true
         unpair()
@@ -159,6 +192,7 @@ export function useServer() {
         model: page.model,
         baseUrl: page.baseUrl,
         api: page.api ?? 'openai-completions',
+        userTimeZone: page.userTimeZone ?? null,
         configured: page.configured,
         providerLocked: page.providerLocked,
         executionMode: page.executionMode,
@@ -549,6 +583,10 @@ export function useServer() {
         return { status: 'failed' }
       }
       if (path === '/pair' || path === '/logout') refresh(v => v + 1)
+      else if (path === '/jobs' && detachedHistoryRef.current) {
+        setDetachedHistory(false)
+        refresh(v => v + 1)
+      }
       return { status: 'ok', data: payload as T }
     } catch {
       if (path !== '/jobs') setError('未收到服务器确认，请检查连接后重试。')
@@ -560,11 +598,11 @@ export function useServer() {
     if (!state?.hasMore || !state.nextBefore || loadingMore) return
     setLoadingMore(true)
     try {
-      const response = await fetch(`/api/jobs?before=${state.nextBefore}&limit=30&includeThinking=0`, {
-        headers,
-        cache: 'no-store',
-        signal: AbortSignal.timeout(30_000),
-      })
+      const response = await fetchWithTimeout(
+        `/api/jobs?before=${state.nextBefore}&limit=30&includeThinking=0`,
+        { headers, cache: 'no-store' },
+        30_000,
+      )
       if (!response.ok) return
       const older = await response.json() as JobsPage
       setState(current => {
@@ -805,8 +843,93 @@ export function useServer() {
     } : current)
   }, [])
 
+  const getTimelineIndex = useCallback(async (query = '', days = 90): Promise<DailyTimelineIndex | null> => {
+    try {
+      const qs = new URLSearchParams({ days: String(days) })
+      if (query.trim()) qs.set('q', query.trim())
+      const response = await fetchWithTimeout(
+        `/api/timeline/index?${qs.toString()}`,
+        { headers, cache: 'no-store' },
+        20_000,
+      )
+      if (!response.ok) return null
+      return await response.json() as DailyTimelineIndex
+    } catch {
+      return null
+    }
+  }, [])
+
+  const jumpToJob = useCallback(async (targetSeq: number, targetJobId: string): Promise<boolean> => {
+    const cur = stateRef.current
+    if (!cur) return false
+    if (cur.jobs.some(j => j.id === targetJobId)) return true
+    const oldestSeq = cur.jobs[0]?.seq
+    try {
+      if (!detachedHistoryRef.current && oldestSeq !== undefined && targetSeq < oldestSeq && oldestSeq - targetSeq <= 200) {
+        const untilSeq = Math.max(1, targetSeq - 2)
+        const response = await fetchWithTimeout(
+          `/api/jobs?before=${oldestSeq}&untilSeq=${untilSeq}&includeThinking=0`,
+          { headers, cache: 'no-store' },
+          30_000,
+        )
+        if (!response.ok) return false
+        const older = await response.json() as JobsPage
+        setState(current => {
+          if (!current) return current
+          const seen = new Set(current.jobs.map(j => j.id))
+          const prefix = older.jobs.filter(j => !seen.has(j.id))
+          return {
+            ...current,
+            hasMore: older.hasMore,
+            nextBefore: older.nextBefore,
+            jobs: [...prefix, ...current.jobs],
+          }
+        })
+        return true
+      }
+
+      const response = await fetchWithTimeout(
+        `/api/jobs?around=${targetSeq}&limit=60&includeThinking=0`,
+        { headers, cache: 'no-store' },
+        30_000,
+      )
+      if (!response.ok) return false
+      const aroundPage = await response.json() as JobsPage
+      setDetachedHistory(true)
+      setState(current => current ? {
+        ...current,
+        hasMore: aroundPage.hasMore,
+        nextBefore: aroundPage.nextBefore,
+        jobs: aroundPage.jobs,
+      } : current)
+      return true
+    } catch {
+      return false
+    }
+  }, [])
+
+  const reloadLatest = useCallback(async () => {
+    try {
+      const response = await fetchWithTimeout(
+        '/api/jobs?limit=30&includeThinking=0',
+        { headers, cache: 'no-store' },
+        30_000,
+      )
+      if (!response.ok) return
+      const latest = await response.json() as JobsPage
+      setDetachedHistory(false)
+      setState(current => current ? {
+        ...current,
+        hasMore: latest.hasMore,
+        nextBefore: latest.nextBefore,
+        jobs: latest.jobs,
+      } : current)
+    } catch { /* ignore */ }
+  }, [])
+
   return {
     state, phase, error, setError, post, loadMore, loadingMore, getArtifact,
+    detachedHistory, getTimelineIndex, jumpToJob, reloadLatest,
     uploadFile, discoverModels, listOAuthProviders, getOAuthFlow,
     listSessions, listMemories, listVaultAndMcp, listSchedules, listAudit, applyProvider,
   }
@@ -814,6 +937,8 @@ export function useServer() {
 
 export type Post = ReturnType<typeof useServer>['post']
 export type GetArtifact = ReturnType<typeof useServer>['getArtifact']
+export type GetTimelineIndex = ReturnType<typeof useServer>['getTimelineIndex']
+export type JumpToJob = ReturnType<typeof useServer>['jumpToJob']
 export type UploadFile = ReturnType<typeof useServer>['uploadFile']
 export type DiscoverModels = ReturnType<typeof useServer>['discoverModels']
 export type ListOAuthProviders = ReturnType<typeof useServer>['listOAuthProviders']

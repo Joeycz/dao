@@ -1543,15 +1543,36 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       return ok
     })
 
+    api.get('/timeline/index', async req => {
+      const query = z.object({
+        days: z.coerce.number().int().min(1).max(365).optional(),
+        q: z.string().max(120).optional(),
+        tz: z.string().max(64).optional(),
+      }).parse(req.query)
+      return timeline.dailyIndex({
+        days: query.days,
+        query: query.q,
+        timeZone: query.tz || scheduler.getUserTimeZone(),
+      })
+    })
+
     api.get('/jobs', async req => {
       await refreshSandboxHealth()
       const query = z.object({
         before: z.coerce.number().int().positive().optional(),
+        untilSeq: z.coerce.number().int().positive().optional(),
+        around: z.coerce.number().int().positive().optional(),
         limit: z.coerce.number().int().min(1).max(100).optional(),
         includeThinking: z.enum(['0', '1', 'false', 'true']).optional(),
       }).parse(req.query)
       const includeThinking = query.includeThinking !== '0' && query.includeThinking !== 'false'
-      const paged = timeline.page({ before: query.before, limit: query.limit, includeThinking })
+      const paged = timeline.page({
+        before: query.before,
+        untilSeq: query.untilSeq,
+        around: query.around,
+        limit: query.limit,
+        includeThinking,
+      })
       const p = provider.get()
       const response: JobsPage = {
         instanceId: auth.instanceId,

@@ -331,3 +331,57 @@ test('PiAdapter routes pre-tool narration directly into thinking without flashin
   assert.match(allThinking, /我先查看一下工作区目录结构。/)
   assert.match(allThinking, /Step 2 ready to summarize\./)
 })
+
+test('PiAdapter streams long final replies incrementally before stream completion while demoting rare long pre-tool text', async t => {
+  let releaseFinalTail: (() => void) | undefined
+  let sawMidStreamChunk = false
+  const { adapter, hooks, workspace } = await setup(t, (res, index) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    const send = (delta: object, finish_reason: string | null = null) => {
+      res.write(`data: ${JSON.stringify({ id: `m-stream-${index}`, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason }] })}\n\n`)
+    }
+    if (index === 0) {
+      // Rare long pre-tool preamble (>80 chars) followed by a tool call -> must safely demote via onPromoteOutputToThinking
+      send({ role: 'assistant', content: '这是一段很长的前置说明，已经超过了八十个字符的短前瞻阈值，用来验证即使罕见地提前进入流式输出，在模型随后决定调用工具时仍然会被安全回收到思考记录里而不会残留在最终正文中。' })
+      send({
+        tool_calls: [{ index: 0, id: 'call-ls-2', type: 'function', function: { name: 'ls', arguments: '{}' } }],
+      })
+      send({}, 'tool_calls')
+      res.end('data: [DONE]\n\n')
+    } else {
+      // Final reply: paragraph 1 + \n\n triggers live streaming BEFORE the final tail chunk is even sent!
+      send({ role: 'assistant', content: '对，没有出图模型的话，这库对你价值不大——核心卖点是一键出图。\n\n' })
+      send({ content: '不过如果只是当参考图库用，' })
+      new Promise<void>(resolve => { releaseFinalTail = resolve }).then(() => {
+        send({ content: '还有两条零成本的路子。' })
+        send({}, 'stop')
+        res.end('data: [DONE]\n\n')
+      })
+    }
+  })
+  writeFileSync(join(workspace, 'stream.txt'), 'ok')
+
+  let visibleSoFar = ''
+  let promoteCalls = 0
+  const runPromise = adapter.run({ jobId: 'j-live-stream', prompt: '分析这个项目' }, {
+    ...hooks,
+    onText: d => {
+      visibleSoFar += d
+      if (visibleSoFar.includes('不过如果只是当参考图库用') && releaseFinalTail) {
+        sawMidStreamChunk = true
+        releaseFinalTail()
+        releaseFinalTail = undefined
+      }
+    },
+    onPromoteOutputToThinking: () => {
+      promoteCalls++
+      visibleSoFar = ''
+    },
+  })
+
+  await runPromise
+  assert.equal(promoteCalls, 1, 'long pre-tool text must demote cleanly once tool call starts')
+  assert.equal(sawMidStreamChunk, true, 'final reply must stream tokens BEFORE upstream stream finishes')
+  assert.match(visibleSoFar, /对，没有出图模型的话/)
+  assert.match(visibleSoFar, /还有两条零成本的路子。/)
+})

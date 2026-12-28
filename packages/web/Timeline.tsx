@@ -5,6 +5,7 @@ import {
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { Approval, Job, JobAttachment, JobMediaArtifact, ToolActivity } from '../shared/protocol.ts'
+import { computeTimelineAnnotations, type TimelineTurnAnnotation } from '../shared/timeline-episodes.ts'
 import {
   computeTimelineBrowserPlan,
   extractHost,
@@ -448,8 +449,10 @@ function QuestionAttachments({ items }: { items: JobAttachment[] }) {
   </div>
 }
 
-const Turn = memo(function Turn({ job, activities, steers, browserPlan, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard }: {
+const Turn = memo(function Turn({ job, annotation, highlighted, activities, steers, browserPlan, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard }: {
   job: Job
+  annotation: TimelineTurnAnnotation
+  highlighted: boolean
   activities: ToolActivity[]
   steers: SteerNote[]
   browserPlan: TurnBrowserPlan
@@ -479,57 +482,74 @@ const Turn = memo(function Turn({ job, activities, steers, browserPlan, post, ge
   const isScheduled = job.source === 'schedule'
   const scheduleTitle = job.scheduleName?.trim() || '定时任务'
 
-  return <article data-job-id={job.id}>
-    <time dateTime={new Date(job.createdAt).toISOString()}>{time.format(job.createdAt)}</time>
-    {isScheduled
-      ? <div className="schedule-trigger-pill" aria-label={`定时任务：${scheduleTitle}`}>
-          <Clock size={13} aria-hidden="true" />
-          <span>定时执行 · {scheduleTitle}</span>
-        </div>
-      : <div className="question-stack">
-          {(job.attachments?.length ?? 0) > 0 && <QuestionAttachments items={job.attachments!} />}
-          {job.prompt && <div className="question">{job.prompt}</div>}
-        </div>}
-    {steers.length > 0 && <div className="steer-list" aria-label="实时插话纠偏">
-      {steers.map((s, idx) => (
-        <div key={idx} className="steer-note"><CornerDownRight size={13} /><span>插话：{s.note}</span></div>
-      ))}
-    </div>}
-    <div className="turn-head">
-      {active
-        ? <InkOrb mood={job.status === 'waiting' ? 'waiting' : 'working'} size={28} />
-        : <InkStaticMark size={24} mood={job.status === 'failed' ? 'error' : 'idle'} />}
-      <strong>Dao</strong>
-      <span className={job.status}>{statusText}</span>
-      {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
-    </div>
-    {browserPlan.mode === 'card' && (
-      <AggregatedBrowserCardView
-        jobId={job.id}
-        plan={browserPlan}
-        active={active}
-        liveFrame={liveBrowserFrame}
-        isLiveStreaming={isLiveStreaming}
-        forceShowBrowserCard={forceShowBrowserCard}
-        getArtifact={getArtifact}
-        onOpenBrowserPreview={onOpenBrowserPreview}
-      />
+  return <>
+    {annotation.showDayDivider && (
+      <div className="day-divider" role="separator" aria-label={annotation.dayLabel}>
+        <span>{annotation.dayLabel}</span>
+      </div>
     )}
-    {job.output && <Reply text={job.output} />}
-    {(job.deliverables?.length ?? 0) > 0 && <div className="deliverable-list">
-      {job.deliverables!.map(d => <DeliverableCard key={d.id} item={d} getArtifact={getArtifact} />)}
-    </div>}
-    {job.approvals.map(item =>
-      <Permission key={item.id} item={item} waiting={job.status === 'waiting'} post={post} getArtifact={getArtifact} />,
-    )}
-    {job.error && <p role="alert">{job.error}</p>}
-  </article>
+    <article data-job-id={job.id} className={highlighted ? 'turn-highlight' : undefined}>
+      {annotation.showTime && (
+        <time dateTime={new Date(job.createdAt).toISOString()}>{annotation.timeLabel}</time>
+      )}
+      {isScheduled
+        ? <div className="schedule-trigger-pill" aria-label={`定时任务：${scheduleTitle}`}>
+            <Clock size={13} aria-hidden="true" />
+            <span>定时执行 · {scheduleTitle}</span>
+          </div>
+        : <div className="question-stack">
+            {(job.attachments?.length ?? 0) > 0 && <QuestionAttachments items={job.attachments!} />}
+            {job.prompt && <div className="question">{job.prompt}</div>}
+          </div>}
+      {steers.length > 0 && <div className="steer-list" aria-label="实时插话纠偏">
+        {steers.map((s, idx) => (
+          <div key={idx} className="steer-note"><CornerDownRight size={13} /><span>插话：{s.note}</span></div>
+        ))}
+      </div>}
+      <div className="turn-head">
+        {active
+          ? <InkOrb mood={job.status === 'waiting' ? 'waiting' : 'working'} size={28} />
+          : <InkStaticMark size={24} mood={job.status === 'failed' ? 'error' : 'idle'} />}
+        <strong>Dao</strong>
+        <span className={job.status}>{statusText}</span>
+        {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
+      </div>
+      {browserPlan.mode === 'card' && (
+        <AggregatedBrowserCardView
+          jobId={job.id}
+          plan={browserPlan}
+          active={active}
+          liveFrame={liveBrowserFrame}
+          isLiveStreaming={isLiveStreaming}
+          forceShowBrowserCard={forceShowBrowserCard}
+          getArtifact={getArtifact}
+          onOpenBrowserPreview={onOpenBrowserPreview}
+        />
+      )}
+      {job.output && <Reply text={job.output} />}
+      {(job.deliverables?.length ?? 0) > 0 && <div className="deliverable-list">
+        {job.deliverables!.map(d => <DeliverableCard key={d.id} item={d} getArtifact={getArtifact} />)}
+      </div>}
+      {job.approvals.map(item =>
+        <Permission key={item.id} item={item} waiting={job.status === 'waiting'} post={post} getArtifact={getArtifact} />,
+      )}
+      {job.error && <p role="alert">{job.error}</p>}
+    </article>
+  </>
 })
 
 const EMPTY_BROWSER_PLAN: TurnBrowserPlan = { mode: 'none', cards: [], totalVisits: 0, mergedTurns: 0 }
+const FALLBACK_ANNOTATION: TimelineTurnAnnotation = {
+  dayKey: '',
+  dayLabel: '',
+  showDayDivider: false,
+  showTime: true,
+  timeLabel: '',
+}
 
-export function Timeline({ jobs, activities, steers, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId }: {
+export function Timeline({ jobs, userTimeZone, activities, steers, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId, focusTarget, detachedHistory, onBackToLatest }: {
   jobs: Job[]
+  userTimeZone?: string | null
   activities: Record<string, ToolActivity[]>
   steers: Record<string, SteerNote[]>
   hasMore: boolean
@@ -541,17 +561,46 @@ export function Timeline({ jobs, activities, steers, hasMore, loadingMore, loadM
   liveBrowserFrame?: LiveBrowserFrame | null
   browserStreaming?: boolean
   activeBrowserJobId?: string | null
+  focusTarget?: { jobId: string; nonce: number } | null
+  detachedHistory?: boolean
+  onBackToLatest?: () => void
 }) {
   const scroll = useRef<HTMLDivElement>(null)
   const [paused, setPaused] = useState(false)
+  const [highlightedJobId, setHighlightedJobId] = useState<string | null>(null)
   const browserPlans = useMemo(
     () => computeTimelineBrowserPlan(jobs, activeBrowserJobId),
     [jobs, activeBrowserJobId],
   )
+  const annotations = useMemo(
+    () => computeTimelineAnnotations(jobs, userTimeZone),
+    [jobs, userTimeZone],
+  )
+
+  useEffect(() => {
+    if (!focusTarget?.jobId) return
+    const container = scroll.current
+    if (!container) return
+    const targetEl = Array.from(container.querySelectorAll<HTMLElement>('article[data-job-id]'))
+      .find(el => el.dataset.jobId === focusTarget.jobId)
+    if (!targetEl) return
+    setPaused(true)
+    if (typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    } else {
+      container.scrollTop = Math.max(0, targetEl.offsetTop - 80)
+    }
+    setHighlightedJobId(focusTarget.jobId)
+    const timer = window.setTimeout(() => {
+      setHighlightedJobId(cur => (cur === focusTarget.jobId ? null : cur))
+    }, 2200)
+    return () => clearTimeout(timer)
+  }, [focusTarget?.jobId, focusTarget?.nonce, jobs])
+
   useLayoutEffect(() => {
     const el = scroll.current!
-    if (!paused) el.scrollTop = el.scrollHeight
-  }, [jobs, activities, steers, paused])
+    if (!paused && !detachedHistory) el.scrollTop = el.scrollHeight
+  }, [jobs, activities, steers, paused, detachedHistory])
 
   return <div className="history">
     <div className="scroller" ref={scroll} onScroll={({ currentTarget: el }) => {
@@ -567,6 +616,8 @@ export function Timeline({ jobs, activities, steers, hasMore, loadingMore, loadM
           <Turn
             key={job.id}
             job={job}
+            annotation={annotations.get(job.id) ?? FALLBACK_ANNOTATION}
+            highlighted={highlightedJobId === job.id}
             activities={activities[job.id] ?? []}
             steers={steers[job.id] ?? []}
             browserPlan={browserPlans.get(job.id) ?? EMPTY_BROWSER_PLAN}
@@ -580,6 +631,18 @@ export function Timeline({ jobs, activities, steers, hasMore, loadingMore, loadM
         ))}
       </div>
     </div>
-    {paused && <button className="latest" onClick={() => setPaused(false)}><ArrowDown size={16} />回到最新</button>}
+    {(paused || detachedHistory) && (
+      <button
+        className="latest"
+        onClick={() => {
+          if (detachedHistory && onBackToLatest) {
+            onBackToLatest()
+          }
+          setPaused(false)
+        }}
+      >
+        <ArrowDown size={16} />回到最新
+      </button>
+    )}
   </div>
 }

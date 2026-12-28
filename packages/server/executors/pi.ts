@@ -543,30 +543,51 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       })
       const toolSummaries = new Map<string, string>()
       const beforeMsgCount = session.state.messages.length
+      const STREAM_LOOKAHEAD_CHARS = 80
+      const STREAM_LOOKAHEAD_STRUCT_MIN_CHARS = 24
+      const STREAM_STRUCT_MARKER_RE = /\n\s*\n|\n\s*(?:[-*+]|\d+\.|#{1,6}\s|\||```)/
       let pendingTextChunks: string[] = []
       let textInCurrentMsg = ''
       let hasToolCallInMsg = false
-      let msgTextFlushedToOutput = false
+      let streamingToOutput = false
+      let promotedCurrentMsg = false
       let hasAnyThinking = false
       let pendingThinkingSep = false
       let lastPromotedText = ''
-      const flushPendingAsThinking = () => {
-        if (pendingTextChunks.length === 0) return
-        const joined = pendingTextChunks.join('').trim()
+      const shouldCommitLiveOutput = (text: string): boolean => {
+        const trimmedLen = text.trim().length
+        if (trimmedLen >= STREAM_LOOKAHEAD_CHARS) return true
+        if (trimmedLen >= STREAM_LOOKAHEAD_STRUCT_MIN_CHARS && STREAM_STRUCT_MARKER_RE.test(text)) return true
+        return false
+      }
+      const demoteToThinking = () => {
+        if (!streamingToOutput) {
+          if (pendingTextChunks.length === 0) return
+          const joined = pendingTextChunks.join('').trim()
+          pendingTextChunks = []
+          textInCurrentMsg = ''
+          if (!joined) return
+          lastPromotedText = joined
+          if (hasAnyThinking) {
+            hooks.onThinking?.('\n\n')
+            pendingThinkingSep = false
+          }
+          hasAnyThinking = true
+          hooks.onThinking?.(joined)
+          return
+        }
+        if (promotedCurrentMsg) return
+        promotedCurrentMsg = true
+        const trimmed = textInCurrentMsg.trim()
+        if (trimmed) lastPromotedText = trimmed
         pendingTextChunks = []
         textInCurrentMsg = ''
-        if (!joined) return
-        lastPromotedText = joined
-        if (hasAnyThinking) {
-          hooks.onThinking?.('\n\n')
-          pendingThinkingSep = false
-        }
         hasAnyThinking = true
-        hooks.onThinking?.(joined)
+        hooks.onPromoteOutputToThinking?.()
       }
-      const flushPendingAsOutput = () => {
-        if (msgTextFlushedToOutput || hasToolCallInMsg) return
-        msgTextFlushedToOutput = true
+      const commitLiveOutput = () => {
+        if (streamingToOutput || hasToolCallInMsg) return
+        streamingToOutput = true
         const chunks = pendingTextChunks
         pendingTextChunks = []
         for (const chunk of chunks) {
@@ -582,7 +603,8 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               pendingTextChunks = []
               textInCurrentMsg = ''
               hasToolCallInMsg = false
-              msgTextFlushedToOutput = false
+              streamingToOutput = false
+              promotedCurrentMsg = false
             }
           } else if (event.type === 'message_update' && !signal.aborted) {
             const ev = event.assistantMessageEvent
@@ -598,7 +620,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               hooks.onThinking?.(ev.delta)
             } else if (ev.type === 'toolcall_start') {
               hasToolCallInMsg = true
-              flushPendingAsThinking()
+              demoteToThinking()
             } else if (ev.type === 'text_delta' && ev.delta) {
               if (hasToolCallInMsg) {
                 if (pendingThinkingSep) {
@@ -607,19 +629,26 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
                 }
                 hasAnyThinking = true
                 hooks.onThinking?.(ev.delta)
+              } else if (streamingToOutput) {
+                onTextEmitted()
+                textInCurrentMsg += ev.delta
+                hooks.onText(ev.delta)
               } else {
-                // Hold text chunks until message completion confirms no tool call follows,
-                // preventing intermediate process narration from flashing in the main reply and vanishing.
+                // Short lookahead prevents brief pre-tool narration (10–60 chars) from flashing,
+                // while committing to real-time token streaming once length/structure confirms a real reply.
                 onTextEmitted()
                 textInCurrentMsg += ev.delta
                 pendingTextChunks.push(ev.delta)
+                if (shouldCommitLiveOutput(textInCurrentMsg)) {
+                  commitLiveOutput()
+                }
               }
             } else if (ev.type === 'done') {
               if (ev.reason === 'toolUse') {
                 hasToolCallInMsg = true
-                flushPendingAsThinking()
+                demoteToThinking()
               } else {
-                flushPendingAsOutput()
+                commitLiveOutput()
               }
             } else if (ev.type === 'error') {
               pendingTextChunks = []
@@ -629,14 +658,14 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               const stopReason = 'stopReason' in event.message ? event.message.stopReason : undefined
               if (stopReason === 'toolUse' || hasToolCallInMsg) {
                 hasToolCallInMsg = true
-                flushPendingAsThinking()
+                demoteToThinking()
               } else if (stopReason === 'stop' || stopReason === 'length') {
-                flushPendingAsOutput()
+                commitLiveOutput()
               }
             }
           } else if (event.type === 'tool_execution_start' && !signal.aborted) {
             hasToolCallInMsg = true
-            flushPendingAsThinking()
+            demoteToThinking()
             const summary = formatToolSummary(event.toolName, event.args)
             toolSummaries.set(event.toolCallId, summary)
             hooks.onToolEvent?.({

@@ -6,6 +6,7 @@ import type {
   ApprovalDecision,
   ArtifactKind,
   ArtifactPayload,
+  DailyTimelineIndex,
   ExecutionMode,
   Job,
   JobAttachment,
@@ -16,6 +17,7 @@ import type {
   StreamEventPayload,
   WaitingReason,
 } from '../shared/protocol.ts'
+import { buildDailyTimelineIndex, type TimelineIndexSourceItem } from '../shared/timeline-episodes.ts'
 import type { Config } from './config.ts'
 import { recordAudit } from './db.ts'
 import type { ActionRequest, ExecutorAdapter } from './executors/types.ts'
@@ -777,26 +779,51 @@ export function createTimeline(options: {
     return job
   }
 
-  function page(options: { before?: number; limit?: number; includeThinking?: boolean } = {}): {
+  function page(options: { before?: number; untilSeq?: number; around?: number; limit?: number; includeThinking?: boolean } = {}): {
     jobs: Job[]
     hasMore: boolean
     nextBefore: number | null
   } {
-    const limit = Math.max(1, Math.min(100, options.limit ?? 30))
     const includeThinking = options.includeThinking !== false
     const cols = includeThinking ? '*' : JOB_COLUMNS_WITHOUT_THINKING
-    const rows = options.before !== undefined
-      ? db.prepare(`SELECT ${cols} FROM jobs WHERE seq < ? ORDER BY seq DESC LIMIT ?`).all(options.before, limit + 1) as unknown as JobRow[]
-      : db.prepare(`SELECT ${cols} FROM jobs ORDER BY seq DESC LIMIT ?`).all(limit + 1) as unknown as JobRow[]
-    const hasMore = rows.length > limit
-    const slice = hasMore ? rows.slice(0, limit) : rows
-    slice.reverse()
+
+    let slice: JobRow[]
+    let hasMore: boolean
+
+    if (options.before !== undefined && options.untilSeq !== undefined) {
+      const cap = 200
+      const rows = db.prepare(`SELECT ${cols} FROM jobs WHERE seq < ? AND seq >= ? ORDER BY seq DESC LIMIT ?`).all(options.before, options.untilSeq, cap) as unknown as JobRow[]
+      rows.reverse()
+      slice = rows
+      const oldestSeq = slice[0]?.seq ?? options.before
+      const olderExists = db.prepare('SELECT 1 FROM jobs WHERE seq < ? LIMIT 1').get(oldestSeq)
+      hasMore = !!olderExists
+    } else if (options.before === undefined && options.around !== undefined) {
+      const limit = Math.max(10, Math.min(100, options.limit ?? 60))
+      const halfBefore = Math.floor(limit / 3)
+      const prevRows = db.prepare(`SELECT ${cols} FROM jobs WHERE seq < ? ORDER BY seq DESC LIMIT ?`).all(options.around, halfBefore) as unknown as JobRow[]
+      prevRows.reverse()
+      const afterLimit = Math.max(1, limit - prevRows.length)
+      const afterRows = db.prepare(`SELECT ${cols} FROM jobs WHERE seq >= ? ORDER BY seq ASC LIMIT ?`).all(options.around, afterLimit) as unknown as JobRow[]
+      slice = [...prevRows, ...afterRows]
+      const oldestSeq = slice[0]?.seq
+      hasMore = oldestSeq !== undefined ? !!db.prepare('SELECT 1 FROM jobs WHERE seq < ? LIMIT 1').get(oldestSeq) : false
+    } else {
+      const limit = Math.max(1, Math.min(100, options.limit ?? 30))
+      const rows = options.before !== undefined
+        ? db.prepare(`SELECT ${cols} FROM jobs WHERE seq < ? ORDER BY seq DESC LIMIT ?`).all(options.before, limit + 1) as unknown as JobRow[]
+        : db.prepare(`SELECT ${cols} FROM jobs ORDER BY seq DESC LIMIT ?`).all(limit + 1) as unknown as JobRow[]
+      hasMore = rows.length > limit
+      slice = hasMore ? rows.slice(0, limit) : rows
+      slice.reverse()
+    }
+
     const jobs = slice.map(r => toClientJob(hydrateJob(r, includeThinking)))
     const nextBefore = hasMore && jobs.length > 0 ? jobs[0]!.seq : null
 
-    // On initial/reconnect page load, always include active running/waiting jobs even if > `limit` newer jobs are queued,
+    // On initial/reconnect page load (latest tail), always include active running/waiting jobs even if > `limit` newer jobs are queued,
     // so live SSE deltas and approval cards for the active job are never dropped by the client.
-    if (options.before === undefined) {
+    if (options.before === undefined && options.around === undefined) {
       const presentIds = new Set(jobs.map(j => j.id))
       const activeRows = db.prepare(`SELECT ${cols} FROM jobs WHERE status IN ('running', 'waiting') ORDER BY seq ASC`).all() as unknown as JobRow[]
       let merged = false
@@ -815,6 +842,63 @@ export function createTimeline(options: {
       hasMore,
       nextBefore,
     }
+  }
+
+  function dailyIndex(options: { days?: number; timeZone?: string | null; query?: string } = {}): DailyTimelineIndex {
+    const windowDays = Math.max(1, Math.min(365, options.days ?? 90))
+    const sinceMs = Date.now() - windowDays * 86_400_000
+    const rows = db.prepare(`
+      SELECT
+        seq,
+        id,
+        CASE WHEN source = 'schedule' THEN '' ELSE substr(prompt, 1, 240) END AS prompt,
+        substr(output, 1, 280) AS output_preview,
+        source,
+        schedule_id,
+        schedule_name,
+        status,
+        created_at,
+        updated_at,
+        attachments_json
+      FROM jobs
+      WHERE created_at >= ?
+      ORDER BY seq ASC
+    `).all(sinceMs) as Array<{
+      seq: number
+      id: string
+      prompt: string
+      output_preview: string
+      source: JobSource | null
+      schedule_id: string | null
+      schedule_name: string | null
+      status: JobStatus
+      created_at: number
+      updated_at: number
+      attachments_json: string | null
+    }>
+
+    const items: TimelineIndexSourceItem[] = rows.map(r => {
+      const atts = parseAttachments(r.attachments_json)
+      return {
+        seq: r.seq,
+        id: r.id,
+        prompt: r.prompt ?? '',
+        outputPreview: r.output_preview ?? '',
+        source: r.source === 'schedule' ? 'schedule' : 'user',
+        scheduleId: r.schedule_id ?? null,
+        scheduleName: r.schedule_name ?? null,
+        status: r.status,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        attachmentCount: atts.length,
+        firstAttachmentName: atts[0]?.filename ?? null,
+      }
+    })
+
+    return buildDailyTimelineIndex(items, {
+      timeZone: options.timeZone,
+      query: options.query,
+    })
   }
 
   function getArtifact(id: string): ArtifactPayload | null {
@@ -978,6 +1062,7 @@ export function createTimeline(options: {
     bootId,
     start,
     page,
+    dailyIndex,
     getArtifact,
     saveMediaArtifact: (
       jobId: string,

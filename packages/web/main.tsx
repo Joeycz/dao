@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createRoot } from 'react-dom/client'
 import {
   ArrowRight, ArrowUp, Brain, Check, Clock, CornerDownRight, Eye, EyeOff,
-  FilePenLine, FileText, Globe, KeyRound, Laptop, ListChecks, Loader2, MessageSquare, PanelRight, Paperclip, Settings, ShieldCheck, UserCheck, WifiOff, X,
+  FilePenLine, FileText, Globe, KeyRound, Laptop, ListChecks, Loader2, MessageSquare, PanelLeft, PanelRight, Paperclip, Settings, ShieldCheck, UserCheck, WifiOff, X,
 } from 'lucide-react'
 import type { JobAttachment, ProviderApi, ProviderStatus } from '../shared/protocol.ts'
 import { BlindInputModal, RemoteBrowserModal, useLiveBrowserStream, type LiveBrowserFrame } from './BrowserModals.tsx'
@@ -22,6 +22,7 @@ import { ModelPicker, OAuthLoginPanel } from './ProviderTools.tsx'
 import { RightDrawer, type DrawerTab } from './RightDrawer.tsx'
 import { SettingsPage } from './SettingsPage.tsx'
 import { Timeline, type OpenBrowserTarget } from './Timeline.tsx'
+import { TimelineDirectory } from './TimelineDirectory.tsx'
 import { MemoryView, SchedulesView } from './WorkspaceViews.tsx'
 import './style.css'
 
@@ -435,7 +436,7 @@ function readPending(name: string): Pending | null {
   }
 }
 
-function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId }: {
+function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId, focusTarget, detachedHistory, onBackToLatest }: {
   state: ClientState
   online: boolean
   inkMood: InkMood
@@ -448,6 +449,9 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
   liveBrowserFrame?: LiveBrowserFrame | null
   browserStreaming?: boolean
   activeBrowserJobId?: string | null
+  focusTarget?: { jobId: string; nonce: number } | null
+  detachedHistory?: boolean
+  onBackToLatest?: () => void
 }) {
   const storageKey = 'dao:pending:' + state.instanceId
   const [pending, setPending] = useState(() => readPending(storageKey))
@@ -593,6 +597,7 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
       <h1>今天想做点什么？</h1>
     </> : <Timeline
       jobs={state.jobs}
+      userTimeZone={state.userTimeZone}
       activities={state.activities}
       steers={state.steers}
       hasMore={state.hasMore}
@@ -604,6 +609,9 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
       liveBrowserFrame={liveBrowserFrame}
       browserStreaming={browserStreaming}
       activeBrowserJobId={activeBrowserJobId}
+      focusTarget={focusTarget}
+      detachedHistory={detachedHistory}
+      onBackToLatest={onBackToLatest}
     />}
     <div className="column compose-area">
       {!state.configured && <p className="notice">尚未完成 AI 服务配置，请联系管理员完成设置。</p>}
@@ -748,14 +756,26 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
   </main>
 }
 
+function readInitialDirectoryOpen(): boolean {
+  try {
+    const saved = localStorage.getItem('dao:dir-open')
+    if (saved === '1') return true
+    if (saved === '0') return false
+  } catch { /* ignore */ }
+  return typeof window !== 'undefined' && window.innerWidth >= 1180
+}
+
 function App() {
   const {
     state, phase, post, error, setError, loadMore, loadingMore, getArtifact,
+    detachedHistory, getTimelineIndex, jumpToJob, reloadLatest,
     uploadFile, discoverModels, listOAuthProviders, getOAuthFlow,
     listSessions, listMemories, listVaultAndMcp, listSchedules, listAudit, applyProvider,
   } = useServer()
 
   const [activeView, setActiveView] = useState<ActiveView>('chat')
+  const [directoryOpen, setDirectoryOpen] = useState<boolean>(readInitialDirectoryOpen)
+  const [focusTarget, setFocusTarget] = useState<{ jobId: string; nonce: number } | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('approvals')
   const [browserModalOpen, setBrowserModalOpen] = useState(false)
@@ -866,6 +886,29 @@ function App() {
     setActiveView(view)
   }, [])
 
+  const toggleDirectory = useCallback(() => {
+    setDirectoryOpen(prev => {
+      const next = !prev
+      try {
+        localStorage.setItem('dao:dir-open', next ? '1' : '0')
+      } catch { /* ignore */ }
+      return next
+    })
+  }, [])
+
+  const handleSelectDirectoryJob = useCallback((seq: number, jobId: string) => {
+    void jumpToJob(seq, jobId).then(ok => {
+      if (!ok) return
+      setFocusTarget({ jobId, nonce: Date.now() })
+      if (typeof window !== 'undefined' && window.innerWidth < 1080) {
+        setDirectoryOpen(false)
+      }
+    })
+  }, [jumpToJob])
+
+  const lastJob = state?.jobs.at(-1)
+  const directoryRefreshKey = `${state?.instanceId ?? ''}:${state?.jobs.length ?? 0}:${lastJob?.id ?? ''}:${lastJob?.status ?? ''}`
+
   // Pre-auth & first-run onboarding stay clean single-column without workspace chrome.
   if (!state || needsModelSetup) {
     return <>
@@ -968,6 +1011,17 @@ function App() {
       <div className="stage">
         <div className="stage-header">
           <div className="stage-title">
+            {activeView === 'chat' && !editingModel && (
+              <button
+                type="button"
+                className={`dir-toggle ${directoryOpen ? 'active' : ''}`}
+                onClick={toggleDirectory}
+                aria-label={directoryOpen ? '收起对话目录' : '展开对话目录'}
+                title={directoryOpen ? '收起对话目录' : '展开按天对话目录'}
+              >
+                <PanelLeft size={17} />
+              </button>
+            )}
             <strong>{editingModel ? 'AI 服务设置' : VIEW_TITLES[activeView]}</strong>
           </div>
           <div className="stage-actions">
@@ -1008,21 +1062,38 @@ function App() {
               onClose={() => setEditingModel(false)}
             />
           ) : activeView === 'chat' ? (
-            <Chat
-              key={state.instanceId}
-              state={state}
-              online={!offline}
-              inkMood={inkMood}
-              post={post}
-              uploadFile={uploadFile}
-              loadMore={loadMore}
-              loadingMore={loadingMore}
-              getArtifact={getArtifact}
-              onOpenBrowserPreview={state.browserConfigured ? openBrowserFullscreen : undefined}
-              liveBrowserFrame={browserStream.frame}
-              browserStreaming={browserStreamActive}
-              activeBrowserJobId={activeBrowserJobId}
-            />
+            <div className="chat-workspace">
+              {directoryOpen && (
+                <TimelineDirectory
+                  getTimelineIndex={getTimelineIndex}
+                  refreshKey={directoryRefreshKey}
+                  activeJobId={focusTarget?.jobId ?? null}
+                  onSelectJob={handleSelectDirectoryJob}
+                  onClose={() => {
+                    setDirectoryOpen(false)
+                    try { localStorage.setItem('dao:dir-open', '0') } catch { /* ignore */ }
+                  }}
+                />
+              )}
+              <Chat
+                key={state.instanceId}
+                state={state}
+                online={!offline}
+                inkMood={inkMood}
+                post={post}
+                uploadFile={uploadFile}
+                loadMore={loadMore}
+                loadingMore={loadingMore}
+                getArtifact={getArtifact}
+                onOpenBrowserPreview={state.browserConfigured ? openBrowserFullscreen : undefined}
+                liveBrowserFrame={browserStream.frame}
+                browserStreaming={browserStreamActive}
+                activeBrowserJobId={activeBrowserJobId}
+                focusTarget={focusTarget}
+                detachedHistory={detachedHistory}
+                onBackToLatest={() => void reloadLatest()}
+              />
+            </div>
           ) : activeView === 'memory' ? (
             <MemoryView post={post} listMemories={listMemories} />
           ) : activeView === 'schedules' ? (
