@@ -385,3 +385,60 @@ test('PiAdapter streams long final replies incrementally before stream completio
   assert.match(visibleSoFar, /对，没有出图模型的话/)
   assert.match(visibleSoFar, /还有两条零成本的路子。/)
 })
+
+test('PiAdapter self-heals when upstream leaks raw XML tool-call tags and scrubs unrecovered fallback', async t => {
+  const { adapter, hooks, requests, logs } = await setup(t, (res, index) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    const send = (delta: object, finish_reason: string | null = null) => {
+      res.write(`data: ${JSON.stringify({ id: `m-xml-${index}`, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason }] })}\n\n`)
+    }
+    if (index === 0) {
+      // Simulate upstream gateway mismatching opening <tool_call:hex> and returning closing tags as stop text.
+      send({ role: 'assistant', content: 'web_search unavailable. Let us try browser with Bing query and then check results on search engine: https://example.com/?q=test' })
+      send({ content: '</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>' })
+      send({}, 'stop')
+    } else if (index === 1) {
+      // Recovery prompt nudges model to finish cleanly in natural Chinese.
+      send({ role: 'assistant', content: '已完成信息整理：最新动态已核实完毕。' })
+      send({}, 'stop')
+    } else {
+      // Second job: simulate persistent malformed tags across all recovery attempts -> final scrub safety net.
+      send({ role: 'assistant', content: '已查到关键摘要</arg_value:abcdef01></tool_call:abcdef01>' })
+      send({}, 'stop')
+    }
+    res.end('data: [DONE]\n\n')
+  })
+
+  let visible1 = ''
+  const thinking1: string[] = []
+  await adapter.run({ jobId: 'j-xml-heal', prompt: '调研今日资讯' }, {
+    ...hooks,
+    onText: d => { visible1 += d },
+    onThinking: d => thinking1.push(d),
+    onPromoteOutputToThinking: () => {
+      if (visible1) thinking1.push(visible1)
+      visible1 = ''
+    },
+  })
+
+  assert.equal(requests.length, 2, 'must send an in-session recovery nudge after leaked XML tool tags')
+  assert.match(requests[1]!.body, /未正确解析的工具调用标签/)
+  assert.equal(visible1.trim(), '已完成信息整理：最新动态已核实完毕。')
+  assert.doesNotMatch(visible1, /<\/?(?:arg_value|tool_call|tool_calls)/)
+  assert.ok(logs.some(entry => entry.event === 'malformed_tool_markup_recovery'))
+
+  let visible2 = ''
+  const thinking2: string[] = []
+  await adapter.run({ jobId: 'j-xml-scrub', prompt: '再来一次' }, {
+    ...hooks,
+    onText: d => { visible2 += d },
+    onThinking: d => thinking2.push(d),
+    onPromoteOutputToThinking: () => {
+      if (visible2) thinking2.push(visible2)
+      visible2 = ''
+    },
+  })
+
+  assert.equal(visible2.trim(), '已查到关键摘要')
+  assert.doesNotMatch(visible2, /<\/?(?:arg_value|tool_call|tool_calls)/)
+})

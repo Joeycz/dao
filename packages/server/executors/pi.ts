@@ -29,6 +29,23 @@ import { createWorkspaceTools, enforcePathGuard, WORKSPACE_CWD } from './workspa
 
 export { assessShellCommand }
 
+// Detects raw model control / tool-call XML delimiters that leak into assistant text when an upstream
+// reasoning model or gateway mismatches opening/closing tags (e.g. `</arg_value:6124c78e></tool_call:6124c78e>`).
+const LEAKED_CONTROL_MARKUP_RE =
+  /<\/?(?:tool_calls?|arg_key|arg_value|function_calls?|think)(?::[0-9a-f]{4,16})?\s*>|<\/?(?:invoke|parameter)(?::[0-9a-f]{4,16})?(?:\s+name=["'][^"'\n]{1,80}["'])?\s*>|<\|(?:DSML|tool_calls_section|tool_call|im_end)[^|]*\|>/i
+const LEAKED_CONTROL_MARKUP_GLOBAL_RE =
+  /<\/?(?:tool_calls?|arg_key|arg_value|function_calls?|think)(?::[0-9a-f]{4,16})?\s*>|<\/?(?:invoke|parameter)(?::[0-9a-f]{4,16})?(?:\s+name=["'][^"'\n]{1,80}["'])?\s*>|<\|(?:DSML|tool_calls_section|tool_call|im_end)[^|]*\|>/gi
+const MAX_MALFORMED_TOOL_RECOVERIES = 2
+
+export function containsLeakedControlMarkup(text: string): boolean {
+  const outsideCode = text.replace(/```[\s\S]*?```/g, '')
+  return LEAKED_CONTROL_MARKUP_RE.test(outsideCode)
+}
+
+export function stripLeakedControlMarkup(text: string): string {
+  return text.replace(LEAKED_CONTROL_MARKUP_GLOBAL_RE, '').replace(/\n{3,}/g, '\n\n').trim()
+}
+
 export interface PiExtraToolContext {
   jobId: string
   workspaceRoot: string
@@ -589,6 +606,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       let pendingThinkingSep = false
       let lastPromotedText = ''
       const shouldCommitLiveOutput = (text: string): boolean => {
+        if (containsLeakedControlMarkup(text)) return false
         const trimmedLen = text.trim().length
         if (trimmedLen >= STREAM_LOOKAHEAD_CHARS) return true
         if (trimmedLen >= STREAM_LOOKAHEAD_STRUCT_MIN_CHARS && STREAM_STRUCT_MARKER_RE.test(text)) return true
@@ -621,6 +639,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       }
       const commitLiveOutput = () => {
         if (streamingToOutput || hasToolCallInMsg) return
+        // Hold back un-streamed text containing leaked XML tool tags so the post-prompt
+        // recovery loop can demote & retry without flashing raw markup into the chat UI.
+        if (containsLeakedControlMarkup(textInCurrentMsg)) return
         streamingToOutput = true
         const chunks = pendingTextChunks
         pendingTextChunks = []
@@ -666,7 +687,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               } else if (streamingToOutput) {
                 onTextEmitted()
                 textInCurrentMsg += ev.delta
-                hooks.onText(ev.delta)
+                if (!containsLeakedControlMarkup(textInCurrentMsg)) {
+                  hooks.onText(ev.delta)
+                }
               } else {
                 // Short lookahead prevents brief pre-tool narration (10–60 chars) from flashing,
                 // while committing to real-time token streaming once length/structure confirms a real reply.
@@ -732,6 +755,32 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         })
         signal.throwIfAborted()
 
+        // Self-heal when an upstream model/gateway leaks raw XML tool-call or </think:...> delimiters
+        // into the visible text channel and stops prematurely without executing the intended tool call.
+        for (let recovery = 0; recovery < MAX_MALFORMED_TOOL_RECOVERIES; recovery++) {
+          const lastMsg = session.state.messages.findLast(message => message.role === 'assistant')
+          if (lastMsg?.stopReason !== 'stop' || !containsLeakedControlMarkup(textInCurrentMsg)) break
+          logError({
+            event: 'malformed_tool_markup_recovery',
+            jobId: input.jobId,
+            providerId: candidate.id,
+            model: candidate.model,
+            recovery: recovery + 1,
+          })
+          // Move the garbled turn out of visible chat into thinking before nudging the model to continue cleanly.
+          demoteToThinking()
+          pendingTextChunks = []
+          textInCurrentMsg = ''
+          hasToolCallInMsg = false
+          streamingToOutput = false
+          promotedCurrentMsg = false
+          await session.prompt(
+            '系统提示：你刚才的输出混入了未正确解析的工具调用标签，目标工具并未执行。请改用标准工具调用继续完成任务；若任务已完成，请直接输出干净自然的中文最终结果，切勿输出任何 XML/内部标签。',
+            { expandPromptTemplates: false },
+          )
+          signal.throwIfAborted()
+        }
+
         const newMessages = session.state.messages.slice(beforeMsgCount)
         let inputTokens = 0
         let outputTokens = 0
@@ -744,11 +793,30 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         const last = session.state.messages.findLast(message => message.role === 'assistant')
         if (last?.stopReason !== 'stop') throw new Error(last?.errorMessage || '模型未正常结束回复')
 
+        // Final safety net: if leaked control markup still remains after recovery retries, scrub it
+        // out of visible output rather than showing raw XML tags to the user.
+        let finalVisibleText = textInCurrentMsg.trim()
+        if (finalVisibleText && containsLeakedControlMarkup(finalVisibleText)) {
+          const cleaned = stripLeakedControlMarkup(finalVisibleText)
+          if (streamingToOutput) {
+            hooks.onPromoteOutputToThinking?.()
+          } else {
+            demoteToThinking()
+          }
+          if (cleaned) {
+            onTextEmitted()
+            hooks.onText(cleaned)
+          }
+          finalVisibleText = cleaned
+        }
+
         // Only synthesize fallback visible text AFTER confirming stopReason === 'stop',
         // covering both trailing-tool-call narration and pure-thinking / silent tool completion.
-        let finalVisibleText = textInCurrentMsg.trim()
         if (!finalVisibleText) {
-          const fallbackText = lastPromotedText || '已完成处理。'
+          const safeFallback = stripLeakedControlMarkup(lastPromotedText)
+          const fallbackText = (safeFallback && !containsLeakedControlMarkup(lastPromotedText))
+            ? safeFallback
+            : '已完成处理。'
           finalVisibleText = fallbackText
           onTextEmitted()
           hooks.onText(fallbackText)

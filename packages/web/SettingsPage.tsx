@@ -64,6 +64,7 @@ export function SettingsPage({
   const rootRef = useRef<HTMLDivElement>(null)
   const [section, setSection] = useState<'general' | 'models' | 'devices' | 'extensions' | 'runtime'>('general')
   const [sessions, setSessions] = useState<SessionInfo[]>([])
+  const [revokingIds, setRevokingIds] = useState<Record<string, boolean>>({})
   const [browserStatus, setBrowserStatus] = useState<{ configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } | null>(null)
   const [computerDevices, setComputerDevices] = useState<Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>>([])
   const [newCode, setNewCode] = useState<{ code: string; connectUrl: string; expiresAt: number } | null>(null)
@@ -114,8 +115,19 @@ export function SettingsPage({
   }
 
   async function handleRevokeSession(id: string) {
-    const res = await post(`/sessions/${id}/revoke`)
-    if (res.status === 'ok') setSessions(await listSessions())
+    if (revokingIds[id]) return
+    setRevokingIds(prev => ({ ...prev, [id]: true }))
+    try {
+      await post(`/sessions/${id}/revoke`)
+      // Refresh on both success and stale-404 failure so already-removed devices disappear immediately.
+      setSessions(await listSessions())
+    } finally {
+      setRevokingIds(prev => {
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+    }
   }
 
   async function handleAddProvider(event: React.FormEvent) {
@@ -312,8 +324,13 @@ export function SettingsPage({
                   <strong>{s.deviceName}{s.current ? '（当前设备）' : ''}</strong>
                   <small>{formatSessionKind(s.authType)} · 最近使用 {new Date(s.lastSeenAt).toLocaleString('zh-CN')}</small>
                 </div>
-                {!s.current && <button type="button" className="mini danger" onClick={() => void handleRevokeSession(s.id)}>
-                  <Trash2 size={14} />移除
+                {!s.current && <button
+                  type="button"
+                  className="mini danger"
+                  disabled={Boolean(revokingIds[s.id])}
+                  onClick={() => void handleRevokeSession(s.id)}
+                >
+                  <Trash2 size={14} />{revokingIds[s.id] ? '移除中…' : '移除'}
                 </button>}
               </li>)}
             </ul>

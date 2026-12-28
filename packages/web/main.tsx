@@ -902,8 +902,15 @@ function App() {
 
   const navigate = useCallback((view: ActiveView) => {
     setEditingModel(false)
+    setError('')
     setActiveView(view)
-  }, [])
+  }, [setError])
+
+  useEffect(() => {
+    if (!error) return
+    const timer = window.setTimeout(() => setError(''), 6000)
+    return () => clearTimeout(timer)
+  }, [error, setError])
 
   const toggleDirectory = useCallback(() => {
     setDirectoryOpen(prev => {
