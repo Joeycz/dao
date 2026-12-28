@@ -163,15 +163,24 @@ export function createRemoteSandboxBashOperations(options: {
           return reject(execOpts.signal.reason ?? new DOMException('Aborted', 'AbortError'))
         }
         const socket = createConnection({ path: options.socketPath })
+        const requestedTimeoutMs = Math.min(MAX_CMD_TIMEOUT_MS, Math.max(1000, execOpts.timeout ? execOpts.timeout * 1000 : 120_000))
         let buffer = ''
         let settled = false
 
         const finish = (fn: () => void) => {
           if (settled) return
           settled = true
+          clearTimeout(clientSafetyTimer)
           execOpts.signal?.removeEventListener('abort', onAbort)
           fn()
         }
+
+        // Client-side hard cap so a wedged remote sandbox socket can never outlive the command timeout.
+        const clientSafetyTimer = setTimeout(() => {
+          socket.destroy()
+          finish(() => reject(new Error(`命令执行超过 ${Math.round(requestedTimeoutMs / 1000)} 秒，沙箱未按时返回结果`)))
+        }, requestedTimeoutMs + 15_000)
+        clientSafetyTimer.unref?.()
 
         const onAbort = () => {
           socket.destroy()
@@ -185,7 +194,7 @@ export function createRemoteSandboxBashOperations(options: {
             command,
             jobId: options.jobId,
             ...(safeTz ? { tz: safeTz } : {}),
-            timeoutMs: execOpts.timeout ? execOpts.timeout * 1000 : 120_000,
+            timeoutMs: requestedTimeoutMs,
           })
           socket.write(req + '\n')
         })

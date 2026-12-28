@@ -11,6 +11,7 @@ import { createBrowserInteractions } from '../packages/server/browser/interactio
 import type { CdpBrowserManager } from '../packages/server/browser/cdp.ts'
 import { configuration } from '../packages/server/config.ts'
 import { listAuditEvents, openDatabase } from '../packages/server/db.ts'
+import { createWorkspaceTools } from '../packages/server/executors/workspace-tools.ts'
 import { createSecretsVault } from '../packages/server/secrets.ts'
 
 async function reservePort(): Promise<number> {
@@ -343,6 +344,68 @@ test('Timeline transport: includeThinking=0 strips large thinking, gzip compress
     assert.equal(assetRes.headers['cache-control'], 'public, max-age=31536000, immutable')
     const decodedJs = gunzipSync(assetRes.rawPayload).toString('utf8')
     assert.ok(decodedJs.length > assetRes.rawPayload.byteLength * 2, 'gzipped JS stream decompresses cleanly')
+  } finally {
+    await app.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Silence watchdog: long quiet bash command (e.g. sleep) heartbeats activity and is not falsely aborted', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dao-bash-hb-'))
+  const cfg = configuration({ DAO_HOME: home, DAO_LOCAL_CALLERS: '0', DAO_SILENCE_TIMEOUT_MS: '250', DEEPSEEK_API_KEY: 'sk-test-key' })
+  const app = createApp(cfg, {
+    executor: {
+      id: 'bash-hb-test',
+      displayName: 'Test',
+      async run(input, hooks) {
+        const tools = createWorkspaceTools({
+          root: join(home, 'workspace'),
+          dataDir: home,
+          jobId: input.jobId,
+          mode: 'autonomous',
+          bashHeartbeatMs: 60,
+          hooks,
+          getSecrets: () => [],
+          onSideEffect() {},
+        })
+        const bashTool = tools.find(t => t.name === 'bash')!
+        const res = await bashTool.execute('call-sleep', { command: 'sleep 0.65 && echo awake' }, hooks.signal, undefined, {} as never)
+        const text = res.content.map(c => ('text' in c ? c.text : '')).join('')
+        hooks.onText(`bash-ok:${text.trim()}`)
+      },
+    },
+  })
+  try {
+    const host = '127.0.0.1:5370'
+    const pair = await app.inject({
+      method: 'POST',
+      url: '/api/pair',
+      headers: { host, 'x-dao-client': 'test', 'idempotency-key': randomUUID() },
+      payload: { token: app.dao.auth.bootstrapCode!, mode: 'bearer' },
+    })
+    const authHdr = { host, authorization: `Bearer ${pair.json().accessToken}`, 'x-dao-client': 'test' }
+    app.dao.timeline.start()
+
+    await app.inject({
+      method: 'POST',
+      url: '/api/jobs',
+      headers: { ...authHdr, 'idempotency-key': randomUUID() },
+      payload: { prompt: '执行静默等待命令' },
+    })
+
+    let doneJob: { status: string; output: string; error: string | null } | undefined
+    for (let i = 0; i < 60; i++) {
+      const page = (await app.inject({ method: 'GET', url: '/api/jobs', headers: authHdr })).json()
+      const job = page.jobs[0]
+      if (job && ['completed', 'failed', 'cancelled'].includes(job.status)) {
+        doneJob = job
+        break
+      }
+      await new Promise(r => setTimeout(r, 30))
+    }
+    assert.ok(doneJob)
+    assert.equal(doneJob!.status, 'completed', `expected completed, got ${doneJob!.status}: ${doneJob!.error}`)
+    assert.match(doneJob!.output, /bash-ok:awake/)
   } finally {
     await app.close()
     rmSync(home, { recursive: true, force: true })

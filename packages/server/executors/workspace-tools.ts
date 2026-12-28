@@ -110,13 +110,14 @@ export function createWorkspaceTools(options: {
   mode: ExecutionMode
   sandboxSocket?: string
   tz?: string
+  bashHeartbeatMs?: number
   hooks: ExecutorHooks
   orgPolicy?: OrgPolicy
   getSecrets: () => string[]
   onSideEffect: () => void
   readOnly?: boolean
 }): ToolDefinition[] {
-  const { root, dataDir, jobId, mode, sandboxSocket, tz, hooks, orgPolicy, getSecrets, onSideEffect, readOnly } = options
+  const { root, dataDir, jobId, mode, sandboxSocket, tz, bashHeartbeatMs, hooks, orgPolicy, getSecrets, onSideEffect, readOnly } = options
   const maxFileBytes = orgPolicy?.maxFileBytes ?? 2 * 1024 * 1024
   const blockedPrefixes = (orgPolicy?.blockedPathPrefixes ?? []).map(p => p.replace(/^\/+|\/+$/g, ''))
   const deniedKinds = new Set(orgPolicy?.denyActionKinds ?? [])
@@ -369,9 +370,26 @@ export function createWorkspaceTools(options: {
         if (!approved) throw new Error('用户拒绝执行该命令，请勿重试')
       }
       onSideEffect()
-      const res = await baseBashOps.exec(command, logicalCwd, execOpts)
-      hooks.onActivity()
-      return res
+      const heartbeatIntervalMs = Math.max(25, Math.min(15_000, bashHeartbeatMs ?? 15_000))
+      const heartbeat = setInterval(() => {
+        if (!hooks.signal.aborted && !execOpts.signal?.aborted) {
+          hooks.onActivity()
+        }
+      }, heartbeatIntervalMs)
+      heartbeat.unref?.()
+      try {
+        const res = await baseBashOps.exec(command, logicalCwd, {
+          ...execOpts,
+          onData(chunk) {
+            hooks.onActivity()
+            execOpts.onData(chunk)
+          },
+        })
+        hooks.onActivity()
+        return res
+      } finally {
+        clearInterval(heartbeat)
+      }
     },
   }
 

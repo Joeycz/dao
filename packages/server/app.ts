@@ -364,6 +364,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       ...scheduleToolsFactory(ctx),
     ],
     compactThresholdBytes: config.compactThresholdBytes,
+    silenceTimeoutMs: config.silenceTimeoutMs,
     retryDelaysMs: config.retryDelaysMs,
     orgPolicy: config.orgPolicy,
     memory,

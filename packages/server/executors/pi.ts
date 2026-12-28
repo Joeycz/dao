@@ -55,6 +55,7 @@ export interface PiAdapterConfig {
   getAllSecrets?: () => string[]
   extraTools?: (ctx: PiExtraToolContext) => ToolDefinition[] | Promise<ToolDefinition[]>
   compactThresholdBytes?: number
+  silenceTimeoutMs?: number
   retryDelaysMs?: number[]
   orgPolicy?: OrgPolicy
   memory?: MemoryStore
@@ -514,6 +515,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           mode,
           sandboxSocket: config.sandboxSocket,
           tz: activeTz,
+          bashHeartbeatMs: config.silenceTimeoutMs ? Math.max(25, Math.min(15_000, Math.floor(config.silenceTimeoutMs / 3))) : 15_000,
           hooks,
           orgPolicy: config.orgPolicy,
           getSecrets,

@@ -524,7 +524,7 @@ export function createTimeline(options: {
           state.flushFinal?.()
           recordAudit(db, 'system', 'job.silence_timeout', { silenceTimeoutMs: config.silenceTimeoutMs }, { jobId: job.id })
           controller.abort(new Error('silence-timeout'))
-          transition(job, 'failed', '等待响应超时，已自动停止，请检查网络后重试。')
+          transition(job, 'failed', '任务长时间无响应已超时停止，请检查网络或稍后重试。')
         }
       }, checkIntervalMs),
     }
