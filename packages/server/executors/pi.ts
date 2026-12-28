@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join, relative, resolve, sep } from 'node:path'
@@ -210,6 +211,21 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
   const logError = config.logError ?? (entry => {
     process.stderr.write(`[dao:pi] ${JSON.stringify(entry)}\n`)
   })
+  let mainSessionLock: Promise<void> = Promise.resolve()
+  let mainSessionRevision = 0
+  let activePiRuns = 0
+
+  async function withMainSessionLock<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void
+    const prev = mainSessionLock
+    mainSessionLock = new Promise<void>(resolve => { release = resolve })
+    await prev
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
+  }
 
   function resolveMode(): ExecutionMode {
     if (config.orgPolicy?.requireWriteApproval) return 'confirm-writes'
@@ -426,54 +442,68 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     const dir = resolve(config.dataDir, 'sessions')
     const workspaceRoot = resolve(config.dataDir, 'workspace')
     const main = join(dir, 'main.jsonl')
-    const pending = join(dir, 'pending.jsonl')
+    const isScheduled = input.source === 'schedule'
+    const pending = join(dir, `pending-${input.jobId.replace(/[^a-zA-Z0-9_-]/g, '')}-${randomUUID().slice(0, 8)}.jsonl`)
     const localityMarker = join(dir, 'main.locality')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
 
-    const sessionLocality = existsSync(localityMarker) ? readFileSync(localityMarker, 'utf8').trim() : 'external'
-    let isolatedPrivateHistory = false
-    if (sessionLocality === 'private' && candidate.locality === 'external') {
-      // Cross-turn private boundary protection: never replay private session transcripts to an external public provider.
-      if (existsSync(main)) {
-        renameSync(main, join(dir, `archive-private-${Date.now()}.jsonl`))
+    // Serialize main.jsonl snapshot/compaction/locality transitions so parallel runs never corrupt main.jsonl or collide on pending files.
+    const { isolatedPrivateHistory, startRevision } = await withMainSessionLock(async () => {
+      const sessionLocality = existsSync(localityMarker) ? readFileSync(localityMarker, 'utf8').trim() : 'external'
+      let isolated = false
+      if (sessionLocality === 'private' && candidate.locality === 'external') {
+        // Cross-turn private boundary protection: never replay private session transcripts to an external public provider.
+        if (!isScheduled) {
+          if (existsSync(main)) {
+            renameSync(main, join(dir, `archive-private-${Date.now()}.jsonl`))
+            mainSessionRevision++
+          }
+          rmSync(localityMarker, { force: true })
+        }
+        isolated = true
+        logError({ event: 'private_session_isolated', jobId: input.jobId, toProvider: candidate.id, toModel: candidate.model })
       }
-      rmSync(localityMarker, { force: true })
-      isolatedPrivateHistory = true
-      logError({ event: 'private_session_isolated', jobId: input.jobId, toProvider: candidate.id, toModel: candidate.model })
-    }
 
-    // Pre-compaction flush: inherit both active session and candidate private locality boundaries so private transcripts
-    // NEVER leak to an external public fast model!
-    if (config.memory && existsSync(main)) {
-      const restrictToPrivate = candidate.locality === 'private' || sessionLocality === 'private'
-      const rawFastTarget = resolveCandidates('fast', undefined, { restrictToPrivate })[0]
-        ?? (restrictToPrivate && candidate.locality !== 'private' ? undefined : candidate)
-      // Direct fetch compaction helper supports standard API-key endpoints; OAuth providers fall back to local digest.
-      const fastTarget = rawFastTarget && rawFastTarget.authType !== 'oauth' ? rawFastTarget : undefined
-      const compactLease = fastTarget && config.llmProxy
-        ? await config.llmProxy.issueLease({ baseUrl: fastTarget.baseUrl, apiKey: fastTarget.apiKey, api: fastTarget.api })
-        : null
-      try {
-        const compacted = await config.memory.compactSessionIfNeeded(main, compactThreshold, {
-          llmTarget: fastTarget
-            ? {
-                baseUrl: compactLease ? compactLease.baseUrl : fastTarget.baseUrl,
-                apiKey: compactLease ? compactLease.token : fastTarget.apiKey,
-                model: fastTarget.model,
-                api: fastTarget.api,
-              }
-            : null,
-        })
-        if (compacted) hooks.onCompaction?.(compacted)
-      } finally {
-        compactLease?.revoke()
+      // Pre-compaction flush (only needed for user turns touching main.jsonl; scheduled jobs use isolated in-memory sessions).
+      if (!isScheduled && config.memory && existsSync(main)) {
+        const restrictToPrivate = candidate.locality === 'private' || sessionLocality === 'private'
+        const rawFastTarget = resolveCandidates('fast', undefined, { restrictToPrivate })[0]
+          ?? (restrictToPrivate && candidate.locality !== 'private' ? undefined : candidate)
+        // Direct fetch compaction helper supports standard API-key endpoints; OAuth providers fall back to local digest.
+        const fastTarget = rawFastTarget && rawFastTarget.authType !== 'oauth' ? rawFastTarget : undefined
+        const compactLease = fastTarget && config.llmProxy
+          ? await config.llmProxy.issueLease({ baseUrl: fastTarget.baseUrl, apiKey: fastTarget.apiKey, api: fastTarget.api })
+          : null
+        try {
+          const compacted = await config.memory.compactSessionIfNeeded(main, compactThreshold, {
+            llmTarget: fastTarget
+              ? {
+                  baseUrl: compactLease ? compactLease.baseUrl : fastTarget.baseUrl,
+                  apiKey: compactLease ? compactLease.token : fastTarget.apiKey,
+                  model: fastTarget.model,
+                  api: fastTarget.api,
+                }
+              : null,
+          })
+          if (compacted) {
+            mainSessionRevision++
+            hooks.onCompaction?.(compacted)
+          }
+        } finally {
+          compactLease?.revoke()
+        }
       }
-    }
+
+      if (!isScheduled) {
+        rmSync(pending, { force: true })
+        if (existsSync(main)) copyFileSync(main, pending)
+      }
+      return { isolatedPrivateHistory: isolated, startRevision: mainSessionRevision }
+    })
 
     const { runtime: modelRuntime, model: selectedModel, lease } = await buildRuntimeForCandidate(candidate)
+    activePiRuns++
     try {
-      rmSync(pending, { force: true })
-      if (existsSync(main)) copyFileSync(main, pending)
       const getSecrets = () => collectSecrets([candidate.apiKey, candidate.oauthCredential?.access, candidate.oauthCredential?.refresh])
       const activeTz = input.timeZone ?? config.getTimeZone?.() ?? undefined
       const customTools: ToolDefinition[] = [
@@ -513,7 +543,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         agentDir: dir,
         modelRuntime,
         model: selectedModel,
-        sessionManager: SessionManager.open(pending, dir, WORKSPACE_CWD),
+        sessionManager: isScheduled
+          ? SessionManager.inMemory(WORKSPACE_CWD)
+          : SessionManager.open(pending, dir, WORKSPACE_CWD),
         settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false }, images: { autoResize: false } }),
         resourceLoader: resources(appendPrompt, mode, false, hasBrowser, hasScheduler, formatLocalClock(Date.now(), activeTz)),
         customTools,
@@ -712,8 +744,10 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
 
         // Only synthesize fallback visible text AFTER confirming stopReason === 'stop',
         // covering both trailing-tool-call narration and pure-thinking / silent tool completion.
-        if (!textInCurrentMsg.trim()) {
+        let finalVisibleText = textInCurrentMsg.trim()
+        if (!finalVisibleText) {
           const fallbackText = lastPromotedText || '已完成处理。'
+          finalVisibleText = fallbackText
           onTextEmitted()
           hooks.onText(fallbackText)
         }
@@ -725,11 +759,63 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           outputTokens,
           durationMs: Math.max(0, Date.now() - turnStartedAt),
         })
-        renameSync(pending, main)
-        if (candidate.locality === 'private') {
-          writeFileSync(localityMarker, 'private\n', { mode: 0o600 })
-        }
-        config.memory?.clearPendingCheckpoints()
+
+        // Commit session atomically under lock:
+        // - User turn with no concurrent commits: lossless atomic rename of pending-<jobId>.jsonl -> main.jsonl.
+        // - Concurrent user turn (main.jsonl advanced while running) or scheduled background run:
+        //   append a clean turn pair to main.jsonl so parallel conversations NEVER overwrite each other.
+        const commitNow = Date.now()
+        const secretsToScrub = getSecrets()
+        await withMainSessionLock(async () => {
+          const appendMergedTurn = (userText: string, assistantText: string) => {
+            const mainSm = SessionManager.open(main, dir, WORKSPACE_CWD)
+            mainSm.appendMessage({
+              role: 'user',
+              content: userText,
+              timestamp: turnStartedAt,
+            })
+            mainSm.appendMessage({
+              role: 'assistant',
+              content: [{ type: 'text', text: assistantText }],
+              api: selectedModel.api,
+              provider: selectedModel.provider,
+              model: selectedModel.id,
+              usage: {
+                input: inputTokens,
+                output: outputTokens,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: inputTokens + outputTokens,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              stopReason: 'stop',
+              timestamp: commitNow,
+            })
+            mainSessionRevision++
+          }
+
+          if (isScheduled) {
+            const cleanOut = scrubSecrets(finalVisibleText, secretsToScrub).slice(0, 1400)
+            if (cleanOut) {
+              const label = input.scheduleName?.trim() || '定时任务'
+              appendMergedTurn(`[后台定时任务完成 · ${label}]`, cleanOut)
+            }
+          } else if (mainSessionRevision === startRevision && existsSync(pending)) {
+            renameSync(pending, main)
+            mainSessionRevision++
+          } else {
+            const cleanPrompt = scrubSecrets(preparedPrompt.text, secretsToScrub).slice(0, 6000)
+            const cleanOut = scrubSecrets(finalVisibleText, secretsToScrub).slice(0, 8000)
+            appendMergedTurn(cleanPrompt, cleanOut)
+          }
+
+          if (candidate.locality === 'private') {
+            writeFileSync(localityMarker, 'private\n', { mode: 0o600 })
+          }
+          if (activePiRuns <= 1) {
+            config.memory?.clearPendingCheckpoints()
+          }
+        })
         return { inputTokens, outputTokens }
       } finally {
         hooks.onSteerReady?.(null)
@@ -737,6 +823,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         session.dispose()
       }
     } finally {
+      activePiRuns = Math.max(0, activePiRuns - 1)
       lease?.revoke()
       await modelRuntime.dispose()
       rmSync(pending, { force: true })

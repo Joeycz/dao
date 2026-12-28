@@ -95,13 +95,14 @@ export type OpenBrowserTarget = {
   openInNewTab?: boolean
 }
 
-function AggregatedBrowserCardView({ jobId, plan, active, liveFrame, isLiveStreaming, forceShowBrowserCard, getArtifact, onOpenBrowserPreview }: {
+function AggregatedBrowserCardView({ jobId, plan, active, liveFrame, isLiveStreaming, forceShowBrowserCard, multiActiveBrowsers, getArtifact, onOpenBrowserPreview }: {
   jobId: string
   plan: TurnBrowserPlan
   active: boolean
   liveFrame?: LiveBrowserFrame | null
   isLiveStreaming?: boolean
   forceShowBrowserCard?: boolean
+  multiActiveBrowsers?: boolean
   getArtifact: GetArtifact
   onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
 }) {
@@ -176,7 +177,9 @@ function AggregatedBrowserCardView({ jobId, plan, active, liveFrame, isLiveStrea
     && !!liveFrame
     && !!liveFrame.src
     && liveFrame.url !== 'about:blank'
-    && (!selected.tabId || !liveFrame.tabId || liveFrame.tabId === selected.tabId)
+    && (multiActiveBrowsers
+      ? (!!selected.tabId && !!liveFrame.tabId && liveFrame.tabId === selected.tabId)
+      : (!selected.tabId || !liveFrame.tabId || liveFrame.tabId === selected.tabId))
   const useLive = liveMatchesTab && (!artifact || isLiveStreaming || liveFrame.timestamp >= artifact.createdAt)
   const displaySrc = useLive ? liveFrame!.src : src
   const displayUrl = (useLive && liveFrame?.url) ? liveFrame.url : (selected.pageUrl || artifact?.pageUrl || null)
@@ -449,7 +452,7 @@ function QuestionAttachments({ items }: { items: JobAttachment[] }) {
   </div>
 }
 
-const Turn = memo(function Turn({ job, annotation, highlighted, activities, steers, browserPlan, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard }: {
+const Turn = memo(function Turn({ job, annotation, highlighted, activities, steers, browserPlan, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard, multiActiveBrowsers }: {
   job: Job
   annotation: TimelineTurnAnnotation
   highlighted: boolean
@@ -462,6 +465,7 @@ const Turn = memo(function Turn({ job, annotation, highlighted, activities, stee
   liveBrowserFrame?: LiveBrowserFrame | null
   isLiveStreaming?: boolean
   forceShowBrowserCard?: boolean
+  multiActiveBrowsers?: boolean
 }) {
   const [busy, setBusy] = useState(false)
   const cancelKeyRef = useRef<string | null>(null)
@@ -522,6 +526,7 @@ const Turn = memo(function Turn({ job, annotation, highlighted, activities, stee
           liveFrame={liveBrowserFrame}
           isLiveStreaming={isLiveStreaming}
           forceShowBrowserCard={forceShowBrowserCard}
+          multiActiveBrowsers={multiActiveBrowsers}
           getArtifact={getArtifact}
           onOpenBrowserPreview={onOpenBrowserPreview}
         />
@@ -547,7 +552,7 @@ const FALLBACK_ANNOTATION: TimelineTurnAnnotation = {
   timeLabel: '',
 }
 
-export function Timeline({ jobs, userTimeZone, activities, steers, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId, focusTarget, detachedHistory, onBackToLatest }: {
+export function Timeline({ jobs, userTimeZone, activities, steers, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobIds, focusTarget, detachedHistory, onBackToLatest }: {
   jobs: Job[]
   userTimeZone?: string | null
   activities: Record<string, ToolActivity[]>
@@ -560,7 +565,7 @@ export function Timeline({ jobs, userTimeZone, activities, steers, hasMore, load
   onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
   liveBrowserFrame?: LiveBrowserFrame | null
   browserStreaming?: boolean
-  activeBrowserJobId?: string | null
+  activeBrowserJobIds?: ReadonlySet<string> | null
   focusTarget?: { jobId: string; nonce: number } | null
   detachedHistory?: boolean
   onBackToLatest?: () => void
@@ -569,9 +574,10 @@ export function Timeline({ jobs, userTimeZone, activities, steers, hasMore, load
   const [paused, setPaused] = useState(false)
   const [highlightedJobId, setHighlightedJobId] = useState<string | null>(null)
   const browserPlans = useMemo(
-    () => computeTimelineBrowserPlan(jobs, activeBrowserJobId),
-    [jobs, activeBrowserJobId],
+    () => computeTimelineBrowserPlan(jobs, activeBrowserJobIds),
+    [jobs, activeBrowserJobIds],
   )
+  const multiActiveBrowsers = (activeBrowserJobIds?.size ?? 0) > 1
   const annotations = useMemo(
     () => computeTimelineAnnotations(jobs, userTimeZone),
     [jobs, userTimeZone],
@@ -624,9 +630,10 @@ export function Timeline({ jobs, userTimeZone, activities, steers, hasMore, load
             post={post}
             getArtifact={getArtifact}
             onOpenBrowserPreview={onOpenBrowserPreview}
-            liveBrowserFrame={job.id === activeBrowserJobId ? liveBrowserFrame : null}
-            isLiveStreaming={job.id === activeBrowserJobId && !!browserStreaming}
-            forceShowBrowserCard={job.id === activeBrowserJobId}
+            liveBrowserFrame={activeBrowserJobIds?.has(job.id) ? liveBrowserFrame : null}
+            isLiveStreaming={!!activeBrowserJobIds?.has(job.id) && !!browserStreaming}
+            forceShowBrowserCard={!!activeBrowserJobIds?.has(job.id)}
+            multiActiveBrowsers={multiActiveBrowsers}
           />
         ))}
       </div>

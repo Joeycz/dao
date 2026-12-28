@@ -86,16 +86,21 @@ function aggregateArtifacts(artifacts: JobMediaArtifact[], groupByHost: boolean)
  */
 export function computeTimelineBrowserPlan(
   jobs: Job[],
-  activeBrowserJobId?: string | null,
+  activeBrowserJobIds?: string | ReadonlySet<string> | null,
   options?: { nearbyWindowMs?: number; consecutiveWindowMs?: number },
 ): Map<string, TurnBrowserPlan> {
   const nearbyWindowMs = options?.nearbyWindowMs ?? NEARBY_BROWSER_WINDOW_MS
   const consecutiveWindowMs = options?.consecutiveWindowMs ?? CONSECUTIVE_BROWSER_WINDOW_MS
+  const activeSet = activeBrowserJobIds instanceof Set
+    ? activeBrowserJobIds
+    : (typeof activeBrowserJobIds === 'string' && activeBrowserJobIds ? new Set([activeBrowserJobIds]) : new Set<string>())
   const plans = new Map<string, TurnBrowserPlan>()
   type Cluster = {
     indices: number[]
     artifacts: JobMediaArtifact[]
     lastUpdatedAt: number
+    hasActive: boolean
+    source: 'user' | 'schedule'
   }
   const clusters: Cluster[] = []
 
@@ -103,21 +108,26 @@ export function computeTimelineBrowserPlan(
     const job = jobs[i]!
     const previews = getPreviewArtifacts(job)
     const active = isJobActive(job.status)
-    const forceLive = active && job.id === activeBrowserJobId
+    const forceLive = active && activeSet.has(job.id)
     const usesBrowser = previews.length > 0 || forceLive
     if (!usesBrowser) {
       plans.set(job.id, { mode: 'none', cards: [], totalVisits: 0, mergedTurns: 0 })
       continue
     }
 
+    const source: 'user' | 'schedule' = job.source === 'schedule' ? 'schedule' : 'user'
     const prevCluster = clusters[clusters.length - 1]
     const prevIdx = prevCluster ? prevCluster.indices[prevCluster.indices.length - 1]! : -1
     const gapTurns = prevIdx >= 0 ? (i - prevIdx - 1) : Number.POSITIVE_INFINITY
     const gapMs = prevCluster ? Math.max(0, job.createdAt - prevCluster.lastUpdatedAt) : Number.POSITIVE_INFINITY
-    const canMerge = !!prevCluster && (
-      (gapTurns === 0 && gapMs <= consecutiveWindowMs)
-      || (gapTurns <= MAX_INTERVENING_NON_BROWSER_TURNS && gapMs <= nearbyWindowMs)
-    )
+    const canMerge = !!prevCluster
+      && !active
+      && !prevCluster.hasActive
+      && prevCluster.source === source
+      && (
+        (gapTurns === 0 && gapMs <= consecutiveWindowMs)
+        || (gapTurns <= MAX_INTERVENING_NON_BROWSER_TURNS && gapMs <= nearbyWindowMs)
+      )
 
     if (canMerge) {
       prevCluster.indices.push(i)
@@ -128,6 +138,8 @@ export function computeTimelineBrowserPlan(
         indices: [i],
         artifacts: [...previews],
         lastUpdatedAt: job.updatedAt || job.createdAt,
+        hasActive: active,
+        source,
       })
     }
   }

@@ -74,7 +74,7 @@ test('P1-04: SQLite v3->v4 migration backfills provider locality, persists queue
     const seenInputs: Array<{ providerId?: string; allowFailover?: boolean }> = []
     let releaseFirst: () => void = () => {}
 
-    const app1 = createApp(configuration({ DAO_HOME: home3, DAO_LOCAL_CALLERS: '0', DAO_SHUTDOWN_GRACE_MS: '200', DEEPSEEK_API_KEY: 'k-test' }), {
+    const app1 = createApp(configuration({ DAO_HOME: home3, DAO_LOCAL_CALLERS: '0', DAO_MAX_CONCURRENT_JOBS: '1', DAO_SHUTDOWN_GRACE_MS: '200', DEEPSEEK_API_KEY: 'k-test' }), {
       executor: {
         id: 'mock',
         displayName: 'Mock',

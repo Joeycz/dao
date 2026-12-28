@@ -345,7 +345,7 @@ test('M04 + Reconnect: timeline pumping guard prevents concurrent jobs across sl
   const home = mkdtempSync(join(tmpdir(), 'dao-m04-'))
   const db = openDatabase(home)
   try {
-    const cfg = configuration({ DAO_HOME: home, DAO_LOCAL_CALLERS: '0', DAO_SILENCE_TIMEOUT_MS: '5000', DAO_APPROVAL_TTL_MS: '5000' })
+    const cfg = configuration({ DAO_HOME: home, DAO_LOCAL_CALLERS: '0', DAO_MAX_CONCURRENT_JOBS: '1', DAO_SILENCE_TIMEOUT_MS: '5000', DAO_APPROVAL_TTL_MS: '5000' })
     let activeNow = 0
     let maxConcurrent = 0
     let finishJob1: () => void = () => {}

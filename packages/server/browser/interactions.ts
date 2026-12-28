@@ -10,6 +10,7 @@ import { classifySensitiveUrl } from './sensitive-sites.ts'
 
 interface PendingTakeover {
   request: BrowserTakeoverRequest
+  tabId?: string
   submitting: boolean
   cancelTimer: () => void
   resolve: (result: { completed: boolean; note?: string; url: string; title: string }) => void
@@ -17,6 +18,7 @@ interface PendingTakeover {
 
 interface PendingBlindInput {
   request: BlindInputRequest
+  tabId?: string
   submitting: boolean
   cancelTimer: () => void
   resolve: (result: { cancelled: boolean; fillResult?: BlindFillResult; savedSecretNames?: string[] }) => void
@@ -37,18 +39,87 @@ export function createBrowserInteractions(options: {
   const blindInputTimeoutMs = options.blindInputTimeoutMs ?? 10 * 60 * 1000
   let activeTakeover: PendingTakeover | null = null
   let activeBlindInput: PendingBlindInput | null = null
+  let takeoverBusy = false
+  let blindInputBusy = false
+  const takeoverWaiters: Array<() => void> = []
+  const blindInputWaiters: Array<() => void> = []
+
+  function waitForTurn(
+    isBusy: () => boolean,
+    queue: Array<() => void>,
+    signal: AbortSignal,
+    onWait?: () => void,
+  ): Promise<boolean> {
+    if (!isBusy()) return Promise.resolve(true)
+    onWait?.()
+    return new Promise<boolean>(resolve => {
+      let done = false
+      const wake = () => {
+        if (done) return
+        done = true
+        signal.removeEventListener('abort', onAbort)
+        resolve(!signal.aborted)
+      }
+      const onAbort = () => {
+        if (done) return
+        done = true
+        const idx = queue.indexOf(wake)
+        if (idx >= 0) queue.splice(idx, 1)
+        resolve(false)
+      }
+      if (signal.aborted) {
+        done = true
+        resolve(false)
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      queue.push(wake)
+    })
+  }
+
+  function wakeNext(queue: Array<() => void>) {
+    const next = queue.shift()
+    if (next) next()
+  }
 
   async function requestTakeover(input: {
     jobId: string
+    tabId?: string
     reason: string
     hooks: ExecutorHooks
   }): Promise<{ completed: boolean; note?: string; url: string; title: string }> {
     if (input.hooks.signal.aborted) {
       return { completed: false, note: '任务已中止', url: '', title: '' }
     }
-    if (activeTakeover) throw new Error('已有进行中的远程浏览器接管请求')
-    const meta = await browser.getPageMeta()
+    while (takeoverBusy) {
+      const ok = await waitForTurn(
+        () => takeoverBusy,
+        takeoverWaiters,
+        input.hooks.signal,
+        () => input.hooks.onWaitStateChange?.(true, 'takeover'),
+      )
+      if (!ok || input.hooks.signal.aborted) {
+        input.hooks.onWaitStateChange?.(false)
+        return { completed: false, note: '任务已中止', url: '', title: '' }
+      }
+    }
+    takeoverBusy = true
+    let meta: { url: string; origin: string; title: string }
+    try {
+      if (input.tabId) {
+        await browser.activateTab(input.tabId).catch(() => {})
+      }
+      meta = await browser.getPageMeta(input.tabId)
+    } catch (err) {
+      takeoverBusy = false
+      input.hooks.onWaitStateChange?.(false)
+      wakeNext(takeoverWaiters)
+      throw err
+    }
     if (input.hooks.signal.aborted) {
+      takeoverBusy = false
+      input.hooks.onWaitStateChange?.(false)
+      wakeNext(takeoverWaiters)
       return { completed: false, note: '任务已中止', url: meta.url, title: meta.title }
     }
     const check = /^https?:\/\//i.test(meta.url)
@@ -80,8 +151,10 @@ export function createBrowserInteractions(options: {
         settled = true
         clearTimeout(timeoutTimer)
         if (activeTakeover?.request.id === req.id) activeTakeover = null
+        takeoverBusy = false
         input.hooks.signal.removeEventListener('abort', onAbort)
         input.hooks.onWaitStateChange?.(false)
+        wakeNext(takeoverWaiters)
         resolve(res)
       }
       const timeoutTimer = setTimeout(() => {
@@ -99,6 +172,7 @@ export function createBrowserInteractions(options: {
       input.hooks.signal.addEventListener('abort', onAbort, { once: true })
       activeTakeover = {
         request: req,
+        tabId: input.tabId,
         submitting: false,
         cancelTimer: () => clearTimeout(timeoutTimer),
         resolve: finish,
@@ -124,7 +198,7 @@ export function createBrowserInteractions(options: {
     let url = current.request.url
     let title = current.request.title
     try {
-      const meta = await browser.getPageMeta()
+      const meta = await browser.getPageMeta(current.tabId)
       url = meta.url
       title = meta.title
     } catch { /* keep previous */ }
@@ -145,6 +219,7 @@ export function createBrowserInteractions(options: {
 
   async function requestBlindInput(input: {
     jobId: string
+    tabId?: string
     title: string
     reason: string
     fields: BlindInputField[]
@@ -156,9 +231,35 @@ export function createBrowserInteractions(options: {
     if (input.hooks.signal.aborted) {
       return { cancelled: true }
     }
-    if (activeBlindInput) throw new Error('已有等待中的隐私盲填弹框')
-    const meta = await browser.getPageMeta()
+    while (blindInputBusy) {
+      const ok = await waitForTurn(
+        () => blindInputBusy,
+        blindInputWaiters,
+        input.hooks.signal,
+        () => input.hooks.onWaitStateChange?.(true, 'blind_input'),
+      )
+      if (!ok || input.hooks.signal.aborted) {
+        input.hooks.onWaitStateChange?.(false)
+        return { cancelled: true }
+      }
+    }
+    blindInputBusy = true
+    let meta: { url: string; origin: string; title: string }
+    try {
+      if (input.tabId) {
+        await browser.activateTab(input.tabId).catch(() => {})
+      }
+      meta = await browser.getPageMeta(input.tabId)
+    } catch (err) {
+      blindInputBusy = false
+      input.hooks.onWaitStateChange?.(false)
+      wakeNext(blindInputWaiters)
+      throw err
+    }
     if (input.hooks.signal.aborted) {
+      blindInputBusy = false
+      input.hooks.onWaitStateChange?.(false)
+      wakeNext(blindInputWaiters)
       return { cancelled: true }
     }
     const check = /^https?:\/\//i.test(meta.url)
@@ -199,8 +300,10 @@ export function createBrowserInteractions(options: {
         settled = true
         clearTimeout(timeoutTimer)
         if (activeBlindInput?.request.id === req.id) activeBlindInput = null
+        blindInputBusy = false
         input.hooks.signal.removeEventListener('abort', onAbort)
         input.hooks.onWaitStateChange?.(false)
+        wakeNext(blindInputWaiters)
         resolve(res)
       }
       const timeoutTimer = setTimeout(() => {
@@ -218,6 +321,7 @@ export function createBrowserInteractions(options: {
       input.hooks.signal.addEventListener('abort', onAbort, { once: true })
       activeBlindInput = {
         request: req,
+        tabId: input.tabId,
         submitting: false,
         cancelTimer: () => clearTimeout(timeoutTimer),
         resolve: finish,
@@ -288,6 +392,7 @@ export function createBrowserInteractions(options: {
         values,
         submitTarget: current.request.submitTarget,
         submit: input.submit ?? current.request.autoSubmit ?? true,
+        tabId: current.tabId,
       })
     } catch (err) {
       fillResult = {

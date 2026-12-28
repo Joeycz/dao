@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   ArrowRight, ArrowUp, Brain, Check, Clock, CornerDownRight, Eye, EyeOff,
@@ -436,7 +436,7 @@ function readPending(name: string): Pending | null {
   }
 }
 
-function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobId, focusTarget, detachedHistory, onBackToLatest }: {
+function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobIds, focusTarget, detachedHistory, onBackToLatest }: {
   state: ClientState
   online: boolean
   inkMood: InkMood
@@ -448,7 +448,7 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
   onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
   liveBrowserFrame?: LiveBrowserFrame | null
   browserStreaming?: boolean
-  activeBrowserJobId?: string | null
+  activeBrowserJobIds?: ReadonlySet<string> | null
   focusTarget?: { jobId: string; nonce: number } | null
   detachedHistory?: boolean
   onBackToLatest?: () => void
@@ -467,7 +467,9 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
   const attachmentsRef = useRef<ComposerAttachment[]>([])
   attachmentsRef.current = attachments
   const empty = !state.jobs.length
-  const runningJob = state.jobs.findLast(j => j.status === 'running')
+  // Prefer steering the latest active user chat task so users never accidentally steer a background schedule.
+  const runningJob = state.jobs.findLast(j => j.status === 'running' && j.source !== 'schedule')
+    ?? state.jobs.findLast(j => j.status === 'running')
 
   useEffect(() => () => {
     for (const item of attachmentsRef.current) {
@@ -608,7 +610,7 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
       onOpenBrowserPreview={onOpenBrowserPreview}
       liveBrowserFrame={liveBrowserFrame}
       browserStreaming={browserStreaming}
-      activeBrowserJobId={activeBrowserJobId}
+      activeBrowserJobIds={activeBrowserJobIds}
       focusTarget={focusTarget}
       detachedHistory={detachedHistory}
       onBackToLatest={onBackToLatest}
@@ -675,7 +677,7 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
           </div>
         )}
         <textarea aria-label="消息" ref={input} rows={2} readOnly={!!pending} maxLength={16000}
-          value={draft} placeholder={runningJob ? '任务进行中：点「插话」中途补充，或回车发送下一条…' : empty ? '把任务交给 Dao，或拖入文件/粘贴图片…' : '继续对话，或拖入附件…'}
+          value={draft} placeholder={runningJob ? '可直接回车并行处理新任务，或点「插话」补充当前任务…' : empty ? '把任务交给 Dao，或拖入文件/粘贴图片…' : '继续对话，或拖入附件…'}
           onChange={event => setDraft(event.target.value)}
           onPaste={event => {
             const files = event.clipboardData?.files
@@ -782,46 +784,63 @@ function App() {
   const [editingModel, setEditingModel] = useState(false)
   const [doneBurstAt, setDoneBurstAt] = useState<number | null>(null)
   const handledTakeoverIdRef = useRef<string | null>(null)
-  const prevActiveJobIdRef = useRef<string | null>(null)
+  const prevActiveJobIdsRef = useRef<Set<string>>(new Set())
 
   const offline = phase === 'offline'
   const needsModelSetup = !!state && !state.configured && !state.providerLocked
 
-  // Detect whether the currently running/waiting turn is actively using the cloud browser,
-  // so the inline chat Browser Card streams live even while the right sidebar is closed!
-  const activeJob = state?.jobs.findLast(j => ['queued', 'running', 'waiting'].includes(j.status)) ?? null
+  // Track ALL active parallel jobs so every inline browser card streams live & InkOrb reflects aggregate state.
+  const activeJobs = useMemo(
+    () => state?.jobs.filter(j => ['queued', 'running', 'waiting'].includes(j.status)) ?? [],
+    [state?.jobs],
+  )
+  const activeStatus = activeJobs.some(j => j.status === 'waiting')
+    ? 'waiting'
+    : activeJobs.some(j => j.status === 'running')
+      ? 'running'
+      : activeJobs.some(j => j.status === 'queued')
+        ? 'queued'
+        : null
 
   useEffect(() => {
-    const prevId = prevActiveJobIdRef.current
-    const curId = activeJob?.id ?? null
-    prevActiveJobIdRef.current = curId
-    if (prevId && !curId) {
-      const finished = state?.jobs.find(j => j.id === prevId)
-      if (finished?.status === 'completed') {
-        setDoneBurstAt(Date.now())
-        const timer = window.setTimeout(() => setDoneBurstAt(null), 4200)
-        return () => clearTimeout(timer)
+    const prevIds = prevActiveJobIdsRef.current
+    const curIds = new Set(activeJobs.map(j => j.id))
+    prevActiveJobIdsRef.current = curIds
+    let anyCompleted = false
+    for (const prevId of prevIds) {
+      if (!curIds.has(prevId)) {
+        const finished = state?.jobs.find(j => j.id === prevId)
+        if (finished?.status === 'completed') anyCompleted = true
       }
     }
-  }, [activeJob?.id, state?.jobs])
+    if (anyCompleted && curIds.size === 0) {
+      setDoneBurstAt(Date.now())
+      const timer = window.setTimeout(() => setDoneBurstAt(null), 4200)
+      return () => clearTimeout(timer)
+    }
+  }, [activeJobs, state?.jobs])
 
   const inkMood: InkMood = deriveInkMood({
     online: !offline,
-    activeStatus: activeJob?.status ?? null,
+    activeStatus,
     hasPendingAction: Boolean(state?.pendingTakeover || state?.pendingBlindInput),
     lastCompletedAt: doneBurstAt,
   })
-  const activeJobUsesBrowser = !!activeJob && (
-    (state?.activities[activeJob.id] ?? []).some(a => a.tool.startsWith('browser_'))
-    || (activeJob.mediaArtifacts?.length ?? 0) > 0
-    || state?.pendingTakeover?.jobId === activeJob.id
-    || state?.pendingBlindInput?.jobId === activeJob.id
-  )
-  const activeBrowserJobId = activeJobUsesBrowser ? activeJob!.id : null
+  const activeBrowserJobIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const job of activeJobs) {
+      const uses = (state?.activities[job.id] ?? []).some(a => a.tool.startsWith('browser_'))
+        || (job.mediaArtifacts?.length ?? 0) > 0
+        || state?.pendingTakeover?.jobId === job.id
+        || state?.pendingBlindInput?.jobId === job.id
+      if (uses) ids.add(job.id)
+    }
+    return ids
+  }, [activeJobs, state?.activities, state?.pendingTakeover?.jobId, state?.pendingBlindInput?.jobId])
   const browserStreamActive = !!state?.browserConfigured && (
     browserModalOpen
     || (drawerOpen && drawerTab === 'browser')
-    || activeBrowserJobId !== null
+    || activeBrowserJobIds.size > 0
   )
   const browserStream = useLiveBrowserStream(browserStreamActive)
 
@@ -1088,7 +1107,7 @@ function App() {
                 onOpenBrowserPreview={state.browserConfigured ? openBrowserFullscreen : undefined}
                 liveBrowserFrame={browserStream.frame}
                 browserStreaming={browserStreamActive}
-                activeBrowserJobId={activeBrowserJobId}
+                activeBrowserJobIds={activeBrowserJobIds}
                 focusTarget={focusTarget}
                 detachedHistory={detachedHistory}
                 onBackToLatest={() => void reloadLatest()}

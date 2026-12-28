@@ -104,6 +104,13 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
     ? env.DAO_ALLOW_STDIO_MCP !== '0' && env.DAO_ALLOW_STDIO_MCP !== 'false'
     : env.DAO_ALLOW_STDIO_MCP === '1' || env.DAO_ALLOW_STDIO_MCP === 'true'
 
+  const maxConcurrentJobs = Math.min(16, positiveInt(env.DAO_MAX_CONCURRENT_JOBS, 4, 'DAO_MAX_CONCURRENT_JOBS'))
+  const maxConcurrentUserJobs = Math.min(maxConcurrentJobs, positiveInt(env.DAO_MAX_CONCURRENT_USER_JOBS, 3, 'DAO_MAX_CONCURRENT_USER_JOBS'))
+  const rawScheduleCap = positiveInt(env.DAO_MAX_CONCURRENT_SCHEDULE_JOBS, 2, 'DAO_MAX_CONCURRENT_SCHEDULE_JOBS')
+  const maxConcurrentScheduleJobs = maxConcurrentJobs >= 2
+    ? Math.min(maxConcurrentJobs - 1, rawScheduleCap)
+    : 1
+
   return {
     dataDir,
     socket,
@@ -115,6 +122,9 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
     executionMode,
     localCallerGuard,
     allowControlPlaneStdioMcp,
+    maxConcurrentJobs,
+    maxConcurrentUserJobs,
+    maxConcurrentScheduleJobs,
     providerLocked: env.DAO_LOCK_PROVIDER === '1' || env.DAO_LOCK_PROVIDER === 'true',
     apiKey: env.DEEPSEEK_API_KEY?.trim() || '',
     model: env.DAO_MODEL || 'deepseek-flash',

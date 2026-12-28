@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { ActionKind, ArtifactKind, CompactionRecord, JobAttachment, JobAttempt, JobUsage, ToolActivity, WaitingReason } from '../../shared/protocol.ts'
+import type { ActionKind, ArtifactKind, CompactionRecord, JobAttachment, JobAttempt, JobSource, JobUsage, ToolActivity, WaitingReason } from '../../shared/protocol.ts'
 
 export interface ActionRequest {
   kind: ActionKind
@@ -40,6 +40,8 @@ export interface ExecutorHooks {
 export interface ExecutorRunInput {
   jobId: string
   prompt: string
+  source?: JobSource
+  scheduleName?: string | null
   attachments?: JobAttachment[]
   providerId?: string
   allowFailover?: boolean

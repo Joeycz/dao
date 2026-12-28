@@ -52,6 +52,8 @@ export interface BrowserOpenOptions {
   newTab?: boolean
   reload?: boolean
   pinnedTabIds?: Set<string>
+  ownerJobId?: string
+  preferredTabId?: string
 }
 
 export type HumanBrowserInput =
@@ -399,6 +401,7 @@ export function createCdpBrowserManager(options: {
 
   let nextId = 1
   const tabPool = new Map<string, TabSession>()
+  const tabLeases = new Map<string, string>() // tabId -> active jobId
   let activeTabId: string | null = null
   let lastActivityAt: number | null = null
   let retainUntil: number | null = null
@@ -943,6 +946,7 @@ export function createCdpBrowserManager(options: {
     try { tab.ws?.close() } catch { /* ignore */ }
     tab.ws = null
     tabPool.delete(tab.id)
+    tabLeases.delete(tab.id)
 
     if (wasActive) {
       const remaining = Array.from(tabPool.values()).sort((a, b) => b.lastActivityAt - a.lastActivityAt)
@@ -1021,6 +1025,20 @@ export function createCdpBrowserManager(options: {
     let reused = false
     let skipReload = false
     const wanted = normalizeUrlForMatch(url)
+    const ownerJobId = openOpts.ownerJobId
+    const isOwnedByOther = (id: string) => {
+      const leaseOwner = tabLeases.get(id)
+      return !!leaseOwner && (!ownerJobId || leaseOwner !== ownerJobId)
+    }
+    const preferOwn = (a: TabSession, b: TabSession) => {
+      const aOwn = ownerJobId && tabLeases.get(a.id) === ownerJobId ? 1 : 0
+      const bOwn = ownerJobId && tabLeases.get(b.id) === ownerJobId ? 1 : 0
+      if (bOwn !== aOwn) return bOwn - aOwn
+      const aPref = openOpts.preferredTabId && a.id === openOpts.preferredTabId ? 1 : 0
+      const bPref = openOpts.preferredTabId && b.id === openOpts.preferredTabId ? 1 : 0
+      if (bPref !== aPref) return bPref - aPref
+      return (b.id === activeTabId ? 1 : 0) - (a.id === activeTabId ? 1 : 0) || b.lastActivityAt - a.lastActivityAt
+    }
 
     if (openOpts.tabId) {
       targetTab = await resolveTab(openOpts.tabId)
@@ -1035,16 +1053,19 @@ export function createCdpBrowserManager(options: {
         skipReload = true
       }
     } else if (isBlankUrl(url) && !openOpts.newTab) {
-      targetTab = await resolveTab()
-      reused = true
+      const available = Array.from(tabPool.values()).filter(t => !isOwnedByOther(t.id)).sort(preferOwn)
+      if (available[0]) {
+        targetTab = available[0]
+        reused = true
+      }
     } else {
       const allTabs = Array.from(tabPool.values())
-      // 1. Exact URL match (same origin + path + query, ignoring #hash): ALWAYS reuse idle tab directly,
-      // even if the model redundantly passed newTab=true for the exact same page.
+      const availableTabs = allTabs.filter(t => !isOwnedByOther(t.id))
+      // 1. Exact URL match among non-contended tabs: ALWAYS reuse idle/own tab directly.
       if (wanted) {
-        const exactMatches = allTabs
+        const exactMatches = availableTabs
           .filter(t => normalizeUrlForMatch(t.url)?.exact === wanted.exact)
-          .sort((a, b) => (b.id === activeTabId ? 1 : 0) - (a.id === activeTabId ? 1 : 0) || b.lastActivityAt - a.lastActivityAt)
+          .sort(preferOwn)
         if (exactMatches[0]) {
           targetTab = exactMatches[0]
           reused = true
@@ -1053,14 +1074,11 @@ export function createCdpBrowserManager(options: {
           }
         }
       }
-      // 2. Same-origin reuse:
-      //    - When newTab is not set: reuse any existing tab on the same origin.
-      //    - When newTab=true: still cap same-origin tabs at 2 so an agent doing sequential searches
-      //      cannot spam 5-15 duplicate tabs for the same website (genuine 2-tab comparison still works).
+      // 2. Same-origin reuse among non-contended tabs:
       if (!targetTab && wanted) {
-        const originMatches = allTabs
+        const originMatches = availableTabs
           .filter(t => normalizeUrlForMatch(t.url)?.origin === wanted.origin)
-          .sort((a, b) => (b.id === activeTabId ? 1 : 0) - (a.id === activeTabId ? 1 : 0) || b.lastActivityAt - a.lastActivityAt)
+          .sort(preferOwn)
         if (!openOpts.newTab && originMatches[0]) {
           targetTab = originMatches[0]
           reused = true
@@ -1070,31 +1088,34 @@ export function createCdpBrowserManager(options: {
           reused = true
         }
       }
-      // 3. Idle about:blank tab: reuse blank tab before reusing another tab.
+      // 3. Idle about:blank tab (unowned or owned by same job):
       if (!targetTab && !openOpts.newTab) {
-        const blankMatches = allTabs
+        const blankMatches = availableTabs
           .filter(t => isBlankUrl(t.url) && !openOpts.pinnedTabIds?.has(t.id))
-          .sort((a, b) => (b.id === activeTabId ? 1 : 0) - (a.id === activeTabId ? 1 : 0) || b.lastActivityAt - a.lastActivityAt)
+          .sort(preferOwn)
         if (blankMatches[0]) {
           targetTab = blankMatches[0]
           reused = true
         }
       }
-      // 4. Default sequential browsing reuses the active/existing tab in place instead of spawning a new tab per site.
-      //    Only explicit newTab=true creates a separate tab (for parallel multi-tab workflows or user "open in new tab").
-      if (!targetTab && !openOpts.newTab && allTabs.length > 0) {
-        targetTab = getActiveTab() ?? allTabs.sort((a, b) => b.lastActivityAt - a.lastActivityAt)[0]!
+      // 4. Default sequential browsing reuses this job's own tab (or an unleased idle tab) in place.
+      //    If every open tab is currently leased by other parallel jobs, fall through to step 5 to open a fresh tab!
+      if (!targetTab && !openOpts.newTab && availableTabs.length > 0) {
+        const sortedAvail = [...availableTabs].sort(preferOwn)
+        targetTab = sortedAvail[0]!
         reused = true
       }
     }
 
-    // 5. Open a fresh tab (only when explicitly requested via newTab=true, or if Chrome has 0 tabs).
+    // 5. Open a fresh tab (explicit newTab=true, 0 tabs, or all existing tabs leased by other parallel jobs).
     if (!targetTab) {
       if (tabPool.size >= maxTabs) {
         const candidates = Array.from(tabPool.values())
-          .filter(t => !openOpts.pinnedTabIds?.has(t.id))
+          .filter(t => !isOwnedByOther(t.id) && !openOpts.pinnedTabIds?.has(t.id))
           .sort((a, b) => a.lastActivityAt - b.lastActivityAt)
-        const evict = candidates[0] ?? Array.from(tabPool.values()).find(t => t.id !== activeTabId)
+        const evict = candidates[0]
+          ?? Array.from(tabPool.values()).filter(t => !isOwnedByOther(t.id) && t.id !== activeTabId).sort((a, b) => a.lastActivityAt - b.lastActivityAt)[0]
+          ?? Array.from(tabPool.values()).find(t => t.id !== activeTabId)
         if (evict) {
           await closeTab(evict.id).catch(() => {})
         }
@@ -1108,6 +1129,10 @@ export function createCdpBrowserManager(options: {
         targetTab = await resolveTab()
         reused = true
       }
+    }
+
+    if (ownerJobId && !isOwnedByOther(targetTab.id)) {
+      tabLeases.set(targetTab.id, ownerJobId)
     }
 
     await activateTab(targetTab.id)
@@ -2242,12 +2267,31 @@ export function createCdpBrowserManager(options: {
     return { id: tab.id, url: tab.url || 'about:blank', title: tab.title || '', active: tab.id === activeTabId }
   }
 
+  function leaseTab(tabId: string, jobId: string) {
+    if (!tabId || !jobId) return
+    const existing = tabLeases.get(tabId)
+    if (!existing || existing === jobId) {
+      tabLeases.set(tabId, jobId)
+    }
+  }
+
+  function releaseJobTabs(jobId: string) {
+    for (const [tid, owner] of Array.from(tabLeases.entries())) {
+      if (owner === jobId) tabLeases.delete(tid)
+    }
+  }
+
+  function hasActiveLeases(): boolean {
+    return tabLeases.size > 0
+  }
+
   async function close() {
     clearInterval(idleTimer)
     for (const t of refreshTimers) clearTimeout(t)
     refreshTimers.clear()
     screencastListeners.clear()
     tabListeners.clear()
+    tabLeases.clear()
     ephemeralSecrets.clear()
     if (autoScrubMode === 'all' && sensitiveOrigins.size > 0) {
       await scrubSensitiveState('shutdown', 'all').catch(() => {})
@@ -2298,6 +2342,9 @@ export function createCdpBrowserManager(options: {
     setSensitiveRetention,
     scrubSensitiveState,
     onTurnFinished,
+    leaseTab,
+    releaseJobTabs,
+    hasActiveLeases,
     close,
   }
 }

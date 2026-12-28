@@ -167,7 +167,8 @@ export function createTimeline(options: {
     VALUES (?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?)
   `)
   const selectJobById = db.prepare('SELECT * FROM jobs WHERE id = ?')
-  const selectNextQueued = db.prepare("SELECT * FROM jobs WHERE status = 'queued' ORDER BY seq LIMIT 1")
+  const selectNextQueuedUser = db.prepare("SELECT * FROM jobs WHERE status = 'queued' AND source != 'schedule' ORDER BY seq ASC LIMIT 1")
+  const selectNextQueuedSchedule = db.prepare("SELECT * FROM jobs WHERE status = 'queued' AND source = 'schedule' ORDER BY seq ASC LIMIT 1")
   const updateJobState = db.prepare('UPDATE jobs SET status = ?, output = ?, thinking = ?, error = ?, updated_at = ? WHERE id = ?')
   const updateJobOutput = db.prepare('UPDATE jobs SET output = ?, thinking = ?, updated_at = ? WHERE id = ?')
   const selectApprovalsByJob = db.prepare('SELECT * FROM approvals WHERE job_id = ? ORDER BY created_at ASC')
@@ -204,13 +205,9 @@ export function createTimeline(options: {
   `)
   const updateApprovalDecision = db.prepare('UPDATE approvals SET decision = ?, decided_at = ? WHERE id = ?')
 
-  const bootId = randomUUID()
-  let eventSeq = 0
-  const ring: NumberedStreamEvent[] = []
-  const pending = new Map<string, PendingApproval>()
-  const inFlightAsync = new Map<string, { requestHash: string; promise: Promise<{ statusCode: number; body: unknown }> }>()
-  let active: {
+  interface ActiveJobState {
     job: Job
+    source: JobSource
     emittedOutput: string
     emittedThinking: string
     controller: AbortController
@@ -218,10 +215,23 @@ export function createTimeline(options: {
     watchdog: NodeJS.Timeout
     steerFn: ((note: string) => Promise<void>) | null
     flushFinal?: () => void
-  } | undefined
-  let pumping = false
+    promise?: Promise<void>
+  }
+
+  const bootId = randomUUID()
+  let eventSeq = 0
+  const ring: NumberedStreamEvent[] = []
+  const pending = new Map<string, PendingApproval>()
+  const inFlightAsync = new Map<string, { requestHash: string; promise: Promise<{ statusCode: number; body: unknown }> }>()
+  const activeJobs = new Map<string, ActiveJobState>()
   let closing = false
-  let running: Promise<void> | undefined
+
+  function hasPendingApprovalsForJob(jobId: string): boolean {
+    for (const entry of pending.values()) {
+      if (entry.approval.jobId === jobId) return true
+    }
+    return false
+  }
 
   function emit(payload: StreamEventPayload) {
     const numbered: NumberedStreamEvent = { id: ++eventSeq, type: payload.type, data: payload.data }
@@ -325,6 +335,7 @@ export function createTimeline(options: {
       createdAt: a.created_at,
     }))
     const attachments = parseAttachments(row.attachments_json)
+    const activeState = activeJobs.get(row.id)
     return {
       seq: row.seq,
       id: row.id,
@@ -334,11 +345,11 @@ export function createTimeline(options: {
       scheduleId: row.schedule_id ?? null,
       scheduleName: row.schedule_name ?? null,
       status: row.status,
-      waitingReason: active?.job.id === row.id ? (active.job.waitingReason ?? null) : null,
+      waitingReason: activeState ? (activeState.job.waitingReason ?? null) : null,
       thinking: includeThinking
-        ? (active?.job.id === row.id ? active.emittedThinking : (row.thinking ?? ''))
+        ? (activeState ? activeState.emittedThinking : (row.thinking ?? ''))
         : '',
-      output: active?.job.id === row.id ? active.emittedOutput : row.output,
+      output: activeState ? activeState.emittedOutput : row.output,
       error: row.error,
       executor: row.executor,
       requestedProviderId: row.requested_provider_id ?? null,
@@ -454,9 +465,10 @@ export function createTimeline(options: {
           type: 'approval.decided',
           data: { jobId: job.id, approvalId, decision: 'expired', decidedAt },
         })
-        if (active?.job.id === job.id) {
-          active.lastActivityAt = decidedAt
-          if (pending.size === 0 && !active.controller.signal.aborted) {
+        const act = activeJobs.get(job.id)
+        if (act) {
+          act.lastActivityAt = decidedAt
+          if (!hasPendingApprovalsForJob(job.id) && !act.controller.signal.aborted) {
             transition(job, 'running', null)
           }
         }
@@ -471,245 +483,278 @@ export function createTimeline(options: {
     })
   }
 
-  async function processQueue() {
-    if (pumping) return
-    pumping = true
-    try {
-      while (!closing && isConfigured()) {
-        const row = selectNextQueued.get() as unknown as JobRow | undefined
-        if (!row) return
-        const job = hydrateJob(row)
-        const providerId = row.requested_provider_id ?? undefined
-        const allowFailover = row.allow_failover !== 0
-        const jobTimeZone = row.time_zone ?? undefined
-        const controller = new AbortController()
-        const { signal } = controller
-        const checkIntervalMs = Math.min(1000, Math.max(25, Math.floor(config.silenceTimeoutMs / 4)))
+  function countActiveBySource() {
+    let users = 0
+    let schedules = 0
+    for (const act of activeJobs.values()) {
+      if (act.source === 'schedule') schedules++
+      else users++
+    }
+    return { total: activeJobs.size, users, schedules }
+  }
 
-        let timedOut = false
-        let deltaBuf = ''
-        let thinkingBuf = ''
-        let deltaTimer: NodeJS.Timeout | undefined
-        let lastPersistAt = Date.now()
+  function launchJob(row: JobRow) {
+    const job = hydrateJob(row)
+    const source: JobSource = row.source === 'schedule' ? 'schedule' : 'user'
+    const providerId = row.requested_provider_id ?? undefined
+    const allowFailover = row.allow_failover !== 0
+    const jobTimeZone = row.time_zone ?? undefined
+    const controller = new AbortController()
+    const { signal } = controller
+    const checkIntervalMs = Math.min(1000, Math.max(25, Math.floor(config.silenceTimeoutMs / 4)))
 
-        const state: NonNullable<typeof active> = {
-          job,
-          emittedOutput: job.output,
-          emittedThinking: job.thinking ?? '',
-          controller,
-          lastActivityAt: Date.now(),
-          steerFn: null,
-          watchdog: setInterval(() => {
-            if (signal.aborted || job.status === 'waiting') return
-            if (Date.now() - state.lastActivityAt >= config.silenceTimeoutMs) {
-              timedOut = true
-              state.flushFinal?.()
-              recordAudit(db, 'system', 'job.silence_timeout', { silenceTimeoutMs: config.silenceTimeoutMs }, { jobId: job.id })
-              controller.abort(new Error('silence-timeout'))
-              transition(job, 'failed', '等待响应超时，已自动停止，请检查网络后重试。')
-            }
-          }, checkIntervalMs),
+    let timedOut = false
+    let deltaBuf = ''
+    let thinkingBuf = ''
+    let deltaTimer: NodeJS.Timeout | undefined
+    let lastPersistAt = Date.now()
+
+    const state: ActiveJobState = {
+      job,
+      source,
+      emittedOutput: job.output,
+      emittedThinking: job.thinking ?? '',
+      controller,
+      lastActivityAt: Date.now(),
+      steerFn: null,
+      watchdog: setInterval(() => {
+        if (signal.aborted || job.status === 'waiting') return
+        if (Date.now() - state.lastActivityAt >= config.silenceTimeoutMs) {
+          timedOut = true
+          state.flushFinal?.()
+          recordAudit(db, 'system', 'job.silence_timeout', { silenceTimeoutMs: config.silenceTimeoutMs }, { jobId: job.id })
+          controller.abort(new Error('silence-timeout'))
+          transition(job, 'failed', '等待响应超时，已自动停止，请检查网络后重试。')
         }
-        state.watchdog.unref?.()
+      }, checkIntervalMs),
+    }
+    state.watchdog.unref?.()
 
-        const flushDelta = (forcePersist = false, allowWhenAborted = false) => {
-          if (deltaTimer) {
-            clearTimeout(deltaTimer)
-            deltaTimer = undefined
-          }
-          const now = Date.now()
-          if (thinkingBuf && (allowWhenAborted || !signal.aborted)) {
-            const chunk = thinkingBuf
-            thinkingBuf = ''
-            state.emittedThinking += chunk
-            job.updatedAt = now
-            emit({ type: 'job.thinking', data: { jobId: job.id, delta: chunk, updatedAt: now } })
-          }
-          if (deltaBuf && (allowWhenAborted || !signal.aborted)) {
-            const chunk = deltaBuf
+    const flushDelta = (forcePersist = false, allowWhenAborted = false) => {
+      if (deltaTimer) {
+        clearTimeout(deltaTimer)
+        deltaTimer = undefined
+      }
+      const now = Date.now()
+      if (thinkingBuf && (allowWhenAborted || !signal.aborted)) {
+        const chunk = thinkingBuf
+        thinkingBuf = ''
+        state.emittedThinking += chunk
+        job.updatedAt = now
+        emit({ type: 'job.thinking', data: { jobId: job.id, delta: chunk, updatedAt: now } })
+      }
+      if (deltaBuf && (allowWhenAborted || !signal.aborted)) {
+        const chunk = deltaBuf
+        deltaBuf = ''
+        state.emittedOutput += chunk
+        job.updatedAt = now
+        emit({ type: 'job.delta', data: { jobId: job.id, delta: chunk, updatedAt: now } })
+      }
+      if (forcePersist || now - lastPersistAt >= OUTPUT_PERSIST_MS) {
+        updateJobOutput.run(job.output, job.thinking ?? '', now, job.id)
+        lastPersistAt = now
+      }
+    }
+    state.flushFinal = () => flushDelta(true, true)
+
+    // Synchronously claim slot & persist 'running' before yielding so concurrent start() calls never double-launch.
+    activeJobs.set(job.id, state)
+    transition(job, 'running', null)
+
+    state.promise = (async () => {
+      try {
+        await executor.run({
+          jobId: job.id,
+          prompt: job.prompt,
+          source,
+          scheduleName: job.scheduleName ?? null,
+          attachments: job.attachments,
+          providerId,
+          allowFailover,
+          timeZone: jobTimeZone,
+        }, {
+          signal,
+          onActivity() {
+            state.lastActivityAt = Date.now()
+          },
+          onThinking(delta) {
+            if (signal.aborted || !delta) return
+            state.lastActivityAt = Date.now()
+            job.thinking = (job.thinking ?? '') + delta
+            thinkingBuf += delta
+            if (!deltaTimer) {
+              deltaTimer = setTimeout(() => flushDelta(false), DELTA_FLUSH_MS)
+            }
+          },
+          onPromoteOutputToThinking() {
+            if (signal.aborted) return
+            state.lastActivityAt = Date.now()
+            if (deltaTimer) {
+              clearTimeout(deltaTimer)
+              deltaTimer = undefined
+            }
+            const moved = job.output.trim()
             deltaBuf = ''
-            state.emittedOutput += chunk
+            thinkingBuf = ''
+            job.output = ''
+            if (moved) {
+              const prev = (job.thinking ?? '').trim()
+              job.thinking = prev ? `${prev}\n\n${moved}` : moved
+            }
+            state.emittedOutput = ''
+            state.emittedThinking = job.thinking ?? ''
+            const now = Date.now()
             job.updatedAt = now
-            emit({ type: 'job.delta', data: { jobId: job.id, delta: chunk, updatedAt: now } })
-          }
-          if (forcePersist || now - lastPersistAt >= OUTPUT_PERSIST_MS) {
             updateJobOutput.run(job.output, job.thinking ?? '', now, job.id)
             lastPersistAt = now
-          }
-        }
-        state.flushFinal = () => flushDelta(true, true)
-
-        active = state
-        transition(job, 'running', null)
-
-        try {
-          await executor.run({
-            jobId: job.id,
-            prompt: job.prompt,
-            attachments: job.attachments,
-            providerId,
-            allowFailover,
-            timeZone: jobTimeZone,
-          }, {
-            signal,
-            onActivity() {
-              state.lastActivityAt = Date.now()
-            },
-            onThinking(delta) {
-              if (signal.aborted || !delta) return
-              state.lastActivityAt = Date.now()
-              job.thinking = (job.thinking ?? '') + delta
-              thinkingBuf += delta
-              if (!deltaTimer) {
-                deltaTimer = setTimeout(() => flushDelta(false), DELTA_FLUSH_MS)
-              }
-            },
-            onPromoteOutputToThinking() {
-              if (signal.aborted) return
-              state.lastActivityAt = Date.now()
-              if (deltaTimer) {
-                clearTimeout(deltaTimer)
-                deltaTimer = undefined
-              }
-              const moved = job.output.trim()
-              deltaBuf = ''
-              thinkingBuf = ''
-              job.output = ''
-              if (moved) {
-                const prev = (job.thinking ?? '').trim()
-                job.thinking = prev ? `${prev}\n\n${moved}` : moved
-              }
-              state.emittedOutput = ''
-              state.emittedThinking = job.thinking ?? ''
-              const now = Date.now()
-              job.updatedAt = now
-              updateJobOutput.run(job.output, job.thinking ?? '', now, job.id)
-              lastPersistAt = now
-              const fullThinking = job.thinking ?? ''
-              const sseThinking = fullThinking.length > MAX_SSE_THINKING_SYNC_CHARS
-                ? fullThinking.slice(-MAX_SSE_THINKING_SYNC_CHARS)
-                : fullThinking
-              emit({
-                type: 'job.thinking.sync',
-                data: { jobId: job.id, thinking: sseThinking, output: job.output, updatedAt: now },
-              })
-            },
-            onOutputReset() {
-              if (signal.aborted) return
-              if (deltaTimer) {
-                clearTimeout(deltaTimer)
-                deltaTimer = undefined
-              }
-              deltaBuf = ''
-              thinkingBuf = ''
-              job.output = ''
-              job.thinking = ''
-              state.emittedOutput = ''
-              state.emittedThinking = ''
-              const now = Date.now()
-              job.updatedAt = now
-              updateJobOutput.run('', '', now, job.id)
-              emit({ type: 'job.output.reset', data: { jobId: job.id, updatedAt: now } })
-            },
-            onToolEvent(activity) {
-              if (signal.aborted) return
-              state.lastActivityAt = Date.now()
-              emit({ type: 'job.tool', data: { jobId: job.id, activity } })
-            },
-            onUsage(usage) {
-              job.usage = usage
-              upsertUsage.run(job.id, usage.providerId, usage.model, usage.inputTokens, usage.outputTokens, usage.durationMs)
-              emit({ type: 'job.usage', data: { jobId: job.id, usage } })
-            },
-            onAttempt(attempt) {
-              insertAttempt.run(
-                job.id,
-                attempt.attempt,
-                attempt.providerId,
-                attempt.model,
-                attempt.status,
-                attempt.errorCategory,
-                attempt.errorDetail,
-                attempt.inputTokens,
-                attempt.outputTokens,
-                attempt.durationMs,
-                attempt.createdAt,
-              )
-              job.attempts = [...(job.attempts ?? []), attempt]
-            },
-            onCompaction(record) {
-              emit({ type: 'compaction.created', data: record })
-            },
-            onSaveArtifact(artifact) {
-              return saveArtifact(job.id, artifact.content, artifact.mimeType, {
-                filename: artifact.filename,
-                title: artifact.title,
-                kind: artifact.kind,
-                tabId: artifact.tabId,
-                pageUrl: artifact.pageUrl,
-              })
-            },
-            onSteerReady(steerFn) {
-              state.steerFn = steerFn
-            },
-            onWaitStateChange(waiting, reason) {
-              if (signal.aborted) return
-              state.lastActivityAt = Date.now()
-              if (waiting) {
-                flushDelta(true)
-                transition(job, 'waiting', null, reason ?? 'approval')
-              } else if (pending.size === 0 && job.status === 'waiting') {
-                transition(job, 'running', null, null)
-              }
-            },
-            onText(delta) {
-              if (signal.aborted) return
-              state.lastActivityAt = Date.now()
-              job.output += delta
-              deltaBuf += delta
-              if (!deltaTimer) {
-                deltaTimer = setTimeout(() => flushDelta(false), DELTA_FLUSH_MS)
-              }
-            },
-            approve(request) {
-              if (signal.aborted) return Promise.resolve(false)
+            const fullThinking = job.thinking ?? ''
+            const sseThinking = fullThinking.length > MAX_SSE_THINKING_SYNC_CHARS
+              ? fullThinking.slice(-MAX_SSE_THINKING_SYNC_CHARS)
+              : fullThinking
+            emit({
+              type: 'job.thinking.sync',
+              data: { jobId: job.id, thinking: sseThinking, output: job.output, updatedAt: now },
+            })
+          },
+          onOutputReset() {
+            if (signal.aborted) return
+            if (deltaTimer) {
+              clearTimeout(deltaTimer)
+              deltaTimer = undefined
+            }
+            deltaBuf = ''
+            thinkingBuf = ''
+            job.output = ''
+            job.thinking = ''
+            state.emittedOutput = ''
+            state.emittedThinking = ''
+            const now = Date.now()
+            job.updatedAt = now
+            updateJobOutput.run('', '', now, job.id)
+            emit({ type: 'job.output.reset', data: { jobId: job.id, updatedAt: now } })
+          },
+          onToolEvent(activity) {
+            if (signal.aborted) return
+            state.lastActivityAt = Date.now()
+            emit({ type: 'job.tool', data: { jobId: job.id, activity } })
+          },
+          onUsage(usage) {
+            job.usage = usage
+            upsertUsage.run(job.id, usage.providerId, usage.model, usage.inputTokens, usage.outputTokens, usage.durationMs)
+            emit({ type: 'job.usage', data: { jobId: job.id, usage } })
+          },
+          onAttempt(attempt) {
+            insertAttempt.run(
+              job.id,
+              attempt.attempt,
+              attempt.providerId,
+              attempt.model,
+              attempt.status,
+              attempt.errorCategory,
+              attempt.errorDetail,
+              attempt.inputTokens,
+              attempt.outputTokens,
+              attempt.durationMs,
+              attempt.createdAt,
+            )
+            job.attempts = [...(job.attempts ?? []), attempt]
+          },
+          onCompaction(record) {
+            emit({ type: 'compaction.created', data: record })
+          },
+          onSaveArtifact(artifact) {
+            return saveArtifact(job.id, artifact.content, artifact.mimeType, {
+              filename: artifact.filename,
+              title: artifact.title,
+              kind: artifact.kind,
+              tabId: artifact.tabId,
+              pageUrl: artifact.pageUrl,
+            })
+          },
+          onSteerReady(steerFn) {
+            state.steerFn = steerFn
+          },
+          onWaitStateChange(waiting, reason) {
+            if (signal.aborted) return
+            state.lastActivityAt = Date.now()
+            if (waiting) {
               flushDelta(true)
-              return createApproval(job, request)
-            },
-            onCheckpoint(note) {
-              memory.recordWorkspaceCheckpoint(note)
-              recordAudit(db, 'executor', 'workspace.checkpoint', { note }, { jobId: job.id })
-            },
-          })
-          flushDelta(true)
-          if (!signal.aborted && !timedOut) {
-            transition(job, 'completed', null)
-          }
-        } catch (error) {
-          flushDelta(true)
-          if (!signal.aborted && !timedOut) {
-            transition(job, 'failed', error instanceof Error ? error.message : '执行器运行失败')
-          }
-        } finally {
-          if (deltaTimer) clearTimeout(deltaTimer)
-          clearInterval(state.watchdog)
-          active = undefined
+              transition(job, 'waiting', null, reason ?? 'approval')
+            } else if (!hasPendingApprovalsForJob(job.id) && job.status === 'waiting') {
+              transition(job, 'running', null, null)
+            }
+          },
+          onText(delta) {
+            if (signal.aborted) return
+            state.lastActivityAt = Date.now()
+            job.output += delta
+            deltaBuf += delta
+            if (!deltaTimer) {
+              deltaTimer = setTimeout(() => flushDelta(false), DELTA_FLUSH_MS)
+            }
+          },
+          approve(request) {
+            if (signal.aborted) return Promise.resolve(false)
+            flushDelta(true)
+            return createApproval(job, request)
+          },
+          onCheckpoint(note) {
+            memory.recordWorkspaceCheckpoint(note)
+            recordAudit(db, 'executor', 'workspace.checkpoint', { note }, { jobId: job.id })
+          },
+        })
+        flushDelta(true)
+        if (!signal.aborted && !timedOut) {
+          transition(job, 'completed', null)
+        }
+      } catch (error) {
+        flushDelta(true)
+        if (!signal.aborted && !timedOut) {
+          transition(job, 'failed', error instanceof Error ? error.message : '执行器运行失败')
+        }
+      } finally {
+        if (deltaTimer) clearTimeout(deltaTimer)
+        clearInterval(state.watchdog)
+        try {
           if (onJobDone) {
             await Promise.resolve(onJobDone(job)).catch(() => {})
           }
+        } finally {
+          activeJobs.delete(job.id)
+          if (!closing) scheduleMore()
         }
       }
-    } finally {
-      pumping = false
-      // If a job arrived right as we exited the while loop, kick off a fresh single consumer cleanly.
-      if (!closing && isConfigured() && selectNextQueued.get()) {
-        start()
+    })()
+  }
+
+  function scheduleMore() {
+    if (closing || !isConfigured()) return
+    while (!closing && isConfigured()) {
+      const counts = countActiveBySource()
+      if (counts.total >= config.maxConcurrentJobs) return
+
+      let nextRow: JobRow | undefined
+      // Priority 1: Dispatch queued interactive user jobs up to maxConcurrentUserJobs.
+      if (counts.users < config.maxConcurrentUserJobs) {
+        nextRow = selectNextQueuedUser.get() as unknown as JobRow | undefined
       }
+      // Priority 2: Dispatch queued schedule jobs up to maxConcurrentScheduleJobs,
+      // reserving at least 1 slot for instant user chat whenever maxConcurrentJobs >= 2.
+      if (!nextRow && counts.schedules < config.maxConcurrentScheduleJobs) {
+        const scheduleTotalHeadroom = config.maxConcurrentJobs >= 2
+          ? counts.total < config.maxConcurrentJobs - (counts.users === 0 ? 1 : 0)
+          : counts.total < config.maxConcurrentJobs
+        if (scheduleTotalHeadroom) {
+          nextRow = selectNextQueuedSchedule.get() as unknown as JobRow | undefined
+        }
+      }
+      if (!nextRow) return
+      launchJob(nextRow)
     }
   }
 
   function start() {
-    if (!pumping && !closing) running = processQueue()
+    if (!closing) scheduleMore()
   }
 
   function runIdempotent<T>(scope: string, key: string, payload: unknown, execute: () => T): { statusCode: number; body: T } {
@@ -969,8 +1014,8 @@ export function createTimeline(options: {
   }
 
   async function steer(id: string, note: string, actor = 'owner') {
-    const current = active
-    if (!current || current.job.id !== id || (current.job.status !== 'running' && current.job.status !== 'waiting')) {
+    const current = activeJobs.get(id)
+    if (!current || (current.job.status !== 'running' && current.job.status !== 'waiting')) {
       throw new RequestError(409, '仅可在任务执行中或等待确认时发送补充纠偏指令')
     }
     if (!current.steerFn) {
@@ -986,11 +1031,12 @@ export function createTimeline(options: {
   function cancel(id: string, actor = 'owner') {
     const row = selectJobById.get(id) as unknown as JobRow | undefined
     if (!row) throw new RequestError(404, '任务不存在')
-    if (active?.job.id === id) {
+    const current = activeJobs.get(id)
+    if (current) {
       // Flush buffered 120ms text/thinking deltas BEFORE aborting so SSE stream matches DB snapshot cleanly.
-      active.flushFinal?.()
-      active.controller.abort(new Error('user-cancelled'))
-      transition(active.job, 'cancelled', null)
+      current.flushFinal?.()
+      current.controller.abort(new Error('user-cancelled'))
+      transition(current.job, 'cancelled', null)
       recordAudit(db, actor, 'job.cancelled', {}, { jobId: id })
       return
     }
@@ -1006,7 +1052,7 @@ export function createTimeline(options: {
 
   function decide(approvalId: string, decision: 'allow' | 'deny', actionHash: string, actor = 'owner') {
     const entry = pending.get(approvalId)
-    const current = active
+    const current = entry ? activeJobs.get(entry.approval.jobId) : undefined
     const job = current?.job
     if (!entry || !current || !job || entry.approval.jobId !== job.id) {
       throw new RequestError(409, '审批已失效，请刷新后再试')
@@ -1027,7 +1073,7 @@ export function createTimeline(options: {
       data: { jobId: job.id, approvalId, decision, decidedAt: now },
     })
     current.lastActivityAt = now
-    if (pending.size === 0 && !current.controller.signal.aborted) {
+    if (!hasPendingApprovalsForJob(job.id) && !current.controller.signal.aborted) {
       transition(job, 'running', null)
     }
     entry.resolve(decision === 'allow')
@@ -1043,14 +1089,18 @@ export function createTimeline(options: {
 
   async function stop() {
     closing = true
-    if (active && !active.controller.signal.aborted) {
-      clearInterval(active.watchdog)
-      active.controller.abort(new Error('server-stopping'))
-      transition(active.job, 'failed', '服务已停止，任务未重试。')
+    const promises: Promise<void>[] = []
+    for (const current of Array.from(activeJobs.values())) {
+      if (!current.controller.signal.aborted) {
+        clearInterval(current.watchdog)
+        current.controller.abort(new Error('server-stopping'))
+        transition(current.job, 'failed', '服务已停止，任务未重试。')
+      }
+      if (current.promise) promises.push(current.promise)
     }
-    if (!running) return
+    if (promises.length === 0) return
     await Promise.race([
-      running,
+      Promise.allSettled(promises),
       new Promise<void>(resolve => {
         const timer = setTimeout(resolve, config.shutdownGraceMs)
         timer.unref?.()

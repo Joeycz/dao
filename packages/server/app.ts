@@ -534,7 +534,10 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
           await browser.activateTab(prevActiveId).catch(() => {})
         }
       }
-      await browser.onTurnFinished()
+      browser.releaseJobTabs(job.id)
+      if (!browser.hasActiveLeases()) {
+        await browser.onTurnFinished()
+      }
       try { schedulerRef?.onJobCompleted(job) } catch { /* non-fatal */ }
     },
   })
