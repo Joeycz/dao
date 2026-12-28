@@ -173,8 +173,12 @@ export function useServer() {
         return null
       }
       if (!response.ok) {
-        const errBody = await response.json().catch(() => null) as { error?: string } | null
-        setError(errBody?.error || '加载失败')
+        // Transient gateway / restart responses (502/503/504) are handled by the top-right
+        // "正在重连" pill instead of stranding a sticky "加载失败" toast on screen.
+        if (![502, 503, 504].includes(response.status)) {
+          const errBody = await response.json().catch(() => null) as { error?: string } | null
+          setError(errBody?.error || '加载失败')
+        }
         reconnect()
         return null
       }
@@ -184,6 +188,7 @@ export function useServer() {
     async function connect() {
       const page = await loadInitial()
       if (!page || controller.signal.aborted) return
+      setError('')
       lastEventIdRef.current = page.lastEventId
       if (page.bootId) bootIdRef.current = page.bootId
       setState(prev => ({

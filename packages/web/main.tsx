@@ -948,7 +948,7 @@ function App() {
             <div className="ink-hero-stage"><InkOrb mood={offline ? 'error' : 'working'} size={136} /></div>
             <p>{offline ? '暂时无法连接服务器，正在自动重连…' : '正在连接你的 Dao…'}</p>
           </main>}
-      {error && <div className="toast" role="alert">{error}<button aria-label="关闭提示" onClick={() => setError('')}><X size={17} /></button></div>}
+      {error && <div className="toast" role="alert">{error}<button type="button" aria-label="关闭提示" onClick={() => setError('')}><X size={17} /></button></div>}
     </>
   }
 
@@ -1155,7 +1155,7 @@ function App() {
       )}
     </div>
 
-    {error && <div className="toast" role="alert">{error}<button aria-label="关闭提示" onClick={() => setError('')}><X size={17} /></button></div>}
+    {error && <div className="toast" role="alert">{error}<button type="button" aria-label="关闭提示" onClick={() => setError('')}><X size={17} /></button></div>}
     {state.pendingBlindInput && (
       <BlindInputModal key={state.pendingBlindInput.id} request={state.pendingBlindInput} post={post} />
     )}

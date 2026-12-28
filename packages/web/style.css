@@ -229,8 +229,15 @@ header { padding: 20px clamp(16px, 3vw, 42px) }
 }
 html.mac-desktop .rail button,
 html.mac-desktop .stage-header button,
-html.mac-desktop header button {
+html.mac-desktop header button,
+html.mac-desktop .toast,
+html.mac-desktop .toast button,
+html.mac-desktop .modal-backdrop,
+html.mac-desktop .modal-card {
   -webkit-app-region: no-drag;
+}
+html.mac-desktop .toast {
+  top: 56px;
 }
 html.mac-desktop .stage-header {
   height: 48px;
