@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { gunzipSync } from 'node:zlib'
 import { createApp } from '../packages/server/app.ts'
 import { createBrowserInteractions } from '../packages/server/browser/interactions.ts'
 import type { CdpBrowserManager } from '../packages/server/browser/cdp.ts'
@@ -247,6 +248,101 @@ test('Collapsible thinking: multi-step narration promotes into persisted job.thi
     assert.match(doneJob!.thinking ?? '', /让我先打开首页看看/)
     assert.match(doneJob!.thinking ?? '', /再点一下创作者中心/)
     assert.doesNotMatch(doneJob!.output, /让我先打开首页看看|再点一下创作者中心/)
+  } finally {
+    await app.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Timeline transport: includeThinking=0 strips large thinking, gzip compresses API JSON, and thinking.sync caps SSE payload', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dao-transport-'))
+  const hugeThinking = '深度推理步骤与网页分析内容。'.repeat(1500) // ~21 KB UTF-8
+  const app = createApp(configuration({ DAO_HOME: home, DAO_LOCAL_CALLERS: '0', DEEPSEEK_API_KEY: 'sk-test-key' }), {
+    executor: {
+      id: 'fake-big-thinking',
+      displayName: 'Fake',
+      async run(_input, hooks) {
+        hooks.onThinking?.(hugeThinking)
+        hooks.onText('第一段旁白')
+        hooks.onPromoteOutputToThinking?.()
+        hooks.onText('精简最终交付结果')
+      },
+    },
+  })
+  try {
+    const host = '127.0.0.1:5370'
+    const pair = await app.inject({
+      method: 'POST',
+      url: '/api/pair',
+      headers: { host, 'x-dao-client': 'test', 'idempotency-key': randomUUID() },
+      payload: { token: app.dao.auth.bootstrapCode!, mode: 'bearer' },
+    })
+    const authHdr = { host, authorization: `Bearer ${pair.json().accessToken}`, 'x-dao-client': 'test' }
+    app.dao.timeline.start()
+
+    await app.inject({
+      method: 'POST',
+      url: '/api/jobs',
+      headers: { ...authHdr, 'idempotency-key': randomUUID() },
+      payload: { prompt: '执行长任务' },
+    })
+
+    for (let i = 0; i < 40; i++) {
+      const res = await app.inject({ method: 'GET', url: '/api/jobs?limit=30&includeThinking=0', headers: authHdr })
+      if (res.json().jobs[0]?.status === 'completed') break
+      await new Promise(r => setTimeout(r, 25))
+    }
+
+    // 1. Default GET /api/jobs retains full persisted thinking (backwards compatibility)
+    const fullRes = await app.inject({ method: 'GET', url: '/api/jobs?limit=30', headers: authHdr })
+    assert.equal(fullRes.statusCode, 200)
+    const fullBody = fullRes.json() as { jobs: Array<{ output: string; thinking?: string }> }
+    assert.equal(fullBody.jobs[0]!.output, '精简最终交付结果')
+    assert.ok((fullBody.jobs[0]!.thinking ?? '').length > 15_000, 'full thinking remains persisted')
+
+    // 2. includeThinking=0 omits huge thinking payload while keeping output intact
+    const slimRes = await app.inject({ method: 'GET', url: '/api/jobs?limit=30&includeThinking=0', headers: authHdr })
+    assert.equal(slimRes.statusCode, 200)
+    const slimBody = slimRes.json() as { jobs: Array<{ output: string; thinking?: string }> }
+    assert.equal(slimBody.jobs[0]!.output, '精简最终交付结果')
+    assert.equal(slimBody.jobs[0]!.thinking, '')
+    assert.ok(slimRes.rawPayload.byteLength < fullRes.rawPayload.byteLength / 5, 'includeThinking=0 drastically shrinks payload')
+
+    // 3. Accept-Encoding: gzip compresses large JSON responses cleanly
+    const gzRes = await app.inject({
+      method: 'GET',
+      url: '/api/jobs?limit=30',
+      headers: { ...authHdr, 'accept-encoding': 'gzip, deflate, br' },
+    })
+    assert.equal(gzRes.statusCode, 200)
+    assert.equal(gzRes.headers['content-encoding'], 'gzip')
+    assert.match(String(gzRes.headers.vary ?? ''), /Accept-Encoding/i)
+    assert.ok(gzRes.rawPayload.byteLength < fullRes.rawPayload.byteLength / 5, 'gzip shrinks repetitive JSON dramatically')
+    const decoded = JSON.parse(gunzipSync(gzRes.rawPayload).toString('utf8')) as { jobs: Array<{ output: string; thinking?: string }> }
+    assert.equal(decoded.jobs[0]!.output, '精简最终交付结果')
+    assert.equal(decoded.jobs[0]!.thinking, fullBody.jobs[0]!.thinking)
+
+    // 4. SSE event ring caps job.thinking.sync so multi-step jobs don't blow up eventRing / SSE
+    const events = app.dao.timeline.eventsSince(0) ?? []
+    const syncEvent = events.find(ev => ev.type === 'job.thinking.sync')
+    assert.ok(syncEvent, 'job.thinking.sync emitted')
+    const syncThinking = (syncEvent!.data as { thinking: string }).thinking
+    assert.ok(syncThinking.length <= 4000, `expected capped SSE thinking.sync <= 4000 chars, got ${syncThinking.length}`)
+
+    // 5. Static hashed JS bundle is gzip-compressed (stream path) and marked immutable
+    const assetsDir = join(import.meta.dirname, '..', 'packages', 'web', 'dist', 'assets')
+    const jsAsset = readdirSync(assetsDir).find(f => f.endsWith('.js'))
+    assert.ok(jsAsset, 'built web JS asset exists')
+    const assetRes = await app.inject({
+      method: 'GET',
+      url: `/assets/${jsAsset}`,
+      headers: { host, 'accept-encoding': 'gzip, deflate, br' },
+    })
+    assert.equal(assetRes.statusCode, 200)
+    assert.equal(assetRes.headers['content-encoding'], 'gzip')
+    assert.equal(assetRes.headers['cache-control'], 'public, max-age=31536000, immutable')
+    const decodedJs = gunzipSync(assetRes.rawPayload).toString('utf8')
+    assert.ok(decodedJs.length > assetRes.rawPayload.byteLength * 2, 'gzipped JS stream decompresses cleanly')
   } finally {
     await app.close()
     rmSync(home, { recursive: true, force: true })

@@ -26,6 +26,9 @@ const IDEMPOTENCY_TTL_MS = 15 * 60 * 1000
 const MAX_RING_EVENTS = 1000
 const DELTA_FLUSH_MS = 120
 const OUTPUT_PERSIST_MS = 2000
+const MAX_SSE_THINKING_SYNC_CHARS = 4000
+const JOB_COLUMNS_WITHOUT_THINKING =
+  "seq, id, prompt, attachments_json, source, schedule_id, schedule_name, status, '' AS thinking, output, error, executor, requested_provider_id, allow_failover, execution_mode, time_zone, created_at, updated_at"
 
 export class RequestError extends Error {
   statusCode: number
@@ -277,7 +280,7 @@ export function createTimeline(options: {
     return artifactId
   }
 
-  function hydrateJob(row: JobRow): Job {
+  function hydrateJob(row: JobRow, includeThinking = true): Job {
     const approvals = (selectApprovalsByJob.all(row.id) as unknown as ApprovalRow[]).map(rowToApproval)
     const mediaRows = selectImageArtifactsByJob.all(row.id) as Array<{
       id: string; mime_type: string; filename: string | null; title: string | null; byte_size: number; kind: ArtifactKind; meta_json: string | null; created_at: number
@@ -330,7 +333,9 @@ export function createTimeline(options: {
       scheduleName: row.schedule_name ?? null,
       status: row.status,
       waitingReason: active?.job.id === row.id ? (active.job.waitingReason ?? null) : null,
-      thinking: active?.job.id === row.id ? active.emittedThinking : (row.thinking ?? ''),
+      thinking: includeThinking
+        ? (active?.job.id === row.id ? active.emittedThinking : (row.thinking ?? ''))
+        : '',
       output: active?.job.id === row.id ? active.emittedOutput : row.output,
       error: row.error,
       executor: row.executor,
@@ -578,9 +583,13 @@ export function createTimeline(options: {
               job.updatedAt = now
               updateJobOutput.run(job.output, job.thinking ?? '', now, job.id)
               lastPersistAt = now
+              const fullThinking = job.thinking ?? ''
+              const sseThinking = fullThinking.length > MAX_SSE_THINKING_SYNC_CHARS
+                ? fullThinking.slice(-MAX_SSE_THINKING_SYNC_CHARS)
+                : fullThinking
               emit({
                 type: 'job.thinking.sync',
-                data: { jobId: job.id, thinking: job.thinking ?? '', output: job.output, updatedAt: now },
+                data: { jobId: job.id, thinking: sseThinking, output: job.output, updatedAt: now },
               })
             },
             onOutputReset() {
@@ -768,30 +777,32 @@ export function createTimeline(options: {
     return job
   }
 
-  function page(options: { before?: number; limit?: number } = {}): {
+  function page(options: { before?: number; limit?: number; includeThinking?: boolean } = {}): {
     jobs: Job[]
     hasMore: boolean
     nextBefore: number | null
   } {
     const limit = Math.max(1, Math.min(100, options.limit ?? 30))
+    const includeThinking = options.includeThinking !== false
+    const cols = includeThinking ? '*' : JOB_COLUMNS_WITHOUT_THINKING
     const rows = options.before !== undefined
-      ? db.prepare('SELECT * FROM jobs WHERE seq < ? ORDER BY seq DESC LIMIT ?').all(options.before, limit + 1) as unknown as JobRow[]
-      : db.prepare('SELECT * FROM jobs ORDER BY seq DESC LIMIT ?').all(limit + 1) as unknown as JobRow[]
+      ? db.prepare(`SELECT ${cols} FROM jobs WHERE seq < ? ORDER BY seq DESC LIMIT ?`).all(options.before, limit + 1) as unknown as JobRow[]
+      : db.prepare(`SELECT ${cols} FROM jobs ORDER BY seq DESC LIMIT ?`).all(limit + 1) as unknown as JobRow[]
     const hasMore = rows.length > limit
     const slice = hasMore ? rows.slice(0, limit) : rows
     slice.reverse()
-    const jobs = slice.map(r => toClientJob(hydrateJob(r)))
+    const jobs = slice.map(r => toClientJob(hydrateJob(r, includeThinking)))
     const nextBefore = hasMore && jobs.length > 0 ? jobs[0]!.seq : null
 
     // On initial/reconnect page load, always include active running/waiting jobs even if > `limit` newer jobs are queued,
     // so live SSE deltas and approval cards for the active job are never dropped by the client.
     if (options.before === undefined) {
       const presentIds = new Set(jobs.map(j => j.id))
-      const activeRows = db.prepare("SELECT * FROM jobs WHERE status IN ('running', 'waiting') ORDER BY seq ASC").all() as unknown as JobRow[]
+      const activeRows = db.prepare(`SELECT ${cols} FROM jobs WHERE status IN ('running', 'waiting') ORDER BY seq ASC`).all() as unknown as JobRow[]
       let merged = false
       for (const r of activeRows) {
         if (!presentIds.has(r.id)) {
-          jobs.push(toClientJob(hydrateJob(r)))
+          jobs.push(toClientJob(hydrateJob(r, includeThinking)))
           presentIds.add(r.id)
           merged = true
         }

@@ -132,15 +132,16 @@ export function useServer() {
     }
 
     async function loadInitial(): Promise<JobsPage | null> {
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
-      const response = await fetch('/api/jobs?limit=30', { headers, signal, cache: 'no-store' })
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
+      const response = await fetch('/api/jobs?limit=30&includeThinking=0', { headers, signal, cache: 'no-store' })
       if (response.status === 401) {
         awaitingPair = true
         unpair()
         return null
       }
       if (!response.ok) {
-        setError((await response.json()).error || '加载失败')
+        const errBody = await response.json().catch(() => null) as { error?: string } | null
+        setError(errBody?.error || '加载失败')
         reconnect()
         return null
       }
@@ -541,10 +542,10 @@ export function useServer() {
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(15_000),
       })
-      const payload = await response.json()
+      const payload = await response.json().catch(() => null) as { error?: string } | null
       if (!response.ok) {
         if (response.status === 401) refresh(v => v + 1)
-        setError(payload.error || '操作失败')
+        setError(payload?.error || '操作失败')
         return { status: 'failed' }
       }
       if (path === '/pair' || path === '/logout') refresh(v => v + 1)
@@ -559,10 +560,10 @@ export function useServer() {
     if (!state?.hasMore || !state.nextBefore || loadingMore) return
     setLoadingMore(true)
     try {
-      const response = await fetch(`/api/jobs?before=${state.nextBefore}&limit=30`, {
+      const response = await fetch(`/api/jobs?before=${state.nextBefore}&limit=30&includeThinking=0`, {
         headers,
         cache: 'no-store',
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(30_000),
       })
       if (!response.ok) return
       const older = await response.json() as JobsPage

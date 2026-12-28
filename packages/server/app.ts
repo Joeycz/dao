@@ -4,6 +4,8 @@ import type { ServerResponse } from 'node:http'
 import { isIP } from 'node:net'
 import { networkInterfaces } from 'node:os'
 import { join, resolve } from 'node:path'
+import { Readable } from 'node:stream'
+import { createGzip, gzipSync } from 'node:zlib'
 import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
 import serveStatic from '@fastify/static'
@@ -616,6 +618,57 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         }
       }
     }
+  })
+
+  const COMPRESSIBLE_CONTENT_TYPE_RE = /^(?:application\/(?:json|javascript|xml)|text\/(?:html|css|plain|javascript|xml)|image\/svg\+xml)/i
+  const ACCEPTS_GZIP_RE = /(?:^|,)\s*gzip\s*(?:;(?!\s*q=0(?:\.0+)?(?:\s*,|\s*$))[^,]*)?(?:,|$)/i
+  app.addHook('onSend', async (req, reply, payload) => {
+    if (payload == null || req.method === 'HEAD') return payload
+    if (reply.statusCode < 200 || reply.statusCode >= 300 || reply.statusCode === 204 || reply.statusCode === 206) return payload
+    if (req.headers.range || reply.getHeader('content-encoding')) return payload
+
+    const acceptEncoding = typeof req.headers['accept-encoding'] === 'string' ? req.headers['accept-encoding'] : ''
+    if (!ACCEPTS_GZIP_RE.test(acceptEncoding)) return payload
+
+    const rawCt = reply.getHeader('content-type')
+    const contentType = Array.isArray(rawCt) ? rawCt.join('; ') : String(rawCt ?? '')
+    if (!contentType || /text\/event-stream/i.test(contentType) || !COMPRESSIBLE_CONTENT_TYPE_RE.test(contentType)) {
+      return payload
+    }
+
+    const markCompressedHeaders = () => {
+      reply.removeHeader('content-length')
+      reply.header('content-encoding', 'gzip')
+      const existingVary = reply.getHeader('vary')
+      const varyStr = Array.isArray(existingVary) ? existingVary.join(', ') : String(existingVary ?? '')
+      if (!/\baccept-encoding\b/i.test(varyStr)) {
+        reply.header('vary', varyStr ? `${varyStr}, Accept-Encoding` : 'Accept-Encoding')
+      }
+      const etag = reply.getHeader('etag')
+      if (typeof etag === 'string' && etag.startsWith('"')) {
+        reply.header('etag', `W/${etag}`)
+      }
+    }
+
+    if (typeof payload === 'string' || Buffer.isBuffer(payload)) {
+      const buf = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload
+      if (buf.byteLength < 1024) return payload
+      const gz = gzipSync(buf, { level: 6 })
+      if (gz.byteLength >= buf.byteLength) return payload
+      markCompressedHeaders()
+      return gz
+    }
+
+    if (payload instanceof Readable) {
+      const cl = Number(reply.getHeader('content-length') ?? 0)
+      if (Number.isFinite(cl) && cl > 0 && cl < 1024) return payload
+      markCompressedHeaders()
+      const gz = createGzip({ level: 6 })
+      payload.on('error', err => gz.destroy(err))
+      return payload.pipe(gz)
+    }
+
+    return payload
   })
 
   function statusToErrorCode(status: number): ApiErrorCode {
@@ -1495,8 +1548,10 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       const query = z.object({
         before: z.coerce.number().int().positive().optional(),
         limit: z.coerce.number().int().min(1).max(100).optional(),
+        includeThinking: z.enum(['0', '1', 'false', 'true']).optional(),
       }).parse(req.query)
-      const paged = timeline.page({ before: query.before, limit: query.limit })
+      const includeThinking = query.includeThinking !== '0' && query.includeThinking !== 'false'
+      const paged = timeline.page({ before: query.before, limit: query.limit, includeThinking })
       const p = provider.get()
       const response: JobsPage = {
         instanceId: auth.instanceId,
@@ -1801,7 +1856,16 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     })
   }, { prefix: '/api' })
 
-  app.register(serveStatic, { root: resolve(import.meta.dirname, '../web/dist') })
+  app.register(serveStatic, {
+    root: resolve(import.meta.dirname, '../web/dist'),
+    setHeaders(reply, filePath) {
+      if (filePath.includes('/assets/') || filePath.includes('\\assets\\')) {
+        reply.header('Cache-Control', 'public, max-age=31536000, immutable')
+      } else {
+        reply.header('Cache-Control', 'no-store')
+      }
+    },
+  })
   app.setNotFoundHandler((req, reply) => {
     const pathname = (req.url || '').split('?')[0] || ''
     if (pathname.startsWith('/api/')) {
