@@ -1,5 +1,5 @@
 #cloud-config
-# Dao (道) Zero-SSH Cloud-Init Bootstrap for Ubuntu 24.04 LTS
+# Dao Zero-SSH Cloud-Init Bootstrap for Ubuntu 24.04 LTS
 # Works on Aliyun ECS, Tencent Cloud CVM, Volcengine ECS, Huawei Cloud ECS, DigitalOcean, etc.
 #
 # Paste into the cloud provider's "User Data" field when creating a 2C4G or 4C8G Ubuntu 24.04 server.
@@ -54,7 +54,7 @@ write_files:
       cat >/etc/motd <<'EOF'
 
       ============================================================
-        Dao (道) Cloud Runtime is running!
+        Dao Cloud Runtime is running!
         To issue a fresh one-time pairing code (10m):
           cd /opt/dao && docker compose exec dao node packages/server/main.ts pair
         To switch to self-hosted Private Mesh (preserving all data):

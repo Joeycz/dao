@@ -103,7 +103,7 @@ if (socket) {
   }
 }
 
-console.log(`道 · ${origin.origin} · 实例 ${app.dao.auth.instanceId.slice(0, 8)}`)
+console.log(`Dao · ${origin.origin} · 实例 ${app.dao.auth.instanceId.slice(0, 8)}`)
 if (!app.dao.provider.get().configured) console.log('尚未配置模型密钥，配对后可直接在页面向导中配置。')
 if (app.dao.auth.bootstrapCode && process.stdout.isTTY) {
   const connectUrl = `dao://connect?url=${encodeURIComponent(origin.origin)}&code=${encodeURIComponent(app.dao.auth.bootstrapCode)}`

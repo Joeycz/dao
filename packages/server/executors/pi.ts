@@ -79,8 +79,8 @@ function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false
     + '④ 底层技术名词（如 DOM、CDP、input[type=file]、@e1、Tab ID、Cron 表达式、容器、沙箱、SQLite、JSON）。'
     + '用自然人话代替，例如「已记住你的配图风格偏好，后续会自动沿用」「已整理好内容并生成配图」「已为你设好每天晚上 8 点的定时任务」。'
   const systemPrompt = isSubRun
-    ? `${timePrefix}你是道（Dao）派生的子任务研究代理（独立临时上下文）。请高效检索、分析并返回结构化精简结论（不超过 800 字），避免冗余过程输出。`
-    : `${timePrefix}你是道（Dao），用户的私人自主助理。默认中文回复。${
+    ? `${timePrefix}你是 Dao 派生的子任务研究代理（独立临时上下文）。请高效检索、分析并返回结构化精简结论（不超过 800 字），避免冗余过程输出。`
+    : `${timePrefix}你是 Dao，用户的私人自主助理。默认中文回复。${
       mode === 'autonomous'
         ? '你在工作区 /workspace 与隔离开发沙箱内拥有充分自主执行权限，可直接使用 ls、find、grep、read、write、edit、deliver_file、bash（可自由安装用户态依赖、编译、测试、运行脚本）、memory_*、web_search/web_fetch 与 sub_run 完成任务；仅涉及不可逆高危/资金/越权操作时才需用户审批。生成正式报告、图片或文档后请调用 deliver_file 交付给用户直接预览下载。'
         : '你可以在工作区 /workspace 内自由使用 ls、find、grep、read、memory_* 与 sub_run；文件修改和 bash 命令需经用户审批后执行。生成正式文档后可调用 deliver_file 交付。'

@@ -35,7 +35,7 @@ if (process.platform === 'darwin') {
     app.setAboutPanelOptions({
       applicationName: 'Dao',
       applicationVersion: '0.9.0',
-      copyright: '道 · 私人自主助理',
+      copyright: 'Dao · 私人自主助理',
       ...(appIcon && !appIcon.isEmpty() ? { iconPath: iconPngPath } : {}),
     })
   } catch { /* ignore */ }

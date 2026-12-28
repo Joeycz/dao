@@ -90,7 +90,7 @@ prompt_env_key_if_missing() {
 
 usage() {
   cat <<'EOF'
-Dao (道) 自部署管理脚本（无需预先安装 Pi / Agent CLI）
+Dao 自部署管理脚本（无需预先安装 Pi / Agent CLI）
 
 部署入口（三种清晰模式）：
   ./install.sh local              本机快速体验（默认写前确认，适合先试用）
