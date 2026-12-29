@@ -145,6 +145,12 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
     // base64 image payloads once exceeded, preserving active context & Prompt Cache continuity.
     maxSessionFileBytes: positiveInt(env.DAO_MAX_SESSION_FILE_BYTES, 8 * 1024 * 1024, 'DAO_MAX_SESSION_FILE_BYTES'),
     maxUploadBytes: positiveInt(env.DAO_MAX_UPLOAD_BYTES, 25 * 1024 * 1024, 'DAO_MAX_UPLOAD_BYTES'),
+    storageRetention: {
+      mediaRetentionDays: positiveInt(env.DAO_MEDIA_RETENTION_DAYS, 14, 'DAO_MEDIA_RETENTION_DAYS'),
+      mediaMaxCount: positiveInt(env.DAO_MEDIA_MAX_COUNT, 120, 'DAO_MEDIA_MAX_COUNT'),
+      mediaMaxBytes: positiveInt(env.DAO_MEDIA_MAX_BYTES, 64 * 1024 * 1024, 'DAO_MEDIA_MAX_BYTES'),
+      sessionArchiveMaxKeep: positiveInt(env.DAO_SESSION_ARCHIVE_MAX_KEEP, 10, 'DAO_SESSION_ARCHIVE_MAX_KEEP'),
+    },
     retryDelaysMs: [2000, 5000, 10000],
     searchEndpoint: env.DAO_SEARCH_URL?.trim() || undefined,
     browserWsEndpoint: env.DAO_BROWSER_WS_ENDPOINT?.trim() || undefined,

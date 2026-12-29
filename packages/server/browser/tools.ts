@@ -6,6 +6,7 @@ import { Type } from 'typebox'
 import type { BlindInputField, BlindInputFieldKind, ExecutionMode } from '../../shared/protocol.ts'
 import type { PiExtraToolContext } from '../executors/pi.ts'
 import { computeActionHash } from '../executors/types.ts'
+import { compressImageBufferForModel } from '../executors/workspace-tools.ts'
 import { scrubSecrets } from '../memory.ts'
 import { assertSafeOutboundUrl } from '../net-guard.ts'
 import { sliceSafeChars } from '../scrub.ts'
@@ -622,10 +623,16 @@ export function createBrowserTools(options: {
         const shot = await options.browser.screenshot(targetTabId)
         rememberTab(shot.tabId)
         const secretsNow = allSecrets()
-        const dataUrl = `data:image/png;base64,${shot.base64Png}`
+        const compressedShot = await compressImageBufferForModel(Buffer.from(shot.base64Png, 'base64'), 'image/png', {
+          maxWidth: 1280,
+          maxHeight: 960,
+          maxBytes: 140 * 1024,
+          jpegQuality: 78,
+        })
+        const dataUrl = `data:${compressedShot.mimeType};base64,${compressedShot.data}`
         const artifactId = ctx.hooks.onSaveArtifact?.({
           content: dataUrl,
-          mimeType: 'image/png',
+          mimeType: compressedShot.mimeType,
           title: scrubSecrets(shot.title || '', secretsNow) || undefined,
           tabId: shot.tabId,
           pageUrl: shot.url && shot.url !== 'about:blank' ? scrubSecrets(shot.url, secretsNow) : undefined,
@@ -634,8 +641,8 @@ export function createBrowserTools(options: {
           content: [{
             type: 'text',
             text: artifactId
-              ? `已完成浏览器截图 [Tab ${shot.tabId}] 并保存产物 [artifact: ${artifactId}]（${Math.round(shot.base64Png.length * 0.75 / 1024)} KB）`
-              : `已完成浏览器截图 [Tab ${shot.tabId}]（${Math.round(shot.base64Png.length * 0.75 / 1024)} KB）`,
+              ? `已完成浏览器截图 [Tab ${shot.tabId}] 并保存产物 [artifact: ${artifactId}]（${Math.round(compressedShot.data.length * 0.75 / 1024)} KB）`
+              : `已完成浏览器截图 [Tab ${shot.tabId}]（${Math.round(compressedShot.data.length * 0.75 / 1024)} KB）`,
           }],
           details: undefined,
         }

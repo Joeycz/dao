@@ -16,6 +16,7 @@ import type { Config } from './config.ts'
 import { listAuditEvents, openDatabase, recordAudit } from './db.ts'
 import { createPiAdapter } from './executors/pi.ts'
 import type { ExecutorAdapter } from './executors/types.ts'
+import { compressImageBufferForModel } from './executors/workspace-tools.ts'
 import { createCdpBrowserManager } from './browser/cdp.ts'
 import { createBrowserInteractions } from './browser/interactions.ts'
 import { createBrowserTools } from './browser/tools.ts'
@@ -38,6 +39,7 @@ import {
   resolveProviderEndpointUrl,
 } from './provider.ts'
 import { probeSandboxHealth } from './sandbox-worker.ts'
+import { runStorageRetention } from './retention.ts'
 import { scrubSecrets } from './scrub.ts'
 import { createScheduleTools } from './schedule-tools.ts'
 import { createScheduler, type Scheduler } from './scheduler.ts'
@@ -495,6 +497,24 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   const sessionSweepTimer = setInterval(sweepRevokedOrExpiredSessions, options.sessionCheckIntervalMs ?? 5_000)
   sessionSweepTimer.unref?.()
 
+  let retentionStartupTimer: NodeJS.Timeout | null = null
+  let retentionIntervalTimer: NodeJS.Timeout | null = null
+  const runRetentionSweep = (forceVacuum = false) => {
+    try {
+      return runStorageRetention({
+        db,
+        dataDir,
+        policy: config.storageRetention,
+        forceVacuum,
+        hasActiveJobs: () => Boolean(
+          db.prepare("SELECT 1 FROM jobs WHERE status IN ('running', 'queued', 'waiting_approval') LIMIT 1").get(),
+        ),
+      })
+    } catch {
+      return null
+    }
+  }
+
   const timeline = createTimeline({
     db,
     config,
@@ -525,7 +545,13 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
             if (info && (!info.url || info.url === 'about:blank')) continue
             const shot = await browser.screenshot(tid)
             if (!shot.url || shot.url === 'about:blank') continue
-            timeline.saveMediaArtifact(job.id, `data:image/png;base64,${shot.base64Png}`, 'image/png', {
+            const compressedShot = await compressImageBufferForModel(Buffer.from(shot.base64Png, 'base64'), 'image/png', {
+              maxWidth: 1280,
+              maxHeight: 960,
+              maxBytes: 140 * 1024,
+              jpegQuality: 78,
+            })
+            timeline.saveMediaArtifact(job.id, `data:${compressedShot.mimeType};base64,${compressedShot.data}`, compressedShot.mimeType, {
               title: scrubSecrets(shot.title || '', secretsNow) || undefined,
               tabId: shot.tabId,
               pageUrl: scrubSecrets(shot.url, secretsNow),
@@ -1904,9 +1930,26 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     void mcpHost.syncAll().catch(() => {})
     scheduler.start()
     timeline.start()
+    retentionStartupTimer = setTimeout(() => {
+      retentionStartupTimer = null
+      runRetentionSweep(false)
+    }, 60_000)
+    retentionStartupTimer.unref?.()
+    retentionIntervalTimer = setInterval(() => {
+      runRetentionSweep(false)
+    }, 6 * 60 * 60 * 1000)
+    retentionIntervalTimer.unref?.()
   })
   app.addHook('preClose', async () => {
     clearInterval(sessionSweepTimer)
+    if (retentionStartupTimer) {
+      clearTimeout(retentionStartupTimer)
+      retentionStartupTimer = null
+    }
+    if (retentionIntervalTimer) {
+      clearInterval(retentionIntervalTimer)
+      retentionIntervalTimer = null
+    }
     scheduler.stop()
     for (const client of Array.from(clients)) closeClient(client)
     for (const bs of Array.from(browserStreams)) bs.close()
@@ -1921,5 +1964,5 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     db.close()
   })
 
-  return Object.assign(app, { dao: { auth, browser, browserInteractions, db, deviceChannel, llmProxy, mcpHost, memory, oauth, provider, scheduler, secrets, timeline, uploads } })
+  return Object.assign(app, { dao: { auth, browser, browserInteractions, db, deviceChannel, llmProxy, mcpHost, memory, oauth, provider, runRetentionSweep, scheduler, secrets, timeline, uploads } })
 }

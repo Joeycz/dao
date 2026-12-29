@@ -5,6 +5,7 @@ import { createAuthService } from './auth.ts'
 import { configuration } from './config.ts'
 import { openDatabase } from './db.ts'
 import { backupDataDir, restoreDataDir, runDiagnostics } from './ops.ts'
+import { runStorageRetention } from './retention.ts'
 
 process.umask(0o077)
 const config = configuration(process.env, process.argv)
@@ -24,6 +25,33 @@ if (command === 'doctor' || command === 'diagnostics') {
       console.log(`  数据统计: 任务 ${report.runtime.totalJobs} · 记忆 ${report.runtime.totalMemories} · 凭证 ${report.runtime.totalSecrets} · 定时 ${report.runtime.totalSchedules} · 活跃设备 ${report.runtime.activeSessions}`)
       process.exit(report.ok ? 0 : 1)
     }
+  } finally {
+    db.close()
+  }
+  process.exit(0)
+}
+
+if (command === 'prune') {
+  const forceVacuum = process.argv.includes('--vacuum')
+  const db = openDatabase(config.dataDir)
+  try {
+    const hasActiveJobs = () => Boolean(
+      db.prepare("SELECT 1 FROM jobs WHERE status IN ('running', 'queued', 'waiting_approval') LIMIT 1").get(),
+    )
+    const report = runStorageRetention({
+      db,
+      dataDir: config.dataDir,
+      policy: config.storageRetention,
+      hasActiveJobs,
+      forceVacuum,
+    })
+    console.log(
+      `存储清理完成：回收 ${(report.totalReclaimedBytes / (1024 * 1024)).toFixed(2)} MB `
+      + `（预览截图 ${report.deletedMediaArtifacts} 条、会话归档 ${report.deletedSessionArchives} 份、`
+      + `临时目录 ${report.deletedTmpEntries} 项、上传暂存 ${report.deletedStagedUploads} 项、`
+      + `记忆回收站 ${report.deletedMemoryTrash} 项、过期元数据 ${report.deletedExpiredMetaRows} 条`
+      + `${report.vacuumed ? '、已执行 VACUUM' : ''}）`,
+    )
   } finally {
     db.close()
   }
