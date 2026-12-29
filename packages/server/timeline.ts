@@ -87,6 +87,11 @@ interface UsageRow {
   model: string | null
   input_tokens: number
   output_tokens: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
+  reasoning_tokens?: number | null
+  request_count?: number
+  compaction_count?: number
   duration_ms: number
 }
 
@@ -99,6 +104,9 @@ interface AttemptRow {
   error_detail: string | null
   input_tokens: number
   output_tokens: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
+  reasoning_tokens?: number | null
   duration_ms: number
   created_at: number
 }
@@ -174,20 +182,25 @@ export function createTimeline(options: {
   const selectApprovalsByJob = db.prepare('SELECT * FROM approvals WHERE job_id = ? ORDER BY created_at ASC')
   const selectImageArtifactsByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, meta_json, created_at FROM artifacts WHERE job_id = ? AND mime_type LIKE 'image/%' AND kind != 'deliverable' ORDER BY created_at ASC")
   const selectDeliverablesByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, meta_json, created_at FROM artifacts WHERE job_id = ? AND kind = 'deliverable' ORDER BY created_at ASC")
-  const selectUsageByJob = db.prepare('SELECT provider_id, model, input_tokens, output_tokens, duration_ms FROM job_usage WHERE job_id = ?')
-  const selectAttemptsByJob = db.prepare('SELECT attempt, provider_id, model, status, error_category, error_detail, input_tokens, output_tokens, duration_ms, created_at FROM job_attempts WHERE job_id = ? ORDER BY attempt ASC')
+  const selectUsageByJob = db.prepare('SELECT provider_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, request_count, compaction_count, duration_ms FROM job_usage WHERE job_id = ?')
+  const selectAttemptsByJob = db.prepare('SELECT attempt, provider_id, model, status, error_category, error_detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, duration_ms, created_at FROM job_attempts WHERE job_id = ? ORDER BY attempt ASC')
   const insertAttempt = db.prepare(`
-    INSERT INTO job_attempts (job_id, attempt, provider_id, model, status, error_category, error_detail, input_tokens, output_tokens, duration_ms, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO job_attempts (job_id, attempt, provider_id, model, status, error_category, error_detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, duration_ms, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const upsertUsage = db.prepare(`
-    INSERT INTO job_usage (job_id, provider_id, model, input_tokens, output_tokens, duration_ms)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO job_usage (job_id, provider_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, request_count, compaction_count, duration_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(job_id) DO UPDATE SET
       provider_id = excluded.provider_id,
       model = excluded.model,
       input_tokens = excluded.input_tokens,
       output_tokens = excluded.output_tokens,
+      cache_read_tokens = excluded.cache_read_tokens,
+      cache_write_tokens = excluded.cache_write_tokens,
+      reasoning_tokens = excluded.reasoning_tokens,
+      request_count = excluded.request_count,
+      compaction_count = excluded.compaction_count,
       duration_ms = excluded.duration_ms
   `)
   const insertArtifact = db.prepare(`
@@ -319,6 +332,11 @@ export function createTimeline(options: {
           model: usageRow.model,
           inputTokens: usageRow.input_tokens,
           outputTokens: usageRow.output_tokens,
+          cacheReadTokens: usageRow.cache_read_tokens ?? 0,
+          cacheWriteTokens: usageRow.cache_write_tokens ?? 0,
+          reasoningTokens: usageRow.reasoning_tokens ?? null,
+          requestCount: usageRow.request_count ?? 0,
+          compactionCount: usageRow.compaction_count ?? 0,
           durationMs: usageRow.duration_ms,
         }
       : null
@@ -331,6 +349,9 @@ export function createTimeline(options: {
       errorDetail: a.error_detail,
       inputTokens: a.input_tokens,
       outputTokens: a.output_tokens,
+      cacheReadTokens: a.cache_read_tokens ?? 0,
+      cacheWriteTokens: a.cache_write_tokens ?? 0,
+      reasoningTokens: a.reasoning_tokens ?? null,
       durationMs: a.duration_ms,
       createdAt: a.created_at,
     }))
@@ -640,7 +661,19 @@ export function createTimeline(options: {
           },
           onUsage(usage) {
             job.usage = usage
-            upsertUsage.run(job.id, usage.providerId, usage.model, usage.inputTokens, usage.outputTokens, usage.durationMs)
+            upsertUsage.run(
+              job.id,
+              usage.providerId,
+              usage.model,
+              usage.inputTokens,
+              usage.outputTokens,
+              usage.cacheReadTokens ?? 0,
+              usage.cacheWriteTokens ?? 0,
+              usage.reasoningTokens ?? null,
+              usage.requestCount ?? 0,
+              usage.compactionCount ?? 0,
+              usage.durationMs,
+            )
             emit({ type: 'job.usage', data: { jobId: job.id, usage } })
           },
           onAttempt(attempt) {
@@ -654,6 +687,9 @@ export function createTimeline(options: {
               attempt.errorDetail,
               attempt.inputTokens,
               attempt.outputTokens,
+              attempt.cacheReadTokens ?? 0,
+              attempt.cacheWriteTokens ?? 0,
+              attempt.reasoningTokens ?? null,
               attempt.durationMs,
               attempt.createdAt,
             )

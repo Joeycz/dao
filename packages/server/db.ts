@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -483,6 +483,40 @@ function migrateToV11(db: DatabaseSync) {
   }
 }
 
+function migrateToV12(db: DatabaseSync) {
+  const usageCols = new Set(
+    (db.prepare('PRAGMA table_info(job_usage)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!usageCols.has('cache_read_tokens')) {
+    db.exec('ALTER TABLE job_usage ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;')
+  }
+  if (!usageCols.has('cache_write_tokens')) {
+    db.exec('ALTER TABLE job_usage ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;')
+  }
+  if (!usageCols.has('reasoning_tokens')) {
+    db.exec('ALTER TABLE job_usage ADD COLUMN reasoning_tokens INTEGER;')
+  }
+  if (!usageCols.has('request_count')) {
+    db.exec('ALTER TABLE job_usage ADD COLUMN request_count INTEGER NOT NULL DEFAULT 0;')
+  }
+  if (!usageCols.has('compaction_count')) {
+    db.exec('ALTER TABLE job_usage ADD COLUMN compaction_count INTEGER NOT NULL DEFAULT 0;')
+  }
+
+  const attemptCols = new Set(
+    (db.prepare('PRAGMA table_info(job_attempts)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!attemptCols.has('cache_read_tokens')) {
+    db.exec('ALTER TABLE job_attempts ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;')
+  }
+  if (!attemptCols.has('cache_write_tokens')) {
+    db.exec('ALTER TABLE job_attempts ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;')
+  }
+  if (!attemptCols.has('reasoning_tokens')) {
+    db.exec('ALTER TABLE job_attempts ADD COLUMN reasoning_tokens INTEGER;')
+  }
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -512,6 +546,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 9) migrateToV9(db)
       if (currentVersion < 10) migrateToV10(db)
       if (currentVersion < 11) migrateToV11(db)
+      if (currentVersion < 12) migrateToV12(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

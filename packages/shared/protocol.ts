@@ -202,6 +202,11 @@ export type JobUsage = {
   model: string | null
   inputTokens: number
   outputTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  reasoningTokens?: number | null
+  requestCount?: number
+  compactionCount?: number
   durationMs: number
 }
 
@@ -214,6 +219,9 @@ export type JobAttempt = {
   errorDetail: string | null
   inputTokens: number
   outputTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  reasoningTokens?: number | null
   durationMs: number
   createdAt: number
 }

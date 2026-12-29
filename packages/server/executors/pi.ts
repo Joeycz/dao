@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join, relative, resolve, sep } from 'node:path'
@@ -11,6 +11,7 @@ import {
   SessionManager,
   SettingsManager,
   type ResourceLoader,
+  type SessionEntry,
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
@@ -25,7 +26,7 @@ import { isSafeInlineImageMime } from '../uploads.ts'
 import { createMemoryTools } from './memory-tools.ts'
 import { assessShellCommand, classifyError, formatToolSummary, sleepAbortable } from './retry-policy.ts'
 import type { ExecutorAdapter, ExecutorHooks, ExecutorRunInput } from './types.ts'
-import { createWorkspaceTools, enforcePathGuard, WORKSPACE_CWD } from './workspace-tools.ts'
+import { createReadDedupCache, createWorkspaceTools, enforcePathGuard, WORKSPACE_CWD } from './workspace-tools.ts'
 
 export { assessShellCommand }
 
@@ -44,6 +45,160 @@ export function containsLeakedControlMarkup(text: string): boolean {
 
 export function stripLeakedControlMarkup(text: string): string {
   return text.replace(LEAKED_CONTROL_MARKUP_GLOBAL_RE, '').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+export interface IncrementalUsage {
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  reasoningTokens: number | null
+  requestCount: number
+  compactionCount: number
+}
+
+export function emptyIncrementalUsage(): IncrementalUsage {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: null,
+    requestCount: 0,
+    compactionCount: 0,
+  }
+}
+
+export function mergeIncrementalUsage(a: IncrementalUsage, b: IncrementalUsage): IncrementalUsage {
+  const reasoningTokens = a.reasoningTokens !== null || b.reasoningTokens !== null
+    ? (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0)
+    : null
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
+    cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+    reasoningTokens,
+    requestCount: a.requestCount + b.requestCount,
+    compactionCount: a.compactionCount + b.compactionCount,
+  }
+}
+
+/**
+ * Sum token usage directly from append-only SessionManager entries so in-run Pi SDK
+ * compaction (which shrinks `session.state.messages`) never drops prior turns' tokens.
+ */
+export function collectIncrementalSessionUsage(entries: readonly SessionEntry[]): IncrementalUsage {
+  const totals = emptyIncrementalUsage()
+  const addUsage = (u: {
+    input?: number
+    output?: number
+    cacheRead?: number
+    cacheWrite?: number
+    reasoning?: number
+  } | undefined, countAsRequest: boolean) => {
+    if (!u) return
+    totals.inputTokens += Number(u.input ?? 0)
+    totals.outputTokens += Number(u.output ?? 0)
+    totals.cacheReadTokens += Number(u.cacheRead ?? 0)
+    totals.cacheWriteTokens += Number(u.cacheWrite ?? 0)
+    if (typeof u.reasoning === 'number' && Number.isFinite(u.reasoning)) {
+      totals.reasoningTokens = (totals.reasoningTokens ?? 0) + u.reasoning
+    }
+    if (countAsRequest) totals.requestCount += 1
+  }
+
+  for (const entry of entries) {
+    if (entry.type === 'message' && entry.message.role === 'assistant' && 'usage' in entry.message) {
+      addUsage(entry.message.usage, true)
+    } else if (entry.type === 'compaction') {
+      totals.compactionCount += 1
+      addUsage(entry.usage, Boolean(entry.usage))
+    } else if (entry.type === 'usage') {
+      addUsage(entry.usage, false)
+    }
+  }
+  return totals
+}
+
+/**
+ * Enable `compat.allowEmptySignature` on non-Anthropic / non-Claude custom gateways (e.g. DeepSeek
+ * over Anthropic-compatible gateways) where upstream omits thinking signatures; keeps strict
+ * signature enforcement intact for official Anthropic and Claude models.
+ */
+export function shouldAllowEmptyThinkingSignature(baseUrl: string, model: string): boolean {
+  const cleanBase = baseUrl.trim()
+  if (/^https?:\/\/api\.anthropic\.com(?::\d+)?(?:\/|$)/i.test(cleanBase)) return false
+  if (/(?:^|[/:_-])claude(?:[/:_.-]|$)/i.test(model)) return false
+  return true
+}
+
+/**
+ * Place dynamic turn clock metadata at the end of the user turn envelope (after the static
+ * system prompt + tool definitions + conversation prefix) so cross-turn Prompt Caching stays intact.
+ */
+export function appendTurnRuntimeContext(promptText: string, startedAtMs: number, timeZone?: string): string {
+  const localClock = formatLocalClock(startedAtMs, timeZone)
+  const tzLine = timeZone ? `\n用户时区：${timeZone}` : ''
+  return `${promptText}\n\n[Dao 运行环境]\n本轮开始时间：${localClock}${tzLine}`
+}
+
+const CONVERGENCE_SKIP_TOOLS = new Set([
+  'browser_wait',
+  'browser_request_takeover',
+  'browser_request_secret_input',
+  'sub_run',
+])
+
+export function createConvergenceGuard() {
+  let toolRounds = 0
+  let lastSig = ''
+  let sameCallStreak = 0
+  let callsSinceLoopNudge = 99
+  let nudgedAt45 = false
+  let nudgedAt80 = false
+  let recentLowProgressCount = 0
+
+  return {
+    noteAssistantToolRound() {
+      toolRounds += 1
+    },
+    inspectToolResult(toolName: string, args: unknown, resultText: string): string | null {
+      if (CONVERGENCE_SKIP_TOOLS.has(toolName)) return null
+      callsSinceLoopNudge += 1
+      let argsSerialized = ''
+      try { argsSerialized = JSON.stringify(args ?? {}) } catch { argsSerialized = String(args) }
+      const argsHash = createHash('sha256').update(argsSerialized).digest('hex').slice(0, 16)
+      const resHash = createHash('sha256').update(resultText.slice(0, 4096)).digest('hex').slice(0, 16)
+      const sig = `${toolName}|${argsHash}|${resHash}`
+      if (sig === lastSig) {
+        sameCallStreak += 1
+        recentLowProgressCount += 1
+      } else {
+        lastSig = sig
+        sameCallStreak = 1
+        if (resultText.includes('无需重复读取')) {
+          recentLowProgressCount += 1
+        } else if (recentLowProgressCount > 0) {
+          recentLowProgressCount = Math.max(0, recentLowProgressCount - 1)
+        }
+      }
+
+      if (sameCallStreak >= 3 && callsSinceLoopNudge >= 6) {
+        callsSinceLoopNudge = 0
+        return '\n\n[系统提醒：最近连续 3 次相同调用未获得新增信息。请结合已有结果更换方法或直接推进下一步，避免无效重复查询。]'
+      }
+      if (toolRounds >= 80 && !nudgedAt80 && (sameCallStreak >= 2 || recentLowProgressCount >= 2)) {
+        nudgedAt80 = true
+        return '\n\n[系统提醒：本任务已执行较多步骤且近期进展较慢。请核对已完成事项与剩余核心目标，避免对已确认正常的细节反复微调，尽快完成必要验证并交付结果。]'
+      }
+      if (toolRounds >= 45 && !nudgedAt45 && (sameCallStreak >= 2 || recentLowProgressCount >= 2)) {
+        nudgedAt45 = true
+        return '\n\n[系统提醒：本任务已执行超过 45 轮，请核对已完成事项与剩余核心目标，避免重复验证已有结论。]'
+      }
+      return null
+    },
+  }
 }
 
 export interface PiExtraToolContext {
@@ -80,11 +235,13 @@ export interface PiAdapterConfig {
 }
 
 // No local Pi extensions, instructions, MCP configuration or prompt templates.
-function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false, hasBrowser = false, hasScheduler = false, localTimeLabel?: string): ResourceLoader {
+// Keep the system prompt 100% static across turns so Prompt Caching stays intact; per-turn
+// local clock & timezone are injected at the end of the user turn via appendTurnRuntimeContext().
+function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false, hasBrowser = false, hasScheduler = false): ResourceLoader {
   const runtime = createExtensionRuntime()
-  const timePrefix = localTimeLabel ? `当前本地时间：${localTimeLabel}。` : ''
+  const runtimeClockNote = '每条输入末尾的「[Dao 运行环境]」块包含本轮开始时的本地时间与用户时区，请据此理解「今天/明天/稍后」等相对时间，但不要在回复中复述该元数据块。'
   const browserGuide = hasBrowser
-    ? '你已接入云端远程浏览器（browser_open / snapshot / click / fill / upload / press / scroll / wait / tabs / extract / screenshot / browser_request_secret_input / browser_request_takeover），且浏览器与沙箱共享 /workspace 文件系统。浏览器默认在当前标签页内复用跳转：常规搜索、翻页、跨站连续调研请直接调用 browser_open（不要传 newTab: true），系统会自动复用现有标签页避免堆积冗余标签页；仅在确实需要同时并排保持两个页面对照操作时才传 newTab: true 并用 tabId 区分。浏览网页请先 browser_open 再 browser_snapshot 获取 @eN 元素引用操作；上传本地图片、视频或文档到网页请务必使用 browser_upload（传入 /workspace 下的路径，可省略 target 自动匹配页面隐藏的文件上传控件，支持一次最多 9 个文件），严禁用 browser_fill 填文件路径，上传后请等待并用 snapshot/screenshot 确认预览就绪再提交；严禁将本地图片或文件私自上传到第三方公共临时图床或网盘（如 tmpfiles、0x0.st、catbox 等）做预览或中转，如需查看自己生成的图片请直接调用 read 工具读取，如需交给用户预览下载请调用 deliver_file；浏览器中下载的文件会自动落盘到 /workspace/downloads/ 可直接读取或交付；遇到登录账号密码/短信验证码时严禁让用户在聊天框发密码，必须调用 browser_request_secret_input 弹出隐私盲填框（输入内容绝不进入上下文）；遇到扫码登录、滑块验证码或复杂人工校验时调用 browser_request_takeover 让用户直接接管远程浏览器。'
+    ? '你已接入云端远程浏览器（browser_open / snapshot / click / fill / upload / press / scroll / wait / tabs / extract / screenshot / browser_request_secret_input / browser_request_takeover），且浏览器与沙箱共享 /workspace 文件系统。浏览器默认在当前标签页内复用跳转：常规搜索、翻页、跨站连续调研请直接调用 browser_open（不要传 newTab: true），系统会自动复用现有标签页避免堆积冗余标签页；仅在确实需要同时并排保持两个页面对照操作时才传 newTab: true 并用 tabId 区分。打开页面后若需立即点击或填写，请在 browser_open 传 includeSnapshot: true 一次拿到 @eN 元素引用，减少多余往返；等待页面加载优先用带 text/urlContains 条件的 browser_wait 而非反复轮询；上传本地图片、视频或文档到网页请务必使用 browser_upload（传入 /workspace 下的路径，可省略 target 自动匹配页面隐藏的文件上传控件，支持一次最多 9 个文件），严禁用 browser_fill 填文件路径，上传后请用 browser_wait 和 browser_snapshot 确认页面上传状态就绪再提交（browser_screenshot 仅保存用户侧产物，不向你返回像素）；严禁将本地图片或文件私自上传到第三方公共临时图床或网盘（如 tmpfiles、0x0.st、catbox 等）做预览或中转，如需查看自己生成的图片请直接调用 read 工具读取，如需交给用户预览下载请调用 deliver_file；浏览器中下载的文件会自动落盘到 /workspace/downloads/ 可直接读取或交付；遇到登录账号密码/短信验证码时严禁让用户在聊天框发密码，必须调用 browser_request_secret_input 弹出隐私盲填框（输入内容绝不进入上下文）；遇到扫码登录、滑块验证码或复杂人工校验时调用 browser_request_takeover 让用户直接接管远程浏览器。'
     : ''
   const scheduleGuide = hasScheduler
     ? '你已接入定时任务工具（schedule_list / schedule_upsert / schedule_toggle / schedule_delete），当用户要求定时或预约执行某项任务时，可直接按用户本地时间创建周期或一次性定时任务并告知可在「定时任务」页面查看管理；除非用户主动询问或指定其他时区，无需刻意强调时区概念。'
@@ -98,12 +255,12 @@ function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false
     + '④ 底层技术名词（如 DOM、CDP、input[type=file]、@e1、Tab ID、Cron 表达式、容器、沙箱、SQLite、JSON）。'
     + '用自然人话代替，例如「已记住你的配图风格偏好，后续会自动沿用」「已整理好内容并生成配图」「已为你设好每天晚上 8 点的定时任务」。'
   const systemPrompt = isSubRun
-    ? `${timePrefix}你是 Dao 派生的子任务研究代理（独立临时上下文）。请高效检索、分析并返回结构化精简结论（不超过 800 字），避免冗余过程输出。`
-    : `${timePrefix}你是 Dao，用户的私人自主助理。默认中文回复。${
+    ? `${runtimeClockNote}你是 Dao 派生的子任务研究代理（独立临时上下文）。请高效检索、分析并返回结构化精简结论（不超过 800 字），避免冗余过程输出。`
+    : `${runtimeClockNote}你是 Dao，用户的私人自主助理。默认中文回复。${
       mode === 'autonomous'
         ? '你在工作区 /workspace 与隔离开发沙箱内拥有充分自主执行权限，可直接使用 ls、find、grep、read、write、edit、deliver_file、bash（可自由安装用户态依赖、编译、测试、运行脚本）、memory_*、web_search/web_fetch 与 sub_run 完成任务；仅涉及不可逆高危/资金/越权操作时才需用户审批。生成正式报告、图片或文档后请调用 deliver_file 交付给用户直接预览下载。'
         : '你可以在工作区 /workspace 内自由使用 ls、find、grep、read、memory_* 与 sub_run；文件修改和 bash 命令需经用户审批后执行。生成正式文档后可调用 deliver_file 交付。'
-    }${browserGuide}${scheduleGuide}${consumerStyleGuide}执行多步骤工具调用期间保持简洁，无需逐句播报中间过程；所有步骤完成后直接给出结构清晰、排版整洁的中文最终结论。遇到值得跨轮次记住的用户偏好、常用事实或关键约定时，主动使用 memory_save 记住。尊重用户的拒绝决定，如实报告执行结果。`
+    }${browserGuide}${scheduleGuide}${consumerStyleGuide}相互独立的只读文件读取或检索可在同一轮合并发起多个工具调用以减少往返；执行多步骤工具调用期间保持简洁，无需逐句播报中间过程；所有步骤完成后直接给出结构清晰、排版整洁的中文最终结论。遇到值得跨轮次记住的用户偏好、常用事实或关键约定时，主动使用 memory_save 记住。尊重用户的拒绝决定，如实报告执行结果。`
   return {
     getExtensions: () => ({ runtime, extensions: [], errors: [] }),
     getSkills: () => ({ skills: [], diagnostics: [] }),
@@ -133,6 +290,7 @@ async function configureApiKeyModel(
     const provider = 'dao-anthropic'
     // Anthropic SDK always appends /v1/messages to baseUrl; strip trailing /v1 so both http://host and http://host/v1 work cleanly.
     const cleanBase = baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '')
+    const allowEmptySignature = shouldAllowEmptyThinkingSignature(cleanBase, model)
     runtime.registerProvider(provider, {
       baseUrl: cleanBase,
       api: 'anthropic-messages',
@@ -140,6 +298,7 @@ async function configureApiKeyModel(
         id: model, name: model, input: ['text', 'image'], reasoning: true,
         contextWindow: 200000, maxTokens: 16384,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        ...(allowEmptySignature ? { compat: { allowEmptySignature: true } } : {}),
       }],
     })
     await runtime.setRuntimeApiKey(provider, apiKey)
@@ -176,14 +335,15 @@ async function preparePromptWithAttachments(
   attachments: JobAttachment[] | undefined,
   workspaceRoot: string,
   modelSupportsImage: boolean,
-): Promise<{ text: string; images: ImageContent[] }> {
+): Promise<{ text: string; images: ImageContent[]; inlineImageHashes: Array<{ workspacePath: string; sha256: string }> }> {
   const baseText = rawPrompt.trim()
   if (!attachments || attachments.length === 0) {
-    return { text: baseText, images: [] }
+    return { text: baseText, images: [], inlineImageHashes: [] }
   }
   const uploadsRoot = resolve(workspaceRoot, 'uploads')
   const lines: string[] = []
   const images: ImageContent[] = []
+  const inlineImageHashes: Array<{ workspacePath: string; sha256: string }> = []
   const MAX_INLINE_IMAGES = 4
   // 3.5 MB raw (~4.66 MB base64) keeps inline images safely under Anthropic's 5 MB base64 cap without requiring Photon WASM.
   const MAX_INLINE_IMAGE_BYTES = Math.floor(3.5 * 1024 * 1024)
@@ -212,6 +372,10 @@ async function preparePromptWithAttachments(
               data: buf.toString('base64'),
               mimeType: att.mimeType.split(';')[0]!.trim(),
             })
+            inlineImageHashes.push({
+              workspacePath: att.workspacePath,
+              sha256: createHash('sha256').update(buf).digest('hex'),
+            })
           }
         } catch { /* fall back to workspace file path only */ }
       }
@@ -220,12 +384,14 @@ async function preparePromptWithAttachments(
 
   const header = baseText || '用户发送了以下附件，请查看内容并根据需要回复或处理。'
   const text = `${header}\n\n[用户随消息上传的附件（已保存到工作区，可直接读取、分析或上传）]\n${lines.join('\n')}`
-  return { text, images }
+  return { text, images, inlineImageHashes }
 }
 
 export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
   const retryDelays = config.retryDelaysMs ?? [2000, 5000, 10000]
-  const compactThreshold = config.compactThresholdBytes ?? 180 * 1024
+  const legacyCompactThreshold = typeof config.compactThresholdBytes === 'number' && config.compactThresholdBytes > 0
+    ? config.compactThresholdBytes
+    : undefined
   const logError = config.logError ?? (entry => {
     process.stderr.write(`[dao:pi] ${JSON.stringify(entry)}\n`)
   })
@@ -348,8 +514,10 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     mode: ExecutionMode
     parentCandidate: ResolvedProvider
     timeZone?: string
+    turnStartedAt: number
     hooks: ExecutorHooks
     onSideEffect: () => void
+    onSubUsage?: (usage: IncrementalUsage) => void
   }): ToolDefinition {
     return defineTool({
       name: 'sub_run',
@@ -373,6 +541,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         let outputText = ''
         try {
           const activeTz = options.timeZone ?? config.getTimeZone?.() ?? undefined
+          const subReadDedup = createReadDedupCache()
           const subTools: ToolDefinition[] = [
             ...createWorkspaceTools({
               root: options.workspaceRoot,
@@ -381,6 +550,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               mode: options.mode,
               sandboxSocket: config.sandboxSocket,
               tz: activeTz,
+              readDedup: subReadDedup,
               hooks: options.hooks,
               orgPolicy: config.orgPolicy,
               getSecrets: () => collectSecrets([candidate.apiKey, candidate.oauthCredential?.access, candidate.oauthCredential?.refresh]),
@@ -397,7 +567,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
             model: subModel,
             sessionManager: SessionManager.inMemory(WORKSPACE_CWD),
             settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false }, images: { autoResize: false } }),
-            resourceLoader: resources([], options.mode, true, false, false, formatLocalClock(Date.now(), activeTz)),
+            resourceLoader: resources([], options.mode, true, false, false),
             customTools: subTools,
             tools: subToolNames,
           })
@@ -411,18 +581,22 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           }
           const abort = () => { void session.abort() }
           options.hooks.signal.addEventListener('abort', abort, { once: true })
+          const subBeforeEntryCount = session.sessionManager.getEntryCount()
           try {
             session.subscribe(event => {
               options.hooks.onActivity()
-              if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
+              if (event.type === 'compaction_end') {
+                subReadDedup.clear()
+              } else if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
                 outputText += event.assistantMessageEvent.delta
               }
             })
             const fullPrompt = params.context
               ? `任务：${params.task}\n\n补充上下文：${params.context}`
               : params.task
-            await session.prompt(fullPrompt, { expandPromptTemplates: false })
+            await session.prompt(appendTurnRuntimeContext(fullPrompt, options.turnStartedAt, activeTz), { expandPromptTemplates: false })
           } finally {
+            options.onSubUsage?.(collectIncrementalSessionUsage(session.sessionManager.getEntries().slice(subBeforeEntryCount)))
             options.hooks.signal.removeEventListener('abort', abort)
             session.dispose()
           }
@@ -452,7 +626,8 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     onSideEffect: () => void,
     onTextEmitted: () => void,
     turnStartedAt: number,
-  ): Promise<{ inputTokens: number; outputTokens: number }> {
+    outAttemptUsage: { value: IncrementalUsage },
+  ): Promise<IncrementalUsage> {
     const { signal } = hooks
     signal.throwIfAborted()
     const mode = resolveMode()
@@ -482,8 +657,10 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         logError({ event: 'private_session_isolated', jobId: input.jobId, toProvider: candidate.id, toModel: candidate.model })
       }
 
-      // Pre-compaction flush (only needed for user turns touching main.jsonl; scheduled jobs use isolated in-memory sessions).
-      if (!isScheduled && config.memory && existsSync(main)) {
+      // Legacy physical-byte pre-compaction flush: ONLY runs when explicitly configured via
+      // DAO_COMPACT_THRESHOLD_BYTES / config.compactThresholdBytes. Default deployments rely on
+      // Pi SDK's token-based autoCompaction so a single image or heavy turn never wipes main.jsonl.
+      if (!isScheduled && legacyCompactThreshold && config.memory && existsSync(main)) {
         const restrictToPrivate = candidate.locality === 'private' || sessionLocality === 'private'
         const rawFastTarget = resolveCandidates('fast', undefined, { restrictToPrivate })[0]
           ?? (restrictToPrivate && candidate.locality !== 'private' ? undefined : candidate)
@@ -493,7 +670,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           ? await config.llmProxy.issueLease({ baseUrl: fastTarget.baseUrl, apiKey: fastTarget.apiKey, api: fastTarget.api })
           : null
         try {
-          const compacted = await config.memory.compactSessionIfNeeded(main, compactThreshold, {
+          const compacted = await config.memory.compactSessionIfNeeded(main, legacyCompactThreshold, {
             llmTarget: fastTarget
               ? {
                   baseUrl: compactLease ? compactLease.baseUrl : fastTarget.baseUrl,
@@ -524,7 +701,10 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     try {
       const getSecrets = () => collectSecrets([candidate.apiKey, candidate.oauthCredential?.access, candidate.oauthCredential?.refresh])
       const activeTz = input.timeZone ?? config.getTimeZone?.() ?? undefined
-      const customTools: ToolDefinition[] = [
+      const readDedup = createReadDedupCache()
+      const convergenceGuard = createConvergenceGuard()
+      let subRunUsage = emptyIncrementalUsage()
+      const rawTools: ToolDefinition[] = [
         ...createWorkspaceTools({
           root: workspaceRoot,
           dataDir: config.dataDir,
@@ -533,13 +713,25 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           sandboxSocket: config.sandboxSocket,
           tz: activeTz,
           bashHeartbeatMs: config.silenceTimeoutMs ? Math.max(25, Math.min(15_000, Math.floor(config.silenceTimeoutMs / 3))) : 15_000,
+          readDedup,
           hooks,
           orgPolicy: config.orgPolicy,
           getSecrets,
           onSideEffect,
         }),
         ...(config.memory ? createMemoryTools(config.memory, hooks, false, onSideEffect) : []),
-        createSubRunTool({ workspaceRoot, sessionsDir: dir, jobId: input.jobId, mode, parentCandidate: candidate, timeZone: activeTz, hooks, onSideEffect }),
+        createSubRunTool({
+          workspaceRoot,
+          sessionsDir: dir,
+          jobId: input.jobId,
+          mode,
+          parentCandidate: candidate,
+          timeZone: activeTz,
+          turnStartedAt,
+          hooks,
+          onSideEffect,
+          onSubUsage: u => { subRunUsage = mergeIncrementalUsage(subRunUsage, u) },
+        }),
       ]
       if (config.extraTools) {
         const extras = await config.extraTools({
@@ -550,8 +742,35 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           onSideEffect,
           getSecrets,
         })
-        customTools.push(...extras)
+        rawTools.push(...extras)
       }
+      // Attach progress-aware soft convergence hints ONLY onto newly produced tool results
+      // (never mutating historical messages or breaking the prefix cache).
+      const customTools: ToolDefinition[] = rawTools.map(tool => ({
+        ...tool,
+        async execute(toolCallId, params, execSignal, onUpdate, extCtx) {
+          const res = await tool.execute(toolCallId, params, execSignal, onUpdate, extCtx)
+          if (res && Array.isArray(res.content)) {
+            const textSummary = res.content
+              .filter(p => p.type === 'text' && typeof p.text === 'string')
+              .map(p => (p as { type: 'text'; text: string }).text)
+              .join('\n')
+            const nudge = convergenceGuard.inspectToolResult(tool.name, params, textSummary)
+            if (nudge) {
+              const nextContent = res.content.slice()
+              const lastTextIdx = nextContent.findLastIndex(p => p.type === 'text')
+              if (lastTextIdx >= 0) {
+                const existing = nextContent[lastTextIdx] as { type: 'text'; text: string }
+                nextContent[lastTextIdx] = { ...existing, text: `${existing.text}${nudge}` }
+              } else {
+                nextContent.push({ type: 'text', text: nudge.trimStart() })
+              }
+              return { ...res, content: nextContent }
+            }
+          }
+          return res
+        },
+      }))
       const tools = customTools.map(tool => tool.name)
       const hasBrowser = tools.includes('browser_open')
       const hasScheduler = tools.includes('schedule_upsert')
@@ -566,7 +785,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           ? SessionManager.inMemory(WORKSPACE_CWD)
           : SessionManager.open(pending, dir, WORKSPACE_CWD),
         settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false }, images: { autoResize: false } }),
-        resourceLoader: resources(appendPrompt, mode, false, hasBrowser, hasScheduler, formatLocalClock(Date.now(), activeTz)),
+        resourceLoader: resources(appendPrompt, mode, false, hasBrowser, hasScheduler),
         customTools,
         tools,
       })
@@ -593,7 +812,8 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         await session.steer(note)
       })
       const toolSummaries = new Map<string, string>()
-      const beforeMsgCount = session.state.messages.length
+      const beforeEntryCount = session.sessionManager.getEntryCount()
+      const pendingNativeCompactions: Array<{ summary: string; tokensBefore?: number; estimatedTokensAfter?: number }> = []
       const STREAM_LOOKAHEAD_CHARS = 80
       const STREAM_LOOKAHEAD_STRUCT_MIN_CHARS = 24
       const STREAM_STRUCT_MARKER_RE = /\n\s*\n|\n\s*(?:[-*+]|\d+\.|#{1,6}\s|\||```)/
@@ -715,10 +935,21 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               const stopReason = 'stopReason' in event.message ? event.message.stopReason : undefined
               if (stopReason === 'toolUse' || hasToolCallInMsg) {
                 hasToolCallInMsg = true
+                convergenceGuard.noteAssistantToolRound()
                 demoteToThinking()
               } else if (stopReason === 'stop' || stopReason === 'length') {
                 commitLiveOutput()
               }
+            }
+          } else if (event.type === 'compaction_end') {
+            // Invalidate per-job read dedup because older read results may have been compacted away.
+            readDedup.clear()
+            if (!isScheduled && !event.aborted && event.result?.summary) {
+              pendingNativeCompactions.push({
+                summary: event.result.summary,
+                tokensBefore: event.result.tokensBefore,
+                estimatedTokensAfter: event.result.estimatedTokensAfter,
+              })
             }
           } else if (event.type === 'tool_execution_start' && !signal.aborted) {
             hasToolCallInMsg = true
@@ -749,7 +980,11 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           workspaceRoot,
           Array.isArray(selectedModel.input) && selectedModel.input.includes('image'),
         )
-        await session.prompt(preparedPrompt.text, {
+        for (const inlineImg of preparedPrompt.inlineImageHashes) {
+          readDedup.seedInlineFile(inlineImg.workspacePath, inlineImg.sha256, true)
+        }
+        const promptForModel = appendTurnRuntimeContext(preparedPrompt.text, turnStartedAt, activeTz)
+        await session.prompt(promptForModel, {
           expandPromptTemplates: false,
           ...(preparedPrompt.images.length > 0 ? { images: preparedPrompt.images } : {}),
         })
@@ -781,15 +1016,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           signal.throwIfAborted()
         }
 
-        const newMessages = session.state.messages.slice(beforeMsgCount)
-        let inputTokens = 0
-        let outputTokens = 0
-        for (const msg of newMessages) {
-          if (msg.role === 'assistant' && 'usage' in msg && msg.usage) {
-            inputTokens += Number(msg.usage.input ?? 0)
-            outputTokens += Number(msg.usage.output ?? 0)
-          }
-        }
+        const sessionUsage = collectIncrementalSessionUsage(session.sessionManager.getEntries().slice(beforeEntryCount))
+        const totalUsage = mergeIncrementalUsage(sessionUsage, subRunUsage)
+        outAttemptUsage.value = totalUsage
         const last = session.state.messages.findLast(message => message.role === 'assistant')
         if (last?.stopReason !== 'stop') throw new Error(last?.errorMessage || '模型未正常结束回复')
 
@@ -825,8 +1054,13 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         hooks.onUsage?.({
           providerId: candidate.id,
           model: candidate.model,
-          inputTokens,
-          outputTokens,
+          inputTokens: totalUsage.inputTokens,
+          outputTokens: totalUsage.outputTokens,
+          cacheReadTokens: totalUsage.cacheReadTokens,
+          cacheWriteTokens: totalUsage.cacheWriteTokens,
+          reasoningTokens: totalUsage.reasoningTokens,
+          requestCount: totalUsage.requestCount,
+          compactionCount: totalUsage.compactionCount,
           durationMs: Math.max(0, Date.now() - turnStartedAt),
         })
 
@@ -850,12 +1084,14 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               api: selectedModel.api,
               provider: selectedModel.provider,
               model: selectedModel.id,
+              // Keep synthetic summary usage strictly zero so Pi SDK skips it and estimates real
+              // context size instead of mistaking cumulative job totals for a saturated context window.
               usage: {
-                input: inputTokens,
-                output: outputTokens,
+                input: 0,
+                output: 0,
                 cacheRead: 0,
                 cacheWrite: 0,
-                totalTokens: inputTokens + outputTokens,
+                totalTokens: 0,
                 cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
               },
               stopReason: 'stop',
@@ -873,6 +1109,16 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           } else if (mainSessionRevision === startRevision && existsSync(pending)) {
             renameSync(pending, main)
             mainSessionRevision++
+            if (config.memory && pendingNativeCompactions.length > 0) {
+              for (const c of pendingNativeCompactions) {
+                const record = config.memory.recordNativeCompaction({
+                  summary: c.summary,
+                  tokensBefore: c.tokensBefore,
+                  estimatedTokensAfter: c.estimatedTokensAfter,
+                })
+                if (record) hooks.onCompaction?.(record)
+              }
+            }
           } else {
             const cleanPrompt = scrubSecrets(preparedPrompt.text, secretsToScrub).slice(0, 6000)
             const cleanOut = scrubSecrets(finalVisibleText, secretsToScrub).slice(0, 8000)
@@ -886,8 +1132,11 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
             config.memory?.clearPendingCheckpoints()
           }
         })
-        return { inputTokens, outputTokens }
+        return totalUsage
       } finally {
+        // Always capture partial usage even if the turn threw or aborted mid-run.
+        const partialSessionUsage = collectIncrementalSessionUsage(session.sessionManager.getEntries().slice(beforeEntryCount))
+        outAttemptUsage.value = mergeIncrementalUsage(partialSessionUsage, subRunUsage)
         hooks.onSteerReady?.(null)
         signal.removeEventListener('abort', abort)
         session.dispose()
@@ -919,6 +1168,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           totalAttempt++
           const attemptStart = Date.now()
           let emittedTextInAttempt = false
+          const attemptUsageHolder = { value: emptyIncrementalUsage() }
           try {
             const tokens = await runAttempt(
               candidate,
@@ -927,6 +1177,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               () => { hadSideEffect = true },
               () => { emittedTextInAttempt = true },
               startedAt,
+              attemptUsageHolder,
             )
             hooks.onAttempt?.({
               attempt: totalAttempt,
@@ -937,11 +1188,29 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               errorDetail: null,
               inputTokens: tokens.inputTokens,
               outputTokens: tokens.outputTokens,
+              cacheReadTokens: tokens.cacheReadTokens,
+              cacheWriteTokens: tokens.cacheWriteTokens,
+              reasoningTokens: tokens.reasoningTokens,
               durationMs: Math.max(0, Date.now() - attemptStart),
               createdAt: Date.now(),
             })
             return
           } catch (err) {
+            const partial = attemptUsageHolder.value
+            if (partial.inputTokens > 0 || partial.outputTokens > 0 || partial.cacheReadTokens > 0 || partial.cacheWriteTokens > 0) {
+              hooks.onUsage?.({
+                providerId: candidate.id,
+                model: candidate.model,
+                inputTokens: partial.inputTokens,
+                outputTokens: partial.outputTokens,
+                cacheReadTokens: partial.cacheReadTokens,
+                cacheWriteTokens: partial.cacheWriteTokens,
+                reasoningTokens: partial.reasoningTokens,
+                requestCount: partial.requestCount,
+                compactionCount: partial.compactionCount,
+                durationMs: Math.max(0, Date.now() - startedAt),
+              })
+            }
             hooks.signal.throwIfAborted()
             const classified = classifyError(err)
             lastErrorMessage = classified.userMessage
@@ -953,8 +1222,11 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               status: 'failed',
               errorCategory: classified.category,
               errorDetail: safeDetail,
-              inputTokens: 0,
-              outputTokens: 0,
+              inputTokens: partial.inputTokens,
+              outputTokens: partial.outputTokens,
+              cacheReadTokens: partial.cacheReadTokens,
+              cacheWriteTokens: partial.cacheWriteTokens,
+              reasoningTokens: partial.reasoningTokens,
               durationMs: Math.max(0, Date.now() - attemptStart),
               createdAt: Date.now(),
             })

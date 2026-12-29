@@ -34,7 +34,7 @@ export function createWebTools(options: {
         method: Type.Optional(Type.Union([Type.Literal('GET'), Type.Literal('POST')])),
         headers: Type.Optional(Type.Record(Type.String(), Type.String())),
         body: Type.Optional(Type.String()),
-        maxChars: Type.Optional(Type.Number({ description: 'Maximum output characters (default 8000)' })),
+        maxChars: Type.Optional(Type.Number({ description: 'Maximum output characters (default 5000, max 20000)' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
@@ -74,14 +74,19 @@ export function createWebTools(options: {
         const contentType = res.headers.get('content-type') || ''
         const rawText = await res.text()
         const cleaned = /text\/html/i.test(contentType) ? stripHtml(rawText) : rawText
-        const maxChars = Math.max(500, Math.min(20_000, params.maxChars ?? 8000))
-        const safeText = scrubSecrets(cleaned, [
+        const maxChars = Math.max(500, Math.min(20_000, params.maxChars ?? 5000))
+        const fullSafeText = scrubSecrets(cleaned, [
           ...ctx.getSecrets(),
           ...options.secrets.allSecretValues(),
-        ]).slice(0, maxChars)
+        ])
+        const truncated = fullSafeText.length > maxChars
+        const safeText = truncated ? fullSafeText.slice(0, maxChars) : fullSafeText
+        const note = truncated
+          ? `\n\n[内容已截断：显示 ${maxChars} / 共 ${fullSafeText.length} 字符；如需更多可传入更大 maxChars（最高 20000）]`
+          : ''
 
         return {
-          content: [{ type: 'text', text: `HTTP ${res.status} (${contentType || 'unknown'})\n\n${safeText}` }],
+          content: [{ type: 'text', text: `HTTP ${res.status} (${contentType || 'unknown'})\n\n${safeText}${note}` }],
           details: undefined,
         }
       },

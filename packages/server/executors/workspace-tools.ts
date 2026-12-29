@@ -1,4 +1,5 @@
-import { constants, lstatSync, mkdirSync, readdirSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { constants, lstatSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { open, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import {
@@ -23,6 +24,151 @@ import { buildContentSummary, computeActionHash, type ExecutorHooks } from './ty
 // Pi sees a logical cwd. File operations map it strictly onto <dataDir>/workspace.
 export const WORKSPACE_CWD = resolve('/workspace')
 export const FILE_TOOLS = new Set(['read', 'ls', 'find', 'grep', 'edit', 'write', 'deliver_file'])
+
+export const DEFAULT_BASH_MAX_BYTES = 8 * 1024
+export const DEFAULT_BASH_MAX_LINES = 200
+export const DEFAULT_READ_TEXT_MAX_LINES = 500
+export const DEFAULT_READ_TEXT_MAX_BYTES = 16 * 1024
+const MAX_BASH_CAPTURE_BYTES = 2 * 1024 * 1024
+
+export interface ReadDedupEntry {
+  sha256: string
+  isImage: boolean
+}
+
+export interface ReadDedupCache {
+  entries: Map<string, ReadDedupEntry>
+  seedInlineFile(relOrWorkspacePath: string, sha256: string, isImage: boolean): void
+  invalidateFile(relPosix: string): void
+  clear(): void
+}
+
+export function createReadDedupCache(): ReadDedupCache {
+  const entries = new Map<string, ReadDedupEntry>()
+  const normalizeKeyPath = (raw: string) => {
+    const trimmed = raw.trim()
+    const stripped = trimmed === '/workspace'
+      ? ''
+      : trimmed.startsWith('/workspace/')
+        ? trimmed.slice('/workspace/'.length)
+        : trimmed.replace(/^\.\//, '')
+    return stripped.replace(/\\/g, '/')
+  }
+  return {
+    entries,
+    seedInlineFile(rawPath: string, sha256: string, isImage: boolean) {
+      const rel = normalizeKeyPath(rawPath)
+      if (!rel || !sha256) return
+      entries.set(isImage ? `${rel}|img` : `${rel}|1|default`, { sha256, isImage })
+    },
+    invalidateFile(relPosix: string) {
+      const prefix = `${relPosix}|`
+      for (const k of Array.from(entries.keys())) {
+        if (k.startsWith(prefix)) entries.delete(k)
+      }
+    },
+    clear() {
+      entries.clear()
+    },
+  }
+}
+
+function sliceUtf8Head(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) lo = mid
+    else hi = mid - 1
+  }
+  return text.slice(0, lo)
+}
+
+function sliceUtf8Tail(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (Buffer.byteLength(text.slice(mid), 'utf8') <= maxBytes) hi = mid
+    else lo = mid + 1
+  }
+  return text.slice(lo)
+}
+
+/**
+ * Keep both opening context/first errors (head) and final results/exit details (tail) when
+ * shell output exceeds the default budget, avoiding 50 KiB log dumps from inflating subsequent turns.
+ */
+export function compactBashOutput(
+  rawOutput: string,
+  options: { maxBytes?: number; maxLines?: number; fullLogHintPath?: string } = {},
+): { text: string; truncated: boolean } {
+  const maxBytes = options.maxBytes ?? DEFAULT_BASH_MAX_BYTES
+  const maxLines = options.maxLines ?? DEFAULT_BASH_MAX_LINES
+  const totalBytes = Buffer.byteLength(rawOutput, 'utf8')
+  const lines = rawOutput.split('\n')
+  if (totalBytes <= maxBytes && lines.length <= maxLines) {
+    return { text: rawOutput, truncated: false }
+  }
+
+  const headMaxLines = Math.max(15, Math.floor(maxLines * 0.3))
+  const tailMaxLines = Math.max(25, maxLines - headMaxLines)
+  const headMaxBytes = Math.max(1024, Math.floor(maxBytes * 0.32))
+  const tailMaxBytes = Math.max(1536, maxBytes - headMaxBytes)
+
+  let headText = lines.slice(0, headMaxLines).join('\n')
+  if (Buffer.byteLength(headText, 'utf8') > headMaxBytes) {
+    headText = sliceUtf8Head(headText, headMaxBytes)
+  }
+  let tailText = lines.slice(-tailMaxLines).join('\n')
+  if (Buffer.byteLength(tailText, 'utf8') > tailMaxBytes) {
+    tailText = sliceUtf8Tail(tailText, tailMaxBytes)
+  }
+
+  const keptBytes = Buffer.byteLength(headText, 'utf8') + Buffer.byteLength(tailText, 'utf8')
+  const omittedBytes = Math.max(0, totalBytes - keptBytes)
+  const headLineCount = headText ? headText.split('\n').length : 0
+  const tailLineCount = tailText ? tailText.split('\n').length : 0
+  const omittedLines = Math.max(0, lines.length - headLineCount - tailLineCount)
+  const totalKb = (totalBytes / 1024).toFixed(1)
+  const omittedKb = (omittedBytes / 1024).toFixed(1)
+  const logHint = options.fullLogHintPath
+    ? `；完整输出已保存至 ${options.fullLogHintPath}，可用 sed/tail/grep 查看所需片段，无需重新执行命令`
+    : ''
+  const marker = `\n\n... [输出已截断：省略中间 ${omittedLines} 行 / 约 ${omittedKb} KB，总计 ${lines.length} 行 / ${totalKb} KB${logHint}] ...\n\n`
+  return {
+    text: `${headText}${marker}${tailText}`,
+    truncated: true,
+  }
+}
+
+function saveTruncatedBashLog(workspaceRoot: string, jobId: string, fullText: string): string | undefined {
+  try {
+    const tmpDir = join(workspaceRoot, '.dao-tmp')
+    mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
+    const safeJob = jobId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'job'
+    const filename = `cmd-${safeJob}-${randomUUID().slice(0, 8)}.log`
+    const fullPath = join(tmpDir, filename)
+    writeFileSync(fullPath, fullText, { mode: 0o600 })
+    // Best-effort prune old command logs (keep newest 40) so .dao-tmp stays bounded.
+    const existing = readdirSync(tmpDir)
+      .filter(f => f.startsWith('cmd-') && f.endsWith('.log'))
+      .map(f => {
+        const p = join(tmpDir, f)
+        try { return { p, mtime: statSync(p).mtimeMs } } catch { return null }
+      })
+      .filter((x): x is { p: string; mtime: number } => Boolean(x))
+      .sort((a, b) => b.mtime - a.mtime)
+    for (const stale of existing.slice(40)) {
+      try { rmSync(stale.p, { force: true }) } catch { /* ignore */ }
+    }
+    return `.dao-tmp/${filename}`
+  } catch {
+    return undefined
+  }
+}
 
 function globToRegExp(glob: string): RegExp {
   const escaped = glob
@@ -111,13 +257,14 @@ export function createWorkspaceTools(options: {
   sandboxSocket?: string
   tz?: string
   bashHeartbeatMs?: number
+  readDedup?: ReadDedupCache
   hooks: ExecutorHooks
   orgPolicy?: OrgPolicy
   getSecrets: () => string[]
   onSideEffect: () => void
   readOnly?: boolean
 }): ToolDefinition[] {
-  const { root, dataDir, jobId, mode, sandboxSocket, tz, bashHeartbeatMs, hooks, orgPolicy, getSecrets, onSideEffect, readOnly } = options
+  const { root, dataDir, jobId, mode, sandboxSocket, tz, bashHeartbeatMs, readDedup, hooks, orgPolicy, getSecrets, onSideEffect, readOnly } = options
   const maxFileBytes = orgPolicy?.maxFileBytes ?? 2 * 1024 * 1024
   const blockedPrefixes = (orgPolicy?.blockedPathPrefixes ?? []).map(p => p.replace(/^\/+|\/+$/g, ''))
   const deniedKinds = new Set(orgPolicy?.denyActionKinds ?? [])
@@ -232,6 +379,7 @@ export function createWorkspaceTools(options: {
       flag: constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
       mode: 0o600,
     })
+    readDedup?.invalidateFile(name)
     onSideEffect()
     hooks.onCheckpoint(`${new Date().toISOString()} 已${tool === 'write' ? '写入' : '编辑'} ${name} (${byteSize} B)`)
   }
@@ -377,18 +525,42 @@ export function createWorkspaceTools(options: {
         }
       }, heartbeatIntervalMs)
       heartbeat.unref?.()
+      const chunks: Buffer[] = []
+      let capturedBytes = 0
+      let captureOverflow = false
       try {
         const res = await baseBashOps.exec(command, logicalCwd, {
           ...execOpts,
           onData(chunk) {
             hooks.onActivity()
-            execOpts.onData(chunk)
+            if (capturedBytes < MAX_BASH_CAPTURE_BYTES) {
+              const remaining = MAX_BASH_CAPTURE_BYTES - capturedBytes
+              if (chunk.length <= remaining) {
+                chunks.push(chunk)
+                capturedBytes += chunk.length
+              } else {
+                chunks.push(chunk.subarray(0, remaining))
+                capturedBytes += remaining
+                captureOverflow = true
+              }
+            } else {
+              captureOverflow = true
+            }
           },
         })
         hooks.onActivity()
         return res
       } finally {
         clearInterval(heartbeat)
+        if (chunks.length > 0) {
+          const rawCombined = Buffer.concat(chunks).toString('utf8')
+            + (captureOverflow ? '\n[dao: 命令原始输出超过 2 MB 捕获上限，后续字节已丢弃]\n' : '')
+          const overLimit = Buffer.byteLength(rawCombined, 'utf8') > DEFAULT_BASH_MAX_BYTES
+            || rawCombined.split('\n').length > DEFAULT_BASH_MAX_LINES
+          const fullLogHintPath = overLimit ? saveTruncatedBashLog(root, jobId, rawCombined) : undefined
+          const compacted = compactBashOutput(rawCombined, { fullLogHintPath })
+          execOpts.onData(Buffer.from(compacted.text, 'utf8'))
+        }
       }
     },
   }
@@ -443,8 +615,77 @@ export function createWorkspaceTools(options: {
     },
   })
 
+  const baseReadTool = defineTool(createReadToolDefinition(WORKSPACE_CWD, { operations: read, autoResizeImages: false }))
+  const smartReadTool: ToolDefinition = {
+    ...baseReadTool,
+    async execute(toolCallId, rawParams, signal, onUpdate, extCtx) {
+      const params = (rawParams ?? {}) as { path?: string; offset?: number; limit?: number }
+      const rawPath = typeof params.path === 'string' ? params.path : ''
+      if (!rawPath) {
+        return baseReadTool.execute(toolCallId, rawParams, signal, onUpdate, extCtx)
+      }
+      // Always execute security & path guard checks before consulting any deduplication cache.
+      const info = inspectFile(rawPath)
+      const mime = await read.detectImageMimeType(rawPath)
+      const isImage = Boolean(mime)
+      let sha256: string | null = null
+      if (readDedup) {
+        const buf = await readFile(info.file, { flag: constants.O_RDONLY | constants.O_NOFOLLOW })
+        sha256 = createHash('sha256').update(buf).digest('hex')
+        const dedupKey = isImage
+          ? `${info.name}|img`
+          : `${info.name}|${params.offset ?? 1}|${params.limit ?? 'default'}`
+        const cached = readDedup.entries.get(dedupKey)
+        if (cached && cached.sha256 === sha256) {
+          return {
+            content: [{
+              type: 'text',
+              text: `文件内容与本任务上文已读取（或随消息内联）的版本完全一致（${info.name}，sha256:${sha256.slice(0, 12)}），完整内容仍在上文上下文中，无需重复读取。${isImage ? '' : '如需查看其他片段请传入不同的 offset/limit，或使用 grep 精准检索。'}`,
+            }],
+            details: undefined,
+          }
+        }
+      }
+
+      const explicitLimit = typeof params.limit === 'number' && params.limit > 0
+      const effectiveParams = (!isImage && !explicitLimit)
+        ? { ...params, limit: DEFAULT_READ_TEXT_MAX_LINES }
+        : params
+      const result = await baseReadTool.execute(toolCallId, effectiveParams, signal, onUpdate, extCtx)
+
+      // Apply 16 KiB soft cap on default (unbounded) text reads so huge single-line JSON/logs do not flood context.
+      let finalResult = result
+      if (!isImage && !explicitLimit && Array.isArray(result.content)) {
+        let modified = false
+        const cappedContent = result.content.map(part => {
+          if (part.type === 'text' && typeof part.text === 'string' && Buffer.byteLength(part.text, 'utf8') > DEFAULT_READ_TEXT_MAX_BYTES) {
+            modified = true
+            const totalKb = (Buffer.byteLength(part.text, 'utf8') / 1024).toFixed(1)
+            const head = sliceUtf8Head(part.text, DEFAULT_READ_TEXT_MAX_BYTES)
+            return {
+              ...part,
+              text: `${head}\n\n[默认读取已截断至 16 KiB（本次片段原长 ${totalKb} KB）。如需继续查看请使用 read 的 offset/limit 分段读取，或用 grep 精准检索。]`,
+            }
+          }
+          return part
+        })
+        if (modified) {
+          finalResult = { ...result, content: cappedContent }
+        }
+      }
+
+      if (readDedup && sha256) {
+        const dedupKey = isImage
+          ? `${info.name}|img`
+          : `${info.name}|${params.offset ?? 1}|${params.limit ?? 'default'}`
+        readDedup.entries.set(dedupKey, { sha256, isImage })
+      }
+      return finalResult
+    },
+  }
+
   const toolsList: ToolDefinition[] = [
-    defineTool(createReadToolDefinition(WORKSPACE_CWD, { operations: read, autoResizeImages: false })),
+    smartReadTool,
     defineTool(createLsToolDefinition(WORKSPACE_CWD, { operations: lsOps })),
     defineTool(createFindToolDefinition(WORKSPACE_CWD, { operations: findOps })),
     grepTool,

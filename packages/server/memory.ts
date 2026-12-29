@@ -315,6 +315,50 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     }
   }
 
+  /**
+   * Persist a Pi SDK native compaction summary into FTS search + compactions timeline
+   * WITHOUT duplicating it into MEMORY.md (Pi already injects its own compaction summary
+   * into active context; duplicating it into system prompt breaks cross-turn cache and
+   * crowds out core user preferences).
+   */
+  function recordNativeCompaction(input: {
+    summary: string
+    archiveFile?: string
+    tokensBefore?: number
+    estimatedTokensAfter?: number
+    afterJobSeq?: number
+  }): CompactionRecord | null {
+    const cleanSummary = scrubSecrets(input.summary, getExtraSecrets()).trim()
+    if (!cleanSummary) return null
+    const stamp = Date.now()
+    const slug = `compaction-${stamp}`
+    const archiveFile = input.archiveFile?.trim() || `pi-compaction-${stamp}`
+    indexEntry(slug, `## 会话阶段摘要 (${new Date(stamp).toISOString()})\n${cleanSummary}`, 'archive')
+
+    const seqRow = db.prepare(
+      "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM jobs WHERE status IN ('completed', 'failed', 'cancelled')",
+    ).get() as { max_seq: number }
+    const afterJobSeq = input.afterJobSeq ?? Number(seqRow.max_seq)
+    const inserted = db.prepare(
+      'INSERT INTO compactions (after_job_seq, summary, archive_file, created_at) VALUES (?, ?, ?, ?)',
+    ).run(afterJobSeq, cleanSummary, archiveFile, stamp)
+
+    recordAudit(db, 'system', 'session.compacted', {
+      mode: 'pi-native',
+      archiveFile,
+      tokensBefore: input.tokensBefore ?? null,
+      estimatedTokensAfter: input.estimatedTokensAfter ?? null,
+    })
+
+    return {
+      id: Number(inserted.lastInsertRowid),
+      afterJobSeq,
+      summary: cleanSummary,
+      archiveFile,
+      createdAt: stamp,
+    }
+  }
+
   function listCompactions(limit = 50): CompactionRecord[] {
     const rows = db.prepare(
       'SELECT id, after_job_seq, summary, archive_file, created_at FROM compactions ORDER BY id DESC LIMIT ?',
@@ -381,6 +425,7 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     loadPendingCheckpoints,
     clearPendingCheckpoints,
     compactSessionIfNeeded,
+    recordNativeCompaction,
     listCompactions,
     searchMemory,
     buildPromptAppendix,

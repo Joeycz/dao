@@ -200,12 +200,13 @@ export function createBrowserTools(options: {
     const browserOpen = defineTool({
       name: 'browser_open',
       label: 'browser_open',
-      description: 'Open an HTTP/HTTPS URL in the cloud Chromium browser. Reuses the existing/active tab in place by default so sequential browsing across sites stays in one clean tab. Only set newTab=true when you genuinely need two pages open simultaneously side-by-side.',
+      description: 'Open an HTTP/HTTPS URL in the cloud Chromium browser. Reuses the existing/active tab in place by default so sequential browsing across sites stays in one clean tab. Only set newTab=true when you genuinely need two pages open simultaneously side-by-side. Set includeSnapshot=true when you intend to click/fill right after opening to save an extra round-trip.',
       parameters: Type.Object({
         url: Type.String({ description: 'Target HTTP/HTTPS URL to navigate to' }),
         tabId: Type.Optional(Type.String({ description: 'Optional existing tabId to navigate in place' })),
         newTab: Type.Optional(Type.Boolean({ description: 'Leave omitted/false for sequential browsing or searches. ONLY set true when you genuinely need two pages open simultaneously side-by-side.' })),
         reload: Type.Optional(Type.Boolean({ description: 'Set true to force reloading even if the exact same URL was just loaded' })),
+        includeSnapshot: Type.Optional(Type.Boolean({ description: 'Set true to return the page ARIA snapshot (@eN refs) in the same call when you need to interact immediately' })),
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
@@ -249,10 +250,20 @@ export function createBrowserTools(options: {
         const tabNote = result.reused
           ? (result.reloaded ? '复用已有标签页并刷新' : '直接复用已有标签页')
           : '新建标签页'
+        let snapshotSection = ''
+        if (params.includeSnapshot) {
+          try {
+            const snap = await options.browser.snapshot(result.tabId)
+            const cleanTree = scrubSecrets(snap.treeText, allSecrets())
+            snapshotSection = `\n\n[页面交互快照]\n${cleanTree}`
+          } catch {
+            // Best-effort inline snapshot; caller can still invoke browser_snapshot explicitly.
+          }
+        }
         return {
           content: [{
             type: 'text',
-            text: `已打开页面：${safeTitle}\nTab ID: ${result.tabId}（${tabNote}，当前共 ${result.tabs.length} 个标签页）\nURL: ${safeUrl}${result.sensitive ? '\n[提示：当前为高敏站点，如需账号密码请使用 browser_request_secret_input，如需扫码/验证码请使用 browser_request_takeover]' : ''}`,
+            text: `已打开页面：${safeTitle}\nTab ID: ${result.tabId}（${tabNote}，当前共 ${result.tabs.length} 个标签页）\nURL: ${safeUrl}${result.sensitive ? '\n[提示：当前为高敏站点，如需账号密码请使用 browser_request_secret_input，如需扫码/验证码请使用 browser_request_takeover]' : ''}${snapshotSection}`,
           }],
           details: undefined,
         }
@@ -443,7 +454,7 @@ export function createBrowserTools(options: {
           return {
             content: [{
               type: 'text',
-              text: `已通过原生文件控件（${res.matched}，Tab ${res.tabId}）注入 ${res.filesCount} 个文件：${summaryList}。请稍等片刻并调用 browser_wait / browser_snapshot / browser_screenshot 确认页面已显示上传预览后再提交。`,
+              text: `已通过原生文件控件（${res.matched}，Tab ${res.tabId}）注入 ${res.filesCount} 个文件：${summaryList}。请稍等片刻并调用 browser_wait / browser_snapshot 确认页面上传状态就绪后再提交。`,
             }],
             details: undefined,
           }
@@ -547,7 +558,7 @@ export function createBrowserTools(options: {
       description: 'Extract readable text content from the active or specified browser tab or a specific CSS selector.',
       parameters: Type.Object({
         selector: Type.Optional(Type.String({ description: 'Optional CSS selector to scope extraction' })),
-        maxChars: Type.Optional(Type.Number({ description: 'Maximum output characters (default 8000)' })),
+        maxChars: Type.Optional(Type.Number({ description: 'Maximum output characters (default 4500, max 20000)' })),
         tabId: Type.Optional(Type.String({ description: 'Optional tabId to extract from (defaults to active tab)' })),
       }),
       async execute(_id, params) {
@@ -555,11 +566,16 @@ export function createBrowserTools(options: {
         const targetTabId = resolveJobTabId(params.tabId)
         const extracted = await options.browser.extract(params.selector, targetTabId)
         rememberTab(extracted.tabId)
-        const maxChars = Math.max(500, Math.min(20_000, params.maxChars ?? 8000))
+        const maxChars = Math.max(500, Math.min(20_000, params.maxChars ?? 4500))
         const secretsNow = allSecrets()
-        const clean = scrubSecrets(extracted.text, secretsNow).slice(0, maxChars)
+        const fullClean = scrubSecrets(extracted.text, secretsNow)
+        const truncated = fullClean.length > maxChars
+        const clean = truncated ? fullClean.slice(0, maxChars) : fullClean
+        const note = truncated
+          ? `\n\n[正文已截断：显示 ${maxChars} / 共 ${fullClean.length} 字符；如需更多请传入更大的 maxChars（最高 20000）或更精确的 selector]`
+          : ''
         return {
-          content: [{ type: 'text', text: `页面 [Tab ${extracted.tabId}]：${scrubSecrets(extracted.title, secretsNow)} (${scrubSecrets(extracted.url, secretsNow)})\n\n${clean || '（未提取到文本）'}` }],
+          content: [{ type: 'text', text: `页面 [Tab ${extracted.tabId}]：${scrubSecrets(extracted.title, secretsNow)} (${scrubSecrets(extracted.url, secretsNow)})\n\n${clean || '（未提取到文本）'}${note}` }],
           details: undefined,
         }
       },

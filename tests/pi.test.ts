@@ -181,7 +181,7 @@ test('CLI prefixes stay literal and the model cannot activate an unregistered to
   for (const prompt of prompts) await adapter.run({ jobId: 'j', prompt }, hooks)
   assert.match(requests[1].body, /Tool unregistered_tool not found/)
   const body = requests.at(-1)!.body
-  for (const prompt of prompts) assert(body.includes(JSON.stringify(prompt)))
+  for (const prompt of prompts) assert(body.includes(JSON.stringify(prompt).slice(1, -1)))
   assert.doesNotMatch(body, /unrelated-data/)
 })
 

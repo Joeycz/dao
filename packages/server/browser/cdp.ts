@@ -219,7 +219,7 @@ export function formatAxTree(nodes: AxNode[], maxLines = 180): { treeText: strin
   const refs: AriaRefEntry[] = []
   let refCounter = 0
 
-  function visit(nodeId: string, depth: number) {
+  function visit(nodeId: string, depth: number, parentName = '') {
     if (lines.length >= maxLines) return
     const node = byId.get(nodeId)
     if (!node) return
@@ -228,7 +228,8 @@ export function formatAxTree(nodes: AxNode[], maxLines = 180): { treeText: strin
     const val = node.value?.value !== undefined ? String(node.value.value).replace(/\s+/g, ' ').trim() : undefined
 
     const isInteractive = INTERACTIVE_ROLES.has(role)
-    const isMeaningful = !node.ignored && MEANINGFUL_ROLES.has(role) && (name || val || isInteractive)
+    const isRedundantStaticText = !isInteractive && role === 'StaticText' && !val && name !== '' && name === parentName
+    const isMeaningful = !node.ignored && !isRedundantStaticText && MEANINGFUL_ROLES.has(role) && (name || val || isInteractive)
 
     if (isMeaningful) {
       let refTag = ''
@@ -240,11 +241,15 @@ export function formatAxTree(nodes: AxNode[], maxLines = 180): { treeText: strin
       const indent = '  '.repeat(Math.min(depth, 8))
       const labelPart = name ? ` "${name.slice(0, 120)}"` : ''
       const valPart = val ? ` value="${val.slice(0, 80)}"` : ''
-      lines.push(`${indent}${refTag}${role}${labelPart}${valPart}`)
+      const line = `${indent}${refTag}${role}${labelPart}${valPart}`
+      if (isInteractive || lines[lines.length - 1] !== line) {
+        lines.push(line)
+      }
     }
 
+    const nextParentName = isMeaningful ? name : parentName
     for (const childId of node.childIds ?? []) {
-      visit(childId, isMeaningful ? depth + 1 : depth)
+      visit(childId, isMeaningful ? depth + 1 : depth, nextParentName)
     }
   }
 
