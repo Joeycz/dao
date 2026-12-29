@@ -5,6 +5,7 @@ import { basename, extname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { BlindInputField, BrowserTabInfo } from '../../shared/protocol.ts'
 import { recordAudit } from '../db.ts'
+import { scrubSecrets, sliceSafeChars } from '../scrub.ts'
 import { classifySensitiveUrl } from './sensitive-sites.ts'
 
 export interface AriaRefEntry {
@@ -209,7 +210,11 @@ const KEY_CODE_MAP: Record<string, { code: string; keyCode: number; text?: strin
   Space: { code: 'Space', keyCode: 32, text: ' ' },
 }
 
-export function formatAxTree(nodes: AxNode[], maxLines = 180): { treeText: string; refs: AriaRefEntry[] } {
+export function formatAxTree(
+  nodes: AxNode[],
+  maxLines = 180,
+  secrets: string[] = [],
+): { treeText: string; refs: AriaRefEntry[] } {
   const byId = new Map<string, AxNode>()
   for (const n of nodes) byId.set(n.nodeId, n)
   const root = nodes[0]
@@ -218,14 +223,19 @@ export function formatAxTree(nodes: AxNode[], maxLines = 180): { treeText: strin
   const lines: string[] = []
   const refs: AriaRefEntry[] = []
   let refCounter = 0
+  let lastPureTextDedupKey = ''
 
   function visit(nodeId: string, depth: number, parentName = '') {
     if (lines.length >= maxLines) return
     const node = byId.get(nodeId)
     if (!node) return
     const role = String(node.role?.value || '')
-    const name = String(node.name?.value || '').replace(/\s+/g, ' ').trim()
-    const val = node.value?.value !== undefined ? String(node.value.value).replace(/\s+/g, ' ').trim() : undefined
+    const rawName = String(node.name?.value || '').replace(/\s+/g, ' ').trim()
+    const rawVal = node.value?.value !== undefined ? String(node.value.value).replace(/\s+/g, ' ').trim() : undefined
+
+    // Scrub secrets BEFORE truncating so long vault/blind-fill values never escape full-string matching.
+    const name = rawName ? scrubSecrets(rawName, secrets) : ''
+    const val = rawVal !== undefined ? scrubSecrets(rawVal, secrets) : undefined
 
     const isInteractive = INTERACTIVE_ROLES.has(role)
     const isRedundantStaticText = !isInteractive && role === 'StaticText' && !val && name !== '' && name === parentName
@@ -239,11 +249,20 @@ export function formatAxTree(nodes: AxNode[], maxLines = 180): { treeText: strin
         refTag = `[${ref}] `
       }
       const indent = '  '.repeat(Math.min(depth, 8))
-      const labelPart = name ? ` "${name.slice(0, 120)}"` : ''
-      const valPart = val ? ` value="${val.slice(0, 80)}"` : ''
+      const labelPart = name ? ` "${sliceSafeChars(name, 120)}"` : ''
+      const valPart = val ? ` value="${sliceSafeChars(val, 80)}"` : ''
       const line = `${indent}${refTag}${role}${labelPart}${valPart}`
-      if (isInteractive || lines[lines.length - 1] !== line) {
+      const isPureTextRole = role === 'StaticText' || role === 'paragraph'
+      if (isPureTextRole) {
+        const dedupKey = `${depth}|${role}|${name}|${val ?? ''}`
+        if (dedupKey !== lastPureTextDedupKey) {
+          lines.push(line)
+          lastPureTextDedupKey = dedupKey
+        }
+      } else {
+        // Never collapse semantically distinct structural nodes such as adjacent equal table cells.
         lines.push(line)
+        lastPureTextDedupKey = ''
       }
     }
 
@@ -1231,15 +1250,23 @@ export function createCdpBrowserManager(options: {
     }
   }
 
-  async function snapshot(tabId?: string): Promise<BrowserSnapshot> {
+  async function snapshot(tabId?: string, opts?: { secrets?: string[] }): Promise<BrowserSnapshot> {
     const tab = await resolveTab(tabId)
     const meta = await getPageMeta(tab.id)
     const ax = await sendOnTab(tab, 'Accessibility.getFullAXTree')
     const nodes = Array.isArray(ax.nodes) ? ax.nodes as AxNode[] : []
-    const formatted = formatAxTree(nodes)
+    const combinedSecrets = opts?.secrets?.length
+      ? [...ephemeralSecrets, ...opts.secrets]
+      : Array.from(ephemeralSecrets)
+    const formatted = formatAxTree(nodes, 180, combinedSecrets)
     tab.refMap.clear()
     for (const r of formatted.refs) tab.refMap.set(r.ref, r)
     return { tabId: tab.id, url: meta.url, title: meta.title, treeText: formatted.treeText, refs: formatted.refs }
+  }
+
+  function clearTabRefs(tabId?: string) {
+    const tab = tabId ? tabPool.get(tabId) : (activeTabId ? tabPool.get(activeTabId) : undefined)
+    tab?.refMap.clear()
   }
 
   async function click(target: string, tabId?: string): Promise<{ clicked: string; tabId: string }> {
@@ -2328,6 +2355,7 @@ export function createCdpBrowserManager(options: {
     getRef,
     open,
     snapshot,
+    clearTabRefs,
     click,
     fill,
     uploadFiles,

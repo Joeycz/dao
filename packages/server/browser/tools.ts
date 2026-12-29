@@ -8,6 +8,7 @@ import type { PiExtraToolContext } from '../executors/pi.ts'
 import { computeActionHash } from '../executors/types.ts'
 import { scrubSecrets } from '../memory.ts'
 import { assertSafeOutboundUrl } from '../net-guard.ts'
+import { sliceSafeChars } from '../scrub.ts'
 import type { SecretsVault } from '../secrets.ts'
 import type { CdpBrowserManager } from './cdp.ts'
 import type { BrowserInteractions } from './interactions.ts'
@@ -252,12 +253,37 @@ export function createBrowserTools(options: {
           : '新建标签页'
         let snapshotSection = ''
         if (params.includeSnapshot) {
-          try {
-            const snap = await options.browser.snapshot(result.tabId)
-            const cleanTree = scrubSecrets(snap.treeText, allSecrets())
-            snapshotSection = `\n\n[页面交互快照]\n${cleanTree}`
-          } catch {
-            // Best-effort inline snapshot; caller can still invoke browser_snapshot explicitly.
+          // Re-check human control state after async navigation & preview screenshot before capturing ARIA tree.
+          if (!options.interactions.isHumanControlActive().active) {
+            let snap: Awaited<ReturnType<CdpBrowserManager['snapshot']>> | null = null
+            try {
+              snap = await options.browser.snapshot(result.tabId, { secrets: allSecrets() })
+            } catch {
+              snap = null
+            }
+            if (snap) {
+              if (options.interactions.isHumanControlActive().active) {
+                options.browser.clearTabRefs?.(result.tabId)
+              } else {
+                const snapUrl = snap.url || ''
+                if (!options.allowPrivateUrls && /^https?:\/\//i.test(snapUrl)) {
+                  try {
+                    await assertSafeOutboundUrl(snapUrl, { allowPrivate: false })
+                  } catch (ssrfErr) {
+                    options.browser.clearTabRefs?.(result.tabId)
+                    await options.browser.open('about:blank', { tabId: result.tabId }).catch(() => {})
+                    throw ssrfErr
+                  }
+                }
+                if (snapUrl && result.url && snapUrl !== result.url) {
+                  // Page navigated away during screenshot/snapshot: drop mismatched inline snapshot & refs.
+                  options.browser.clearTabRefs?.(result.tabId)
+                } else {
+                  const cleanTree = scrubSecrets(snap.treeText, allSecrets())
+                  snapshotSection = `\n\n[页面交互快照]\n${cleanTree}`
+                }
+              }
+            }
           }
         }
         return {
@@ -280,9 +306,9 @@ export function createBrowserTools(options: {
       async execute(_id, params) {
         ctx.hooks.onActivity()
         const targetTabId = resolveJobTabId(params.tabId)
-        const snap = await options.browser.snapshot(targetTabId)
-        rememberTab(snap.tabId)
         const secretsNow = allSecrets()
+        const snap = await options.browser.snapshot(targetTabId, { secrets: secretsNow })
+        rememberTab(snap.tabId)
         const cleanTree = scrubSecrets(snap.treeText, secretsNow)
         return {
           content: [{
@@ -339,7 +365,7 @@ export function createBrowserTools(options: {
         ctx.onSideEffect()
         const res = await options.browser.click(params.target, targetTabId)
         rememberTab(res.tabId)
-        return { content: [{ type: 'text', text: `已点击 [Tab ${res.tabId}]：${res.clicked}` }], details: undefined }
+        return { content: [{ type: 'text', text: `已点击 [Tab ${res.tabId}]：${scrubSecrets(res.clicked, allSecrets())}` }], details: undefined }
       },
     })
 
@@ -389,7 +415,7 @@ export function createBrowserTools(options: {
         ctx.onSideEffect()
         const res = await options.browser.fill(params.target, resolvedValue, usedVault, targetTabId)
         rememberTab(res.tabId)
-        return { content: [{ type: 'text', text: `已填写 [Tab ${res.tabId}]：${res.filled}` }], details: undefined }
+        return { content: [{ type: 'text', text: `已填写 [Tab ${res.tabId}]：${scrubSecrets(res.filled, allSecrets())}` }], details: undefined }
       },
     })
 
@@ -548,7 +574,7 @@ export function createBrowserTools(options: {
             await capturePreviewArtifact(tabId)
           }
         }
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], details: undefined }
+        return { content: [{ type: 'text', text: scrubSecrets(JSON.stringify(res, null, 2), allSecrets()) }], details: undefined }
       },
     })
 
@@ -568,14 +594,16 @@ export function createBrowserTools(options: {
         rememberTab(extracted.tabId)
         const maxChars = Math.max(500, Math.min(20_000, params.maxChars ?? 4500))
         const secretsNow = allSecrets()
+        const safeTitle = sliceSafeChars(scrubSecrets(extracted.title, secretsNow), 200)
+        const safeUrl = sliceSafeChars(scrubSecrets(extracted.url, secretsNow), 500)
         const fullClean = scrubSecrets(extracted.text, secretsNow)
         const truncated = fullClean.length > maxChars
-        const clean = truncated ? fullClean.slice(0, maxChars) : fullClean
+        const clean = truncated ? sliceSafeChars(fullClean, maxChars) : fullClean
         const note = truncated
-          ? `\n\n[正文已截断：显示 ${maxChars} / 共 ${fullClean.length} 字符；如需更多请传入更大的 maxChars（最高 20000）或更精确的 selector]`
+          ? `\n\n[正文已截断：显示 ${clean.length} / 共 ${fullClean.length} 字符；如需更多请传入更大的 maxChars（最高 20000）或更精确的 selector]`
           : ''
         return {
-          content: [{ type: 'text', text: `页面 [Tab ${extracted.tabId}]：${scrubSecrets(extracted.title, secretsNow)} (${scrubSecrets(extracted.url, secretsNow)})\n\n${clean || '（未提取到文本）'}${note}` }],
+          content: [{ type: 'text', text: `页面 [Tab ${extracted.tabId}]：${safeTitle} (${safeUrl})\n\n${clean || '（未提取到文本）'}${note}` }],
           details: undefined,
         }
       },

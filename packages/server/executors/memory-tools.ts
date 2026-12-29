@@ -1,6 +1,6 @@
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
-import type { MemoryCategory } from '../../shared/protocol.ts'
+import type { MemoryCategory, ProviderLocality } from '../../shared/protocol.ts'
 import type { MemoryStore } from '../memory.ts'
 import type { ExecutorHooks } from './types.ts'
 
@@ -9,7 +9,11 @@ export function createMemoryTools(
   hooks: ExecutorHooks,
   readOnly = false,
   onSideEffect?: () => void,
+  options?: { allowPrivate?: boolean; defaultLocality?: ProviderLocality },
 ): ToolDefinition[] {
+  const allowPrivate = options?.allowPrivate ?? false
+  const defaultLocality: ProviderLocality = options?.defaultLocality ?? (allowPrivate ? 'private' : 'external')
+
   const searchTool = defineTool({
     name: 'memory_search',
     label: 'memory_search',
@@ -20,7 +24,11 @@ export function createMemoryTools(
     }),
     async execute(_id, params) {
       hooks.onActivity()
-      const hits = memory.searchMemory(params.query, Math.max(1, Math.min(10, params.limit ?? 5)))
+      const hits = memory.searchMemory(
+        params.query,
+        Math.max(1, Math.min(10, params.limit ?? 5)),
+        { includePrivate: allowPrivate },
+      )
       if (!hits.length) {
         return { content: [{ type: 'text', text: '未检索到匹配的长期记忆。' }], details: undefined }
       }
@@ -48,10 +56,11 @@ export function createMemoryTools(
     async execute(_id, params) {
       hooks.onActivity()
       onSideEffect?.()
-      const saved = memory.saveMemory({
+      memory.saveMemory({
         slug: params.slug,
         content: params.content,
         category: (params.category ?? 'general') as MemoryCategory,
+        locality: defaultLocality,
       })
       return {
         content: [{ type: 'text', text: '已记住这条偏好/信息（内部检索键仅用于后续自动回忆，回复用户时请勿提及内部键名）。' }],
@@ -76,7 +85,11 @@ export function createMemoryTools(
     }),
     async execute(_id, params) {
       hooks.onActivity()
-      const items = memory.listMemories(params.category as MemoryCategory | undefined, params.limit ?? 20)
+      const items = memory.listMemories(
+        params.category as MemoryCategory | undefined,
+        params.limit ?? 20,
+        { includePrivate: allowPrivate },
+      )
       if (!items.length) return { content: [{ type: 'text', text: '当前无长期记忆条目。' }], details: undefined }
       const text = items.map(m => `- [${m.category}] ${m.slug}: ${m.content.replace(/\s+/g, ' ').slice(0, 120)}`).join('\n')
       return { content: [{ type: 'text', text }], details: undefined }
@@ -93,7 +106,7 @@ export function createMemoryTools(
     async execute(_id, params) {
       hooks.onActivity()
       onSideEffect?.()
-      const ok = memory.forgetMemory(params.slug)
+      const ok = memory.forgetMemory(params.slug, { includePrivate: allowPrivate })
       return {
         content: [{ type: 'text', text: ok ? '已忘掉该条记忆（回复用户时无需提及内部键名）。' : '未找到该条记忆。' }],
         details: undefined,

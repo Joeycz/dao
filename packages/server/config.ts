@@ -141,6 +141,9 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
     compactThresholdBytes: env.DAO_COMPACT_THRESHOLD_BYTES?.trim()
       ? positiveInt(env.DAO_COMPACT_THRESHOLD_BYTES, 180 * 1024, 'DAO_COMPACT_THRESHOLD_BYTES')
       : undefined,
+    // Physical safety cap for append-only main.jsonl: trims pre-compaction dead entries and older
+    // base64 image payloads once exceeded, preserving active context & Prompt Cache continuity.
+    maxSessionFileBytes: positiveInt(env.DAO_MAX_SESSION_FILE_BYTES, 8 * 1024 * 1024, 'DAO_MAX_SESSION_FILE_BYTES'),
     maxUploadBytes: positiveInt(env.DAO_MAX_UPLOAD_BYTES, 25 * 1024 * 1024, 'DAO_MAX_UPLOAD_BYTES'),
     retryDelaysMs: [2000, 5000, 10000],
     searchEndpoint: env.DAO_SEARCH_URL?.trim() || undefined,

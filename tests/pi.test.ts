@@ -180,9 +180,19 @@ test('CLI prefixes stay literal and the model cannot activate an unregistered to
   const prompts = ['@' + sample, '!echo example', '/skill:example', '/help']
   for (const prompt of prompts) await adapter.run({ jobId: 'j', prompt }, hooks)
   assert.match(requests[1].body, /Tool unregistered_tool not found/)
-  const body = requests.at(-1)!.body
-  for (const prompt of prompts) assert(body.includes(JSON.stringify(prompt).slice(1, -1)))
-  assert.doesNotMatch(body, /unrelated-data/)
+  const body = JSON.parse(requests.at(-1)!.body) as {
+    messages: Array<{ role: string; content: string | Array<{ type?: string; text?: string }> }>
+  }
+  const userContents = body.messages
+    .filter(m => m.role === 'user')
+    .map(m => (typeof m.content === 'string' ? m.content : m.content.map(p => p.text ?? '').join('')))
+  for (const prompt of prompts) {
+    assert(
+      userContents.some(c => c.startsWith(`${prompt}\n\n[Dao 运行环境]\n`)),
+      `user message must preserve literal prompt prefix for ${prompt}`,
+    )
+  }
+  assert.doesNotMatch(requests.at(-1)!.body, /unrelated-data/)
 })
 
 test('Autonomous mode runs ls/find/grep/write/bash without prompts while gating high-risk shell commands', async t => {

@@ -3,6 +3,7 @@ import { Type } from 'typebox'
 import type { PiExtraToolContext } from './executors/pi.ts'
 import { scrubSecrets } from './memory.ts'
 import { assertSafeOutboundUrl, safeFetchWithRedirects } from './net-guard.ts'
+import { sliceSafeChars } from './scrub.ts'
 import type { SecretsVault } from './secrets.ts'
 
 function stripHtml(html: string): string {
@@ -71,7 +72,7 @@ export function createWebTools(options: {
           allowPrivate: options.allowPrivateUrls,
           blockCrossOriginWithCredentials: carriedCredentials,
         })
-        const contentType = res.headers.get('content-type') || ''
+        const contentType = sliceSafeChars(res.headers.get('content-type') || '', 120)
         const rawText = await res.text()
         const cleaned = /text\/html/i.test(contentType) ? stripHtml(rawText) : rawText
         const maxChars = Math.max(500, Math.min(20_000, params.maxChars ?? 5000))
@@ -80,9 +81,9 @@ export function createWebTools(options: {
           ...options.secrets.allSecretValues(),
         ])
         const truncated = fullSafeText.length > maxChars
-        const safeText = truncated ? fullSafeText.slice(0, maxChars) : fullSafeText
+        const safeText = truncated ? sliceSafeChars(fullSafeText, maxChars) : fullSafeText
         const note = truncated
-          ? `\n\n[内容已截断：显示 ${maxChars} / 共 ${fullSafeText.length} 字符；如需更多可传入更大 maxChars（最高 20000）]`
+          ? `\n\n[内容已截断：显示 ${safeText.length} / 共 ${fullSafeText.length} 字符；如需更多可传入更大 maxChars（最高 20000）]`
           : ''
 
         return {

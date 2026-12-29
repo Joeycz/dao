@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join, relative, resolve, sep } from 'node:path'
 import { InMemoryCredentialStore, type ImageContent } from '@earendil-works/pi-ai'
@@ -15,7 +15,7 @@ import {
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
-import type { ExecutionMode, JobAttachment, ProviderApi, ProviderRole } from '../../shared/protocol.ts'
+import type { ExecutionMode, JobAttachment, JobAttempt, ProviderApi, ProviderRole } from '../../shared/protocol.ts'
 import type { OrgPolicy } from '../config.ts'
 import { formatLocalClock } from '../cron-tz.ts'
 import type { LlmProxy, LlmProxyLease } from '../llm-proxy.ts'
@@ -119,6 +119,224 @@ export function collectIncrementalSessionUsage(entries: readonly SessionEntry[])
     }
   }
   return totals
+}
+
+/**
+ * Inspect only the entries appended during the current attempt so an omitted failed/length-truncated
+ * attempt can never fall back to a previous turn's succeeded assistant message.
+ */
+export function findLatestAttemptAssistant(entries: readonly SessionEntry[]): {
+  assistant: { stopReason?: string; errorMessage?: string } | null
+  wasOmitted: boolean
+} {
+  const omittedTargetIds = new Set<string>()
+  let lastAssistantEntry: (Extract<SessionEntry, { type: 'message' }> & { message: { role: 'assistant'; stopReason?: string; errorMessage?: string } }) | null = null
+  for (const entry of entries) {
+    if (entry.type === 'context_edit' && entry.replacement === null) {
+      omittedTargetIds.add(entry.targetId)
+    } else if (entry.type === 'message' && entry.message.role === 'assistant') {
+      lastAssistantEntry = entry as Extract<SessionEntry, { type: 'message' }> & { message: { role: 'assistant'; stopReason?: string; errorMessage?: string } }
+    }
+  }
+  if (!lastAssistantEntry) return { assistant: null, wasOmitted: false }
+  return {
+    assistant: lastAssistantEntry.message,
+    wasOmitted: omittedTargetIds.has(lastAssistantEntry.id),
+  }
+}
+
+const DEFAULT_MAX_SESSION_FILE_BYTES = 8 * 1024 * 1024
+
+/**
+ * Clean legacy synthetic merged turns (e.g. old scheduled job summaries written before 6a1471a)
+ * whose cumulative job usage was saved onto a short synthetic assistant message, preventing Pi SDK
+ * from mistaking a tiny history for a saturated context window (`max_tokens: 1`).
+ */
+export function sanitizeLegacySyntheticUsageInSession(sessionPath: string): boolean {
+  if (!existsSync(sessionPath)) return false
+  const raw = readFileSync(sessionPath, 'utf8')
+  const lines = raw.split('\n')
+  let changed = false
+  let prevUserText = ''
+  let cumulativeTextChars = 0
+
+  const extractText = (content: unknown): string => {
+    if (typeof content === 'string') return content
+    if (Array.isArray(content)) {
+      return content
+        .filter((b): b is { type?: string; text?: string } => Boolean(b && typeof b === 'object'))
+        .map(b => (b.type === 'text' && typeof b.text === 'string' ? b.text : ''))
+        .join('')
+    }
+    return ''
+  }
+
+  const nextLines = lines.map(line => {
+    if (!line.trim()) return line
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(line) as Record<string, unknown>
+    } catch {
+      return line
+    }
+    if (parsed.type !== 'message' || !parsed.message || typeof parsed.message !== 'object') {
+      return line
+    }
+    const msg = parsed.message as Record<string, unknown>
+    const msgText = extractText(msg.content)
+    cumulativeTextChars += msgText.length
+    if (msg.role === 'user') {
+      prevUserText = msgText
+      return line
+    }
+    if (msg.role === 'assistant') {
+      const usage = msg.usage as Record<string, unknown> | undefined
+      const cost = usage?.cost as Record<string, unknown> | undefined
+      const totalTokens = Number(usage?.totalTokens ?? 0)
+      const inputTokens = Number(usage?.input ?? 0)
+      const outputTokens = Number(usage?.output ?? 0)
+      const cacheRead = Number(usage?.cacheRead ?? 0)
+      const cacheWrite = Number(usage?.cacheWrite ?? 0)
+      const costTotal = Number(cost?.total ?? 0)
+      const isPlainSingleText = Array.isArray(msg.content)
+        && msg.content.length === 1
+        && typeof msg.content[0] === 'object'
+        && msg.content[0] !== null
+        && (msg.content[0] as { type?: string }).type === 'text'
+      const isSyntheticZeroCost = msg.stopReason === 'stop' && cacheRead === 0 && cacheWrite === 0 && costTotal === 0 && isPlainSingleText
+      const hasNonZeroUsage = inputTokens > 0 || outputTokens > 0 || totalTokens > 0
+      const isLegacyScheduledSummary = prevUserText.startsWith('[后台定时任务完成 · ') && isSyntheticZeroCost && hasNonZeroUsage
+      const isImplausibleSyntheticMerge = isSyntheticZeroCost && totalTokens >= 50_000 && cumulativeTextChars < 20_000
+      prevUserText = ''
+      if (isLegacyScheduledSummary || isImplausibleSyntheticMerge) {
+        changed = true
+        msg.usage = {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        }
+        return JSON.stringify(parsed)
+      }
+    }
+    return line
+  })
+
+  if (!changed) return false
+  const tmpPath = `${sessionPath}.sanitize-${randomUUID().slice(0, 8)}.tmp`
+  writeFileSync(tmpPath, nextLines.join('\n'), { mode: 0o600 })
+  renameSync(tmpPath, sessionPath)
+  return true
+}
+
+/**
+ * Bound physical growth of append-only main.jsonl once it exceeds `maxBytes`:
+ * 1) Drop entries strictly older than the latest Pi compaction's `firstKeptEntryId` (lossless for LLM context & Prompt Cache).
+ * 2) If still oversized (e.g. inline base64 images before compaction), archive older user image payloads to lightweight placeholders.
+ * 3) As a final physical safety valve, retain the most recent 20 branch entries.
+ */
+export function trimOversizedMainSessionFile(mainPath: string, sessionsDir: string, maxBytes: number): boolean {
+  if (!existsSync(mainPath) || maxBytes <= 0) return false
+  const stat = lstatSync(mainPath, { throwIfNoEntry: false })
+  if (!stat || !stat.isFile() || stat.size <= maxBytes) return false
+
+  let sm: SessionManager
+  try {
+    sm = SessionManager.open(mainPath, sessionsDir, WORKSPACE_CWD)
+  } catch {
+    return false
+  }
+  const header = sm.getHeader()
+  const branch = sm.getBranch()
+  if (!header || branch.length === 0) return false
+
+  let kept: SessionEntry[] = branch.slice()
+  let modified = false
+
+  // Step 1: Drop pre-compaction dead history while keeping the exact active context & Prompt Cache prefix intact.
+  let latestCompactionIdx = -1
+  for (let i = kept.length - 1; i >= 0; i--) {
+    if (kept[i]!.type === 'compaction') {
+      latestCompactionIdx = i
+      break
+    }
+  }
+  if (latestCompactionIdx >= 0) {
+    const compactionEntry = kept[latestCompactionIdx]! as Extract<SessionEntry, { type: 'compaction' }>
+    const firstKeptIdx = kept.findIndex(e => e.id === compactionEntry.firstKeptEntryId)
+    const keepStartIdx = firstKeptIdx >= 0 ? Math.min(firstKeptIdx, latestCompactionIdx) : latestCompactionIdx
+    if (keepStartIdx > 0) {
+      kept = kept.slice(keepStartIdx)
+      kept[0] = { ...kept[0]!, parentId: null }
+      modified = true
+    }
+  }
+
+  const serialize = (entries: SessionEntry[]) => `${[header, ...entries].map(e => JSON.stringify(e)).join('\n')}\n`
+
+  // Step 2: If still oversized, strip base64 image blocks from user messages older than the last 2 user turns.
+  if (Buffer.byteLength(serialize(kept), 'utf8') > maxBytes) {
+    const userIndices: number[] = []
+    for (let i = 0; i < kept.length; i++) {
+      const e = kept[i]!
+      if (e.type === 'message' && e.message.role === 'user') userIndices.push(i)
+    }
+    const stripBeforeIdx = userIndices.length > 2 ? userIndices[userIndices.length - 2]! : -1
+    if (stripBeforeIdx > 0) {
+      kept = kept.map((entry, idx) => {
+        if (idx >= stripBeforeIdx || entry.type !== 'message' || entry.message.role !== 'user' || !Array.isArray(entry.message.content)) {
+          return entry
+        }
+        let hadImage = false
+        const nextContent = entry.message.content.map(part => {
+          if (part && typeof part === 'object' && part.type === 'image') {
+            hadImage = true
+            return { type: 'text' as const, text: '[历史图片已归档，原文件保存在工作区]' }
+          }
+          return part
+        })
+        if (!hadImage) return entry
+        modified = true
+        return {
+          ...entry,
+          message: {
+            ...entry.message,
+            content: nextContent,
+          },
+        }
+      })
+    }
+  }
+
+  // Step 3: Final safety valve for pathological non-compacted sessions.
+  if (Buffer.byteLength(serialize(kept), 'utf8') > maxBytes && kept.length > 20) {
+    kept = kept.slice(-20)
+    kept[0] = { ...kept[0]!, parentId: null }
+    modified = true
+  }
+
+  if (!modified) return false
+  const serialized = serialize(kept)
+  if (Buffer.byteLength(serialized, 'utf8') >= stat.size) return false
+
+  // Best-effort rotated archive copy (keeping newest 5 backups).
+  try {
+    const backupName = `archive-rotated-${Date.now()}-${randomUUID().slice(0, 6)}.jsonl`
+    copyFileSync(mainPath, join(sessionsDir, backupName))
+    const backups = readdirSync(sessionsDir)
+      .filter(f => /^archive-rotated-\d+-[0-9a-f]{6}\.jsonl$/.test(f))
+      .sort()
+    for (const stale of backups.slice(0, Math.max(0, backups.length - 5))) {
+      rmSync(join(sessionsDir, stale), { force: true })
+    }
+  } catch { /* ignore backup failures */ }
+
+  const tmpPath = `${mainPath}.trim-${randomUUID().slice(0, 8)}.tmp`
+  writeFileSync(tmpPath, serialized, { mode: 0o600 })
+  renameSync(tmpPath, mainPath)
+  return true
 }
 
 /**
@@ -227,6 +445,7 @@ export interface PiAdapterConfig {
   getAllSecrets?: () => string[]
   extraTools?: (ctx: PiExtraToolContext) => ToolDefinition[] | Promise<ToolDefinition[]>
   compactThresholdBytes?: number
+  maxSessionFileBytes?: number
   silenceTimeoutMs?: number
   retryDelaysMs?: number[]
   orgPolicy?: OrgPolicy
@@ -278,10 +497,11 @@ function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false
 
 async function configureApiKeyModel(
   runtime: ModelRuntime,
-  { model, apiKey, baseUrl, api, supportsImage }: {
+  { model, apiKey, baseUrl, upstreamBaseUrl, api, supportsImage }: {
     model: string
     apiKey: string
     baseUrl: string
+    upstreamBaseUrl?: string
     api?: ProviderApi
     supportsImage?: boolean
   },
@@ -290,7 +510,9 @@ async function configureApiKeyModel(
     const provider = 'dao-anthropic'
     // Anthropic SDK always appends /v1/messages to baseUrl; strip trailing /v1 so both http://host and http://host/v1 work cleanly.
     const cleanBase = baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '')
-    const allowEmptySignature = shouldAllowEmptyThinkingSignature(cleanBase, model)
+    // Evaluate thinking-signature compatibility against the true upstream provider URL (not the local LLM proxy URL).
+    const cleanUpstream = (upstreamBaseUrl ?? cleanBase).replace(/\/+$/, '').replace(/\/v1$/, '')
+    const allowEmptySignature = shouldAllowEmptyThinkingSignature(cleanUpstream, model)
     runtime.registerProvider(provider, {
       baseUrl: cleanBase,
       api: 'anthropic-messages',
@@ -392,6 +614,10 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
   const legacyCompactThreshold = typeof config.compactThresholdBytes === 'number' && config.compactThresholdBytes > 0
     ? config.compactThresholdBytes
     : undefined
+  const maxSessionFileBytes = typeof config.maxSessionFileBytes === 'number' && config.maxSessionFileBytes > 0
+    ? config.maxSessionFileBytes
+    : DEFAULT_MAX_SESSION_FILE_BYTES
+  let checkedLegacyUsage = false
   const logError = config.logError ?? (entry => {
     process.stderr.write(`[dao:pi] ${JSON.stringify(entry)}\n`)
   })
@@ -494,6 +720,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       const model = await configureApiKeyModel(runtime, {
         model: candidate.model,
         baseUrl: lease ? lease.baseUrl : candidate.baseUrl,
+        upstreamBaseUrl: candidate.baseUrl,
         apiKey: lease ? lease.token : candidate.apiKey,
         api: candidate.api,
         supportsImage: (candidate.roles.length === 1 && candidate.roles[0] === 'vision')
@@ -557,7 +784,12 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               onSideEffect: options.onSideEffect,
               readOnly: true,
             }),
-            ...(config.memory ? createMemoryTools(config.memory, options.hooks, true) : []),
+            ...(config.memory
+              ? createMemoryTools(config.memory, options.hooks, true, undefined, {
+                  allowPrivate: candidate.locality === 'private',
+                  defaultLocality: candidate.locality,
+                })
+              : []),
           ]
           const subToolNames = subTools.map(t => t.name)
           const { session } = await createAgentSession({
@@ -657,6 +889,13 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         logError({ event: 'private_session_isolated', jobId: input.jobId, toProvider: candidate.id, toModel: candidate.model })
       }
 
+      if (!checkedLegacyUsage && existsSync(main)) {
+        checkedLegacyUsage = true
+        if (sanitizeLegacySyntheticUsageInSession(main)) {
+          mainSessionRevision++
+        }
+      }
+
       // Legacy physical-byte pre-compaction flush: ONLY runs when explicitly configured via
       // DAO_COMPACT_THRESHOLD_BYTES / config.compactThresholdBytes. Default deployments rely on
       // Pi SDK's token-based autoCompaction so a single image or heavy turn never wipes main.jsonl.
@@ -679,6 +918,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
                   api: fastTarget.api,
                 }
               : null,
+            locality: restrictToPrivate ? 'private' : 'external',
           })
           if (compacted) {
             mainSessionRevision++
@@ -689,6 +929,12 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         }
       }
 
+      if (!isScheduled && existsSync(main)) {
+        if (trimOversizedMainSessionFile(main, dir, maxSessionFileBytes)) {
+          mainSessionRevision++
+        }
+      }
+
       if (!isScheduled) {
         rmSync(pending, { force: true })
         if (existsSync(main)) copyFileSync(main, pending)
@@ -696,30 +942,36 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       return { isolatedPrivateHistory: isolated, startRevision: mainSessionRevision }
     })
 
-    const { runtime: modelRuntime, model: selectedModel, lease } = await buildRuntimeForCandidate(candidate)
-    activePiRuns++
     try {
-      const getSecrets = () => collectSecrets([candidate.apiKey, candidate.oauthCredential?.access, candidate.oauthCredential?.refresh])
-      const activeTz = input.timeZone ?? config.getTimeZone?.() ?? undefined
-      const readDedup = createReadDedupCache()
-      const convergenceGuard = createConvergenceGuard()
-      let subRunUsage = emptyIncrementalUsage()
-      const rawTools: ToolDefinition[] = [
-        ...createWorkspaceTools({
-          root: workspaceRoot,
-          dataDir: config.dataDir,
-          jobId: input.jobId,
-          mode,
-          sandboxSocket: config.sandboxSocket,
-          tz: activeTz,
-          bashHeartbeatMs: config.silenceTimeoutMs ? Math.max(25, Math.min(15_000, Math.floor(config.silenceTimeoutMs / 3))) : 15_000,
-          readDedup,
-          hooks,
-          orgPolicy: config.orgPolicy,
-          getSecrets,
-          onSideEffect,
-        }),
-        ...(config.memory ? createMemoryTools(config.memory, hooks, false, onSideEffect) : []),
+      const { runtime: modelRuntime, model: selectedModel, lease } = await buildRuntimeForCandidate(candidate)
+      activePiRuns++
+      try {
+        const getSecrets = () => collectSecrets([candidate.apiKey, candidate.oauthCredential?.access, candidate.oauthCredential?.refresh])
+        const activeTz = input.timeZone ?? config.getTimeZone?.() ?? undefined
+        const readDedup = createReadDedupCache()
+        const convergenceGuard = createConvergenceGuard()
+        let subRunUsage = emptyIncrementalUsage()
+        const rawTools: ToolDefinition[] = [
+          ...createWorkspaceTools({
+            root: workspaceRoot,
+            dataDir: config.dataDir,
+            jobId: input.jobId,
+            mode,
+            sandboxSocket: config.sandboxSocket,
+            tz: activeTz,
+            bashHeartbeatMs: config.silenceTimeoutMs ? Math.max(25, Math.min(15_000, Math.floor(config.silenceTimeoutMs / 3))) : 15_000,
+            readDedup,
+            hooks,
+            orgPolicy: config.orgPolicy,
+            getSecrets,
+            onSideEffect,
+          }),
+          ...(config.memory
+            ? createMemoryTools(config.memory, hooks, false, onSideEffect, {
+                allowPrivate: candidate.locality === 'private',
+                defaultLocality: candidate.locality,
+              })
+            : []),
         createSubRunTool({
           workspaceRoot,
           sessionsDir: dir,
@@ -774,7 +1026,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       const tools = customTools.map(tool => tool.name)
       const hasBrowser = tools.includes('browser_open')
       const hasScheduler = tools.includes('schedule_upsert')
-      const appendPrompt = isolatedPrivateHistory ? [] : (config.memory?.buildPromptAppendix() ?? [])
+      const appendPrompt = isolatedPrivateHistory
+        ? []
+        : (config.memory?.buildPromptAppendix({ includePrivate: candidate.locality === 'private' }) ?? [])
 
       const { session } = await createAgentSession({
         cwd: WORKSPACE_CWD,
@@ -924,7 +1178,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               if (ev.reason === 'toolUse') {
                 hasToolCallInMsg = true
                 demoteToThinking()
-              } else {
+              } else if (ev.reason === 'stop') {
                 commitLiveOutput()
               }
             } else if (ev.type === 'error') {
@@ -937,9 +1191,26 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
                 hasToolCallInMsg = true
                 convergenceGuard.noteAssistantToolRound()
                 demoteToThinking()
-              } else if (stopReason === 'stop' || stopReason === 'length') {
+              } else if (stopReason === 'stop') {
                 commitLiveOutput()
               }
+            }
+          } else if (
+            (event.type === 'entry_appended' && event.entry.type === 'context_edit' && event.entry.replacement === null)
+            || (event.type === 'compaction_start' && event.reason === 'overflow')
+          ) {
+            // Pi SDK omitted a failed/truncated assistant message for overflow recovery:
+            // discard any buffered or already-streamed partial text so it never concatenates onto the recovered reply.
+            const hadStreamed = streamingToOutput
+            pendingTextChunks = []
+            textInCurrentMsg = ''
+            lastPromotedText = ''
+            hasToolCallInMsg = false
+            streamingToOutput = false
+            promotedCurrentMsg = false
+            if (hadStreamed && !signal.aborted) {
+              if (hooks.onPromoteOutputToThinking) hooks.onPromoteOutputToThinking()
+              else hooks.onOutputReset?.()
             }
           } else if (event.type === 'compaction_end') {
             // Invalidate per-job read dedup because older read results may have been compacted away.
@@ -993,8 +1264,8 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         // Self-heal when an upstream model/gateway leaks raw XML tool-call or </think:...> delimiters
         // into the visible text channel and stops prematurely without executing the intended tool call.
         for (let recovery = 0; recovery < MAX_MALFORMED_TOOL_RECOVERIES; recovery++) {
-          const lastMsg = session.state.messages.findLast(message => message.role === 'assistant')
-          if (lastMsg?.stopReason !== 'stop' || !containsLeakedControlMarkup(textInCurrentMsg)) break
+          const check = findLatestAttemptAssistant(session.sessionManager.getEntries().slice(beforeEntryCount))
+          if (check.wasOmitted || check.assistant?.stopReason !== 'stop' || !containsLeakedControlMarkup(textInCurrentMsg)) break
           logError({
             event: 'malformed_tool_markup_recovery',
             jobId: input.jobId,
@@ -1016,11 +1287,16 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           signal.throwIfAborted()
         }
 
-        const sessionUsage = collectIncrementalSessionUsage(session.sessionManager.getEntries().slice(beforeEntryCount))
+        const attemptEntries = session.sessionManager.getEntries().slice(beforeEntryCount)
+        const sessionUsage = collectIncrementalSessionUsage(attemptEntries)
         const totalUsage = mergeIncrementalUsage(sessionUsage, subRunUsage)
         outAttemptUsage.value = totalUsage
-        const last = session.state.messages.findLast(message => message.role === 'assistant')
-        if (last?.stopReason !== 'stop') throw new Error(last?.errorMessage || '模型未正常结束回复')
+        const { assistant: lastAttemptAssistant, wasOmitted: lastAttemptOmitted } = findLatestAttemptAssistant(attemptEntries)
+        if (!lastAttemptAssistant || lastAttemptOmitted || lastAttemptAssistant.stopReason !== 'stop') {
+          const detail = lastAttemptAssistant?.errorMessage
+            || (lastAttemptAssistant?.stopReason === 'length' ? '模型回复因长度限制被截断，未能完成' : '模型未正常结束回复')
+          throw new Error(detail)
+        }
 
         // Final safety net: if leaked control markup still remains after recovery retries, scrub it
         // out of visible output rather than showing raw XML tags to the user.
@@ -1052,11 +1328,13 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         }
 
         // Commit session atomically under lock:
+        // - Persist main.locality BEFORE mutating main.jsonl so a private session is ALWAYS fail-closed even on crash/error.
         // - User turn with no concurrent commits: lossless atomic rename of pending-<jobId>.jsonl -> main.jsonl.
         // - Concurrent user turn (main.jsonl advanced while running) or scheduled background run:
         //   append a clean turn pair to main.jsonl so parallel conversations NEVER overwrite each other.
         const commitNow = Date.now()
         const secretsToScrub = getSecrets()
+        let committedDirectMain = false
         await withMainSessionLock(async () => {
           const appendMergedTurn = (userText: string, assistantText: string) => {
             const mainSm = SessionManager.open(main, dir, WORKSPACE_CWD)
@@ -1087,6 +1365,11 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
             mainSessionRevision++
           }
 
+          // Mark private locality BEFORE any private content becomes visible in main.jsonl.
+          if (candidate.locality === 'private') {
+            writeFileSync(localityMarker, 'private\n', { mode: 0o600 })
+          }
+
           if (isScheduled) {
             const cleanOut = scrubSecrets(finalVisibleText, secretsToScrub).slice(0, 1400)
             if (cleanOut) {
@@ -1096,29 +1379,40 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           } else if (mainSessionRevision === startRevision && existsSync(pending)) {
             renameSync(pending, main)
             mainSessionRevision++
-            if (config.memory && pendingNativeCompactions.length > 0) {
-              for (const c of pendingNativeCompactions) {
-                const record = config.memory.recordNativeCompaction({
-                  summary: c.summary,
-                  tokensBefore: c.tokensBefore,
-                  estimatedTokensAfter: c.estimatedTokensAfter,
-                })
-                if (record) hooks.onCompaction?.(record)
-              }
-            }
+            committedDirectMain = true
           } else {
-            const cleanPrompt = scrubSecrets(preparedPrompt.text, secretsToScrub).slice(0, 6000)
+            const cleanBasePrompt = scrubSecrets(preparedPrompt.text, secretsToScrub).slice(0, 5800)
+            const cleanPrompt = appendTurnRuntimeContext(cleanBasePrompt, turnStartedAt, activeTz)
             const cleanOut = scrubSecrets(finalVisibleText, secretsToScrub).slice(0, 8000)
             appendMergedTurn(cleanPrompt, cleanOut)
           }
 
-          if (candidate.locality === 'private') {
-            writeFileSync(localityMarker, 'private\n', { mode: 0o600 })
-          }
           if (activePiRuns <= 1) {
             config.memory?.clearPendingCheckpoints()
           }
         })
+
+        // Index native compaction summaries AFTER core session + locality commit succeeded,
+        // isolating index/hook failures so they never break a committed turn or skip locality marking.
+        if (committedDirectMain && config.memory && pendingNativeCompactions.length > 0) {
+          for (const c of pendingNativeCompactions) {
+            try {
+              const record = config.memory.recordNativeCompaction({
+                summary: c.summary,
+                tokensBefore: c.tokensBefore,
+                estimatedTokensAfter: c.estimatedTokensAfter,
+                locality: candidate.locality,
+              })
+              if (record) hooks.onCompaction?.(record)
+            } catch (compErr) {
+              logError({
+                event: 'native_compaction_index_failed',
+                jobId: input.jobId,
+                error: compErr instanceof Error ? compErr.message : String(compErr),
+              })
+            }
+          }
+        }
         return totalUsage
       } finally {
         // Always capture partial usage even if the turn threw or aborted mid-run.
@@ -1128,10 +1422,12 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         signal.removeEventListener('abort', abort)
         session.dispose()
       }
+      } finally {
+        activePiRuns = Math.max(0, activePiRuns - 1)
+        lease?.revoke()
+        await modelRuntime.dispose()
+      }
     } finally {
-      activePiRuns = Math.max(0, activePiRuns - 1)
-      lease?.revoke()
-      await modelRuntime.dispose()
       rmSync(pending, { force: true })
     }
   }
@@ -1171,9 +1467,44 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           totalAttempt++
           const attemptStart = Date.now()
           let emittedTextInAttempt = false
+          let mergedThisAttempt = false
           const attemptUsageHolder = { value: emptyIncrementalUsage() }
+
+          const mergeAttemptUsageOnce = (u: IncrementalUsage) => {
+            if (mergedThisAttempt) return
+            mergedThisAttempt = true
+            jobTotalUsage = mergeIncrementalUsage(jobTotalUsage, u)
+          }
+          const safeEmitCumulativeUsage = () => {
+            try {
+              emitCumulativeUsage(candidate)
+            } catch (hookErr) {
+              logError({
+                event: 'usage_hook_failed',
+                jobId: input.jobId,
+                providerId: candidate.id,
+                error: hookErr instanceof Error ? hookErr.message : String(hookErr),
+              })
+            }
+          }
+          const safeEmitAttempt = (record: JobAttempt) => {
+            try {
+              hooks.onAttempt?.(record)
+            } catch (hookErr) {
+              logError({
+                event: 'attempt_hook_failed',
+                jobId: input.jobId,
+                providerId: candidate.id,
+                error: hookErr instanceof Error ? hookErr.message : String(hookErr),
+              })
+            }
+          }
+
+          let succeededTokens: IncrementalUsage | null = null
+          let attemptError: unknown = null
+          let failed = false
           try {
-            const tokens = await runAttempt(
+            succeededTokens = await runAttempt(
               candidate,
               input,
               hooks,
@@ -1182,41 +1513,52 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               startedAt,
               attemptUsageHolder,
             )
-            jobTotalUsage = mergeIncrementalUsage(jobTotalUsage, tokens)
-            emitCumulativeUsage(candidate)
-            hooks.onAttempt?.({
+          } catch (err) {
+            failed = true
+            attemptError = err
+          }
+
+          if (!failed && succeededTokens) {
+            mergeAttemptUsageOnce(succeededTokens)
+            safeEmitCumulativeUsage()
+            safeEmitAttempt({
               attempt: totalAttempt,
               providerId: candidate.id,
               model: candidate.model,
               status: 'ok',
               errorCategory: null,
               errorDetail: null,
-              inputTokens: tokens.inputTokens,
-              outputTokens: tokens.outputTokens,
-              cacheReadTokens: tokens.cacheReadTokens,
-              cacheWriteTokens: tokens.cacheWriteTokens,
-              reasoningTokens: tokens.reasoningTokens,
+              inputTokens: succeededTokens.inputTokens,
+              outputTokens: succeededTokens.outputTokens,
+              cacheReadTokens: succeededTokens.cacheReadTokens,
+              cacheWriteTokens: succeededTokens.cacheWriteTokens,
+              reasoningTokens: succeededTokens.reasoningTokens,
               durationMs: Math.max(0, Date.now() - attemptStart),
               createdAt: Date.now(),
             })
             return
-          } catch (err) {
-            const partial = attemptUsageHolder.value
-            if (partial.inputTokens > 0 || partial.outputTokens > 0 || partial.cacheReadTokens > 0 || partial.cacheWriteTokens > 0 || partial.requestCount > 0) {
-              jobTotalUsage = mergeIncrementalUsage(jobTotalUsage, partial)
-              emitCumulativeUsage(candidate)
-            }
-            hooks.signal.throwIfAborted()
-            const classified = classifyError(err)
-            lastErrorMessage = classified.userMessage
-            const safeDetail = scrubSecrets(err instanceof Error ? err.message : String(err), collectSecrets([candidate.apiKey])).slice(0, 240)
-            hooks.onAttempt?.({
+          }
+
+          const partial = attemptUsageHolder.value
+          if (
+            partial.inputTokens > 0
+            || partial.outputTokens > 0
+            || partial.cacheReadTokens > 0
+            || partial.cacheWriteTokens > 0
+            || partial.requestCount > 0
+            || partial.compactionCount > 0
+          ) {
+            mergeAttemptUsageOnce(partial)
+            safeEmitCumulativeUsage()
+          }
+          if (hooks.signal.aborted) {
+            safeEmitAttempt({
               attempt: totalAttempt,
               providerId: candidate.id,
               model: candidate.model,
               status: 'failed',
-              errorCategory: classified.category,
-              errorDetail: safeDetail,
+              errorCategory: 'cancelled',
+              errorDetail: '任务已取消或超时',
               inputTokens: partial.inputTokens,
               outputTokens: partial.outputTokens,
               cacheReadTokens: partial.cacheReadTokens,
@@ -1225,40 +1567,62 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               durationMs: Math.max(0, Date.now() - attemptStart),
               createdAt: Date.now(),
             })
-            logError({
-              jobId: input.jobId,
-              providerId: candidate.id,
-              model: candidate.model,
-              attempt: attempt + 1,
-              category: classified.category,
-              hadSideEffect,
-              elapsedMs: Date.now() - startedAt,
-              detail: safeDetail,
-            })
-
-            if (classified.retryable && !hadSideEffect && attempt < retryDelays.length) {
-              if (emittedTextInAttempt) hooks.onOutputReset?.()
-              const delay = retryDelays[attempt++]!
-              hooks.onActivity()
-              await sleepAbortable(delay, hooks.signal)
-              continue
-            }
-
-            const nextCandidate = candidates[idx + 1]
-            if (classified.failoverEligible && !hadSideEffect && nextCandidate) {
-              if (emittedTextInAttempt) hooks.onOutputReset?.()
-              hooks.onToolEvent?.({
-                id: `failover-${idx + 1}`,
-                tool: 'provider.failover',
-                summary: `${candidate.model} 不可用，自动切换至 ${nextCandidate.model}`,
-                status: 'done',
-                at: Date.now(),
-              })
-              break
-            }
-
-            throw new Error(classified.userMessage)
+            hooks.signal.throwIfAborted()
           }
+          const classified = classifyError(attemptError)
+          lastErrorMessage = classified.userMessage
+          const safeDetail = scrubSecrets(
+            attemptError instanceof Error ? attemptError.message : String(attemptError),
+            collectSecrets([candidate.apiKey]),
+          ).slice(0, 240)
+          safeEmitAttempt({
+            attempt: totalAttempt,
+            providerId: candidate.id,
+            model: candidate.model,
+            status: 'failed',
+            errorCategory: classified.category,
+            errorDetail: safeDetail,
+            inputTokens: partial.inputTokens,
+            outputTokens: partial.outputTokens,
+            cacheReadTokens: partial.cacheReadTokens,
+            cacheWriteTokens: partial.cacheWriteTokens,
+            reasoningTokens: partial.reasoningTokens,
+            durationMs: Math.max(0, Date.now() - attemptStart),
+            createdAt: Date.now(),
+          })
+          logError({
+            jobId: input.jobId,
+            providerId: candidate.id,
+            model: candidate.model,
+            attempt: attempt + 1,
+            category: classified.category,
+            hadSideEffect,
+            elapsedMs: Date.now() - startedAt,
+            detail: safeDetail,
+          })
+
+          if (classified.retryable && !hadSideEffect && attempt < retryDelays.length) {
+            if (emittedTextInAttempt) hooks.onOutputReset?.()
+            const delay = retryDelays[attempt++]!
+            hooks.onActivity()
+            await sleepAbortable(delay, hooks.signal)
+            continue
+          }
+
+          const nextCandidate = candidates[idx + 1]
+          if (classified.failoverEligible && !hadSideEffect && nextCandidate) {
+            if (emittedTextInAttempt) hooks.onOutputReset?.()
+            hooks.onToolEvent?.({
+              id: `failover-${idx + 1}`,
+              tool: 'provider.failover',
+              summary: `${candidate.model} 不可用，自动切换至 ${nextCandidate.model}`,
+              status: 'done',
+              at: Date.now(),
+            })
+            break
+          }
+
+          throw new Error(classified.userMessage)
         }
       }
       throw new Error(lastErrorMessage)

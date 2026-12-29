@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 12
+export const SCHEMA_VERSION = 13
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -517,6 +517,16 @@ function migrateToV12(db: DatabaseSync) {
   }
 }
 
+function migrateToV13(db: DatabaseSync) {
+  const memCols = new Set(
+    (db.prepare('PRAGMA table_info(memory_entries)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!memCols.has('locality')) {
+    db.exec("ALTER TABLE memory_entries ADD COLUMN locality TEXT NOT NULL DEFAULT 'external';")
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_memory_entries_locality ON memory_entries(deleted_at, locality, category, updated_at);')
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -547,6 +557,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 10) migrateToV10(db)
       if (currentVersion < 11) migrateToV11(db)
       if (currentVersion < 12) migrateToV12(db)
+      if (currentVersion < 13) migrateToV13(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

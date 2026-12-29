@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import type { CompactionRecord, MemoryCategory, MemoryItem, ProviderApi } from '../shared/protocol.ts'
+import type { CompactionRecord, MemoryCategory, MemoryItem, ProviderApi, ProviderLocality } from '../shared/protocol.ts'
 import { recordAudit } from './db.ts'
 import { resolveProviderEndpointUrl } from './provider.ts'
 import { scrubSecrets } from './scrub.ts'
@@ -53,32 +54,30 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
   mkdirSync(memoryDir, { recursive: true, mode: 0o700 })
   mkdirSync(trashDir, { recursive: true, mode: 0o700 })
 
-  function indexEntry(slug: string, rawContent: string, category: MemoryCategory = 'general') {
+  function indexEntry(
+    slug: string,
+    rawContent: string,
+    category: MemoryCategory = 'general',
+    locality: ProviderLocality = 'external',
+  ) {
     const content = scrubSecrets(rawContent, getExtraSecrets()).trim()
     if (!content) return
     const now = Date.now()
     db.prepare(`
-      INSERT INTO memory_entries (slug, content, category, updated_at, deleted_at) VALUES (?, ?, ?, ?, NULL)
+      INSERT INTO memory_entries (slug, content, category, locality, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, NULL)
       ON CONFLICT(slug) DO UPDATE SET
         content = excluded.content,
         category = excluded.category,
+        locality = excluded.locality,
         updated_at = excluded.updated_at,
         deleted_at = NULL
-    `).run(slug, content, category, now)
+    `).run(slug, content, category, locality, now)
     db.prepare('DELETE FROM memory_fts WHERE slug = ?').run(slug)
     db.prepare('INSERT INTO memory_fts (slug, content) VALUES (?, ?)').run(slug, content)
   }
 
-  function rebuildCoreMemory() {
-    const rows = db.prepare(`
-      SELECT slug, category, content
-      FROM memory_entries
-      WHERE deleted_at IS NULL
-        AND category IN ('user', 'decision', 'project', 'archive')
-        AND NOT (category = 'archive' AND slug LIKE 'compaction-%')
-      ORDER BY updated_at ASC
-    `).all() as Array<{ slug: string; category: MemoryCategory; content: string }>
-    const blocks = rows
+  function formatCoreBlocks(rows: Array<{ slug: string; category: MemoryCategory; content: string }>): string[] {
+    return rows
       .map(r => {
         const clean = scrubSecrets(r.content, getExtraSecrets()).trim()
         if (!clean) return ''
@@ -86,6 +85,19 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
         return `- [${r.category}] (${r.slug}) ${clean.replace(/\s+/g, ' ').slice(0, 220)}`
       })
       .filter(Boolean)
+  }
+
+  function rebuildCoreMemory() {
+    const rows = db.prepare(`
+      SELECT slug, category, content
+      FROM memory_entries
+      WHERE deleted_at IS NULL
+        AND locality != 'private'
+        AND category IN ('user', 'decision', 'project', 'archive')
+        AND NOT (category = 'archive' AND slug LIKE 'compaction-%')
+      ORDER BY updated_at ASC
+    `).all() as Array<{ slug: string; category: MemoryCategory; content: string }>
+    const blocks = formatCoreBlocks(rows)
     if (blocks.length === 0) {
       writeFileSync(corePath, '', { mode: 0o600 })
       return
@@ -94,44 +106,78 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     writeFileSync(corePath, bounded + '\n', { mode: 0o600 })
   }
 
+  function loadPrivateCoreMemory(): string {
+    const rows = db.prepare(`
+      SELECT slug, category, content
+      FROM memory_entries
+      WHERE deleted_at IS NULL
+        AND locality = 'private'
+        AND category IN ('user', 'decision', 'project', 'archive')
+        AND NOT (category = 'archive' AND slug LIKE 'compaction-%')
+      ORDER BY updated_at ASC
+    `).all() as Array<{ slug: string; category: MemoryCategory; content: string }>
+    const blocks = formatCoreBlocks(rows)
+    if (blocks.length === 0) return ''
+    return truncateUtf8(blocks.join('\n'), MAX_CORE_MEMORY_BYTES)
+  }
+
+  // Self-heal MEMORY.md on startup if an earlier build wrote Pi native compaction summaries into it.
+  if (existsSync(corePath)) {
+    try {
+      const existingCore = readFileSync(corePath, 'utf8')
+      if (existingCore.includes('## 会话阶段摘要 (')) {
+        rebuildCoreMemory()
+      }
+    } catch { /* ignore unreadable legacy core file */ }
+  }
+
   function loadCoreMemory(): string {
     if (!existsSync(corePath)) return ''
     return truncateUtf8(readFileSync(corePath, 'utf8').trim(), MAX_CORE_MEMORY_BYTES)
   }
 
-  function appendCoreMemory(entry: string, slug = 'core', category: MemoryCategory = 'archive') {
+  function appendCoreMemory(
+    entry: string,
+    slug = 'core',
+    category: MemoryCategory = 'archive',
+    locality: ProviderLocality = 'external',
+  ) {
     const safe = scrubSecrets(entry, getExtraSecrets()).trim()
     if (!safe) return
-    indexEntry(slug, safe, category)
+    indexEntry(slug, safe, category, locality)
     rebuildCoreMemory()
   }
 
-  function saveMemory(input: { slug: string; content: string; category?: MemoryCategory }): MemoryItem {
+  function saveMemory(input: { slug: string; content: string; category?: MemoryCategory; locality?: ProviderLocality }): MemoryItem {
     const slug = sanitizeSlug(input.slug)
     const category: MemoryCategory = input.category ?? 'general'
+    const locality: ProviderLocality = input.locality ?? 'external'
     const safe = scrubSecrets(input.content, getExtraSecrets()).trim()
     if (!safe) throw new Error('记忆内容不能为空')
     const filePath = join(memoryDir, `${slug}.md`)
-    const md = `---\nslug: ${slug}\ncategory: ${category}\nupdated: ${new Date().toISOString()}\n---\n\n${safe}\n`
+    const md = `---\nslug: ${slug}\ncategory: ${category}\nlocality: ${locality}\nupdated: ${new Date().toISOString()}\n---\n\n${safe}\n`
     writeFileSync(filePath, md, { mode: 0o600 })
-    indexEntry(slug, safe, category)
+    indexEntry(slug, safe, category, locality)
     if (category === 'user' || category === 'decision' || category === 'project' || category === 'archive') {
       rebuildCoreMemory()
     }
-    recordAudit(db, 'memory', 'memory.saved', { slug, category, bytes: Buffer.byteLength(safe, 'utf8') })
+    recordAudit(db, 'memory', 'memory.saved', { slug, category, locality, bytes: Buffer.byteLength(safe, 'utf8') })
     return { slug, category, content: safe, updatedAt: Date.now() }
   }
 
-  function forgetMemory(rawSlug: string): boolean {
+  function forgetMemory(rawSlug: string, options: { includePrivate?: boolean } = {}): boolean {
     const slug = sanitizeSlug(rawSlug)
+    const includePrivate = options.includePrivate ?? true
     const now = Date.now()
-    const res = db.prepare('UPDATE memory_entries SET deleted_at = ? WHERE slug = ? AND deleted_at IS NULL').run(now, slug)
-    db.prepare('DELETE FROM memory_fts WHERE slug = ?').run(slug)
-    const filePath = join(memoryDir, `${slug}.md`)
-    if (existsSync(filePath)) {
-      renameSync(filePath, join(trashDir, `${slug}-${now}.md`))
-    }
+    const res = includePrivate
+      ? db.prepare('UPDATE memory_entries SET deleted_at = ? WHERE slug = ? AND deleted_at IS NULL').run(now, slug)
+      : db.prepare("UPDATE memory_entries SET deleted_at = ? WHERE slug = ? AND deleted_at IS NULL AND locality != 'private'").run(now, slug)
     if (res.changes > 0) {
+      db.prepare('DELETE FROM memory_fts WHERE slug = ?').run(slug)
+      const filePath = join(memoryDir, `${slug}.md`)
+      if (existsSync(filePath)) {
+        renameSync(filePath, join(trashDir, `${slug}-${now}.md`))
+      }
       // Rebuild MEMORY.md from active entries so forgotten facts & archives NEVER leak back into prompts!
       rebuildCoreMemory()
       recordAudit(db, 'memory', 'memory.forgotten', { slug })
@@ -140,11 +186,17 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     return false
   }
 
-  function listMemories(category?: MemoryCategory, limit = 50): MemoryItem[] {
+  function listMemories(
+    category?: MemoryCategory,
+    limit = 50,
+    options: { includePrivate?: boolean } = {},
+  ): MemoryItem[] {
     const safeLimit = Math.max(1, Math.min(200, limit))
+    const includePrivate = options.includePrivate ?? true
+    const localityClause = includePrivate ? '' : " AND locality != 'private'"
     const rows = category
-      ? db.prepare('SELECT slug, category, content, updated_at FROM memory_entries WHERE deleted_at IS NULL AND category = ? ORDER BY updated_at DESC LIMIT ?').all(category, safeLimit)
-      : db.prepare('SELECT slug, category, content, updated_at FROM memory_entries WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT ?').all(safeLimit)
+      ? db.prepare(`SELECT slug, category, content, updated_at FROM memory_entries WHERE deleted_at IS NULL${localityClause} AND category = ? ORDER BY updated_at DESC LIMIT ?`).all(category, safeLimit)
+      : db.prepare(`SELECT slug, category, content, updated_at FROM memory_entries WHERE deleted_at IS NULL${localityClause} ORDER BY updated_at DESC LIMIT ?`).all(safeLimit)
     return (rows as { slug: string; category: MemoryCategory; content: string; updated_at: number }[]).map(r => ({
       slug: r.slug,
       category: r.category,
@@ -274,7 +326,7 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
   async function compactSessionIfNeeded(
     mainSessionPath: string,
     thresholdBytes: number,
-    options: { llmTarget?: CompactionLlmTarget | null; afterJobSeq?: number } = {},
+    options: { llmTarget?: CompactionLlmTarget | null; afterJobSeq?: number; locality?: ProviderLocality } = {},
   ): Promise<CompactionRecord | null> {
     if (!existsSync(mainSessionPath)) return null
     const raw = readFileSync(mainSessionPath, 'utf8')
@@ -286,10 +338,11 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     const llmSummary = options.llmTarget ? await summarizeWithFastLlm(rawDigest, options.llmTarget) : null
     const finalSummary = scrubSecrets(llmSummary || rawDigest, getExtraSecrets()).trim()
 
-    const slug = `archive-${stamp}`
-    const archiveFile = `archive-${stamp}.jsonl`
+    const suffix = `${stamp}-${randomUUID().slice(0, 8)}`
+    const slug = `archive-${suffix}`
+    const archiveFile = `archive-${suffix}.jsonl`
     const summaryHeader = `## 归档摘要 (${new Date(stamp).toISOString()})\n${finalSummary}`
-    appendCoreMemory(summaryHeader, slug, 'archive')
+    appendCoreMemory(summaryHeader, slug, 'archive', options.locality ?? 'external')
 
     const archivePath = mainSessionPath.replace(/main\.jsonl$/, archiveFile)
     renameSync(mainSessionPath, archivePath)
@@ -306,6 +359,7 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
       previousBytes,
       archiveFile,
       usedLlm: !!llmSummary,
+      locality: options.locality ?? 'external',
     })
 
     return {
@@ -329,31 +383,48 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     tokensBefore?: number
     estimatedTokensAfter?: number
     afterJobSeq?: number
+    locality?: ProviderLocality
   }): CompactionRecord | null {
     const cleanSummary = scrubSecrets(input.summary, getExtraSecrets()).trim()
     if (!cleanSummary) return null
     const stamp = Date.now()
-    const slug = `compaction-${stamp}`
-    const archiveFile = input.archiveFile?.trim() || `pi-compaction-${stamp}`
-    indexEntry(slug, `## 会话阶段摘要 (${new Date(stamp).toISOString()})\n${cleanSummary}`, 'archive')
+    const uniqueSuffix = `${stamp}-${randomUUID().slice(0, 8)}`
+    const slug = `compaction-${uniqueSuffix}`
+    const archiveFile = input.archiveFile?.trim() || `pi-compaction-${uniqueSuffix}`
+    const locality: ProviderLocality = input.locality ?? 'external'
 
     const seqRow = db.prepare(
       "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM jobs WHERE status IN ('completed', 'failed', 'cancelled')",
     ).get() as { max_seq: number }
     const afterJobSeq = input.afterJobSeq ?? Number(seqRow.max_seq)
-    const inserted = db.prepare(
-      'INSERT INTO compactions (after_job_seq, summary, archive_file, created_at) VALUES (?, ?, ?, ?)',
-    ).run(afterJobSeq, cleanSummary, archiveFile, stamp)
+
+    let insertedId = 0
+    db.exec('SAVEPOINT dao_native_compaction')
+    try {
+      indexEntry(slug, `## 会话阶段摘要 (${new Date(stamp).toISOString()})\n${cleanSummary}`, 'archive', locality)
+      const inserted = db.prepare(
+        'INSERT INTO compactions (after_job_seq, summary, archive_file, created_at) VALUES (?, ?, ?, ?)',
+      ).run(afterJobSeq, cleanSummary, archiveFile, stamp)
+      insertedId = Number(inserted.lastInsertRowid)
+      db.exec('RELEASE SAVEPOINT dao_native_compaction')
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK TO SAVEPOINT dao_native_compaction')
+        db.exec('RELEASE SAVEPOINT dao_native_compaction')
+      } catch { /* ignore */ }
+      throw err
+    }
 
     recordAudit(db, 'system', 'session.compacted', {
       mode: 'pi-native',
       archiveFile,
+      locality,
       tokensBefore: input.tokensBefore ?? null,
       estimatedTokensAfter: input.estimatedTokensAfter ?? null,
     })
 
     return {
-      id: Number(inserted.lastInsertRowid),
+      id: insertedId,
       afterJobSeq,
       summary: cleanSummary,
       archiveFile,
@@ -380,10 +451,16 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     }))
   }
 
-  function searchMemory(query: string, limit = 5): { slug: string; content: string }[] {
+  function searchMemory(
+    query: string,
+    limit = 5,
+    options: { includePrivate?: boolean } = {},
+  ): { slug: string; content: string }[] {
     const trimmed = query.trim()
     if (!trimmed) return []
     const safeLimit = Math.max(1, Math.min(20, limit))
+    const includePrivate = options.includePrivate ?? true
+    const localityClause = includePrivate ? '' : " AND e.locality != 'private'"
     try {
       const ftsQuery = trimmed
         .split(/\s+/)
@@ -391,22 +468,36 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
         .map(token => `"${token.replaceAll('"', '')}"`)
         .join(' AND ')
       if (ftsQuery) {
-        const rows = db.prepare(
-          'SELECT slug, content FROM memory_fts WHERE memory_fts MATCH ? LIMIT ?',
-        ).all(ftsQuery, safeLimit) as { slug: string; content: string }[]
+        const rows = db.prepare(`
+          SELECT f.slug, f.content
+          FROM memory_fts f
+          JOIN memory_entries e ON e.slug = f.slug
+          WHERE e.deleted_at IS NULL${localityClause}
+            AND memory_fts MATCH ?
+          LIMIT ?
+        `).all(ftsQuery, safeLimit) as { slug: string; content: string }[]
         if (rows.length) return rows
       }
     } catch {
       // Fallback to substring search for short CJK fragments.
     }
-    return db.prepare(
-      'SELECT slug, content FROM memory_entries WHERE deleted_at IS NULL AND content LIKE ? ORDER BY updated_at DESC LIMIT ?',
-    ).all(`%${trimmed}%`, safeLimit) as { slug: string; content: string }[]
+    return db.prepare(`
+      SELECT slug, content
+      FROM memory_entries e
+      WHERE e.deleted_at IS NULL${localityClause}
+        AND e.content LIKE ?
+      ORDER BY e.updated_at DESC
+      LIMIT ?
+    `).all(`%${trimmed}%`, safeLimit) as { slug: string; content: string }[]
   }
 
-  function buildPromptAppendix(): string[] {
+  function buildPromptAppendix(options: { includePrivate?: boolean } = {}): string[] {
     const appendix: string[] = []
-    const core = loadCoreMemory()
+    const externalCore = loadCoreMemory()
+    const privateCore = options.includePrivate ? loadPrivateCoreMemory() : ''
+    const core = externalCore && privateCore
+      ? `${externalCore}\n${privateCore}`
+      : (externalCore || privateCore)
     if (core) {
       appendix.push(`以下是已归档的长期记忆与前序会话摘要（可使用 memory_search 检索更多细节，使用 memory_save 记录重要事实）：\n${core}`)
     }

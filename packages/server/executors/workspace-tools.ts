@@ -30,6 +30,148 @@ export const DEFAULT_BASH_MAX_LINES = 200
 export const DEFAULT_READ_TEXT_MAX_LINES = 500
 export const DEFAULT_READ_TEXT_MAX_BYTES = 16 * 1024
 const MAX_BASH_CAPTURE_BYTES = 2 * 1024 * 1024
+const DAO_TMP_LOG_RE = /^cmd-[a-zA-Z0-9_-]{1,12}-[0-9a-f]{8}\.log$/
+
+function decodeUtf8HeadBuffer(buf: Buffer): string {
+  if (buf.length === 0) return ''
+  // Trim trailing incomplete UTF-8 multi-byte sequence if the byte cut landed mid-character.
+  let end = buf.length
+  let cont = 0
+  while (end > 0 && cont < 3 && (buf[end - 1]! & 0xc0) === 0x80) {
+    end -= 1
+    cont += 1
+  }
+  if (end > 0) {
+    const lead = buf[end - 1]!
+    let expected = 1
+    if ((lead & 0xe0) === 0xc0) expected = 2
+    else if ((lead & 0xf0) === 0xe0) expected = 3
+    else if ((lead & 0xf8) === 0xf0) expected = 4
+    if (expected > cont + 1) {
+      end -= 1
+    } else {
+      end = buf.length
+    }
+  }
+  return buf.subarray(0, end).toString('utf8')
+}
+
+function decodeUtf8TailBuffer(buf: Buffer): string {
+  if (buf.length === 0) return ''
+  // Skip leading UTF-8 continuation bytes if the ring cut landed mid-character.
+  let start = 0
+  while (start < buf.length && start < 4 && (buf[start]! & 0xc0) === 0x80) {
+    start += 1
+  }
+  return buf.subarray(start).toString('utf8')
+}
+
+/**
+ * Capture up to `maxBytes` of shell output while preserving BOTH the opening head and the
+ * real trailing tail when output exceeds the cap (critical for build/test summaries at exit).
+ */
+export function createBashOutputCapture(maxBytes = MAX_BASH_CAPTURE_BYTES) {
+  const safeMax = Math.max(1024, maxBytes)
+  const headLimit = Math.floor(safeMax / 2)
+  const tailLimit = safeMax - headLimit
+  const headChunks: Buffer[] = []
+  let headBytes = 0
+  const tailChunks: Buffer[] = []
+  let tailBytes = 0
+  let totalRawBytes = 0
+  let overflowed = false
+
+  return {
+    push(chunk: Buffer) {
+      if (chunk.length === 0) return
+      totalRawBytes += chunk.length
+      let rest = chunk
+      if (headBytes < headLimit) {
+        const take = Math.min(rest.length, headLimit - headBytes)
+        headChunks.push(rest.subarray(0, take))
+        headBytes += take
+        rest = rest.subarray(take)
+      }
+      if (rest.length === 0) return
+      if (rest.length >= tailLimit) {
+        overflowed = overflowed || tailBytes > 0 || rest.length > tailLimit
+        tailChunks.length = 0
+        tailChunks.push(rest.subarray(rest.length - tailLimit))
+        tailBytes = tailLimit
+        return
+      }
+      tailChunks.push(rest)
+      tailBytes += rest.length
+      while (tailBytes > tailLimit && tailChunks.length > 0) {
+        overflowed = true
+        const excess = tailBytes - tailLimit
+        const first = tailChunks[0]!
+        if (first.length <= excess) {
+          tailChunks.shift()
+          tailBytes -= first.length
+        } else {
+          tailChunks[0] = first.subarray(excess)
+          tailBytes -= excess
+        }
+      }
+    },
+    finalize(): { text: string; overflowed: boolean; totalRawBytes: number } {
+      if (totalRawBytes === 0) return { text: '', overflowed: false, totalRawBytes: 0 }
+      if (!overflowed) {
+        return {
+          text: Buffer.concat([...headChunks, ...tailChunks]).toString('utf8'),
+          overflowed: false,
+          totalRawBytes,
+        }
+      }
+      const headText = decodeUtf8HeadBuffer(Buffer.concat(headChunks))
+      const tailText = decodeUtf8TailBuffer(Buffer.concat(tailChunks))
+      const omittedKb = Math.max(0, (totalRawBytes - headBytes - tailBytes) / 1024).toFixed(1)
+      return {
+        text: `${headText}\n[dao: 命令原始输出超过 ${(safeMax / (1024 * 1024)).toFixed(1)} MB 捕获上限，已保留前部与尾部输出，中间约 ${omittedKb} KB 已省略]\n${tailText}`,
+        overflowed: true,
+        totalRawBytes,
+      }
+    },
+  }
+}
+
+function detectImageMimeFromBuffer(header: Buffer): string | null {
+  const bytesRead = header.length
+  if (bytesRead >= 8 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47
+    && header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a) {
+    return 'image/png'
+  }
+  if (bytesRead >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+    return 'image/jpeg'
+  }
+  if (bytesRead >= 6 && header.subarray(0, 4).toString('ascii') === 'GIF8'
+    && (header[4] === 0x37 || header[4] === 0x39) && header[5] === 0x61) {
+    return 'image/gif'
+  }
+  if (bytesRead >= 12 && header.subarray(0, 4).toString('ascii') === 'RIFF'
+    && header.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp'
+  }
+  if (bytesRead >= 2 && header[0] === 0x42 && header[1] === 0x4d) {
+    return 'image/bmp'
+  }
+  return null
+}
+
+function mapSafeWorkspaceFsError(err: unknown, rootPath?: string): Error {
+  const code = (err as NodeJS.ErrnoException | null | undefined)?.code
+  if (code === 'ENOENT' || code === 'ENOTDIR') return new Error('找不到文件')
+  if (code === 'ELOOP') return new Error('工作区禁止链接或特殊文件')
+  if (code === 'EISDIR') return new Error('目标为目录，不是文件')
+  if (code === 'EACCES' || code === 'EPERM') return new Error('无权限读取该文件')
+  if (err instanceof Error) {
+    if (!code && (!rootPath || !err.message.includes(rootPath))) {
+      return err
+    }
+  }
+  return new Error('读取文件失败')
+}
 
 export interface ReadDedupEntry {
   sha256: string
@@ -113,7 +255,7 @@ function sliceUtf8Tail(text: string, maxBytes: number): string {
  */
 export function compactBashOutput(
   rawOutput: string,
-  options: { maxBytes?: number; maxLines?: number; fullLogHintPath?: string } = {},
+  options: { maxBytes?: number; maxLines?: number; fullLogHintPath?: string; partialCapture?: boolean } = {},
 ): { text: string; truncated: boolean } {
   const maxBytes = options.maxBytes ?? DEFAULT_BASH_MAX_BYTES
   const maxLines = options.maxLines ?? DEFAULT_BASH_MAX_LINES
@@ -145,7 +287,9 @@ export function compactBashOutput(
   const totalKb = (totalBytes / 1024).toFixed(1)
   const omittedKb = (omittedBytes / 1024).toFixed(1)
   const logHint = options.fullLogHintPath
-    ? `；完整输出已保存至 ${options.fullLogHintPath}，可用 sed/tail/grep 查看所需片段，无需重新执行命令`
+    ? (options.partialCapture
+        ? `；首尾捕获片段已保存至 ${options.fullLogHintPath}（原始输出超过捕获上限，中间部分未保留），可用 sed/tail/grep 查看`
+        : `；完整输出已保存至 ${options.fullLogHintPath}，可用 sed/tail/grep 查看所需片段，无需重新执行命令`)
     : ''
   const marker = `\n\n... [输出已截断：省略中间 ${omittedLines} 行 / 约 ${omittedKb} KB，总计 ${lines.length} 行 / ${totalKb} KB${logHint}] ...\n\n`
   return {
@@ -190,28 +334,32 @@ function saveTruncatedBashLog(
       closeSync(fd)
     }
 
-    // Best-effort prune old command logs strictly inside realTmpDir using lstat (never following symlinks).
-    const existing = readdirSync(realTmpDir)
-      .filter(f => f.startsWith('cmd-') && f.endsWith('.log'))
-      .map(f => {
-        const p = join(realTmpDir, f)
+    // Best-effort prune old Dao-owned command logs strictly inside realTmpDir using lstat (never deleting the file just written).
+    const candidates = readdirSync(realTmpDir)
+      .filter(f => f !== filename && DAO_TMP_LOG_RE.test(f))
+      .slice(0, 200)
+    if (candidates.length > 39) {
+      const existing = candidates
+        .map(f => {
+          const p = join(realTmpDir, f)
+          try {
+            const st = lstatSync(p)
+            if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) return null
+            return { p, mtime: st.mtimeMs }
+          } catch {
+            return null
+          }
+        })
+        .filter((x): x is { p: string; mtime: number } => Boolean(x))
+        .sort((a, b) => b.mtime - a.mtime)
+      for (const stale of existing.slice(39)) {
         try {
-          const st = lstatSync(p)
-          if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) return null
-          return { p, mtime: st.mtimeMs }
-        } catch {
-          return null
-        }
-      })
-      .filter((x): x is { p: string; mtime: number } => Boolean(x))
-      .sort((a, b) => b.mtime - a.mtime)
-    for (const stale of existing.slice(40)) {
-      try {
-        const st = lstatSync(stale.p)
-        if (st.isFile() && !st.isSymbolicLink() && st.nlink === 1 && dirname(realpathSync(stale.p)) === realTmpDir) {
-          unlinkSync(stale.p)
-        }
-      } catch { /* ignore */ }
+          const st = lstatSync(stale.p)
+          if (st.isFile() && !st.isSymbolicLink() && st.nlink === 1 && dirname(realpathSync(stale.p)) === realTmpDir) {
+            unlinkSync(stale.p)
+          }
+        } catch { /* ignore */ }
+      }
     }
     return `.dao-tmp/${filename}`
   } catch {
@@ -359,41 +507,58 @@ export function createWorkspaceTools(options: {
     return info
   }
 
+  async function readVerifiedWorkspaceSnapshot(logicalPath: string) {
+    hooks.onActivity()
+    const info = inspectFile(logicalPath)
+    if (info.version === undefined) throw new Error('找不到文件')
+    let fh: Awaited<ReturnType<typeof open>>
+    try {
+      fh = await open(info.file, constants.O_RDONLY | constants.O_NOFOLLOW)
+    } catch (err) {
+      throw mapSafeWorkspaceFsError(err, root)
+    }
+    try {
+      const fst = await fh.stat()
+      if (!fst.isFile() || fst.nlink !== 1) throw new Error('工作区禁止链接或特殊文件')
+      if (fst.size > maxFileBytes) throw new Error(`文件超过允许上限 (${maxFileBytes} B)`)
+      const buffer = await fh.readFile()
+      if (buffer.length > maxFileBytes) throw new Error(`文件超过允许上限 (${maxFileBytes} B)`)
+      const mime = detectImageMimeFromBuffer(buffer)
+      return { info, buffer, mime }
+    } catch (err) {
+      throw mapSafeWorkspaceFsError(err, root)
+    } finally {
+      await fh.close()
+    }
+  }
+
   const read = {
     async access(path: string) {
       hooks.onActivity()
       if (inspectFile(path).version === undefined) throw new Error('找不到文件')
     },
-    readFile: (path: string) => {
-      hooks.onActivity()
-      return readFile(inspectFile(path).file, { flag: constants.O_RDONLY | constants.O_NOFOLLOW })
+    async readFile(path: string) {
+      const snapshot = await readVerifiedWorkspaceSnapshot(path)
+      return snapshot.buffer
     },
     async detectImageMimeType(path: string): Promise<string | null> {
       hooks.onActivity()
       const info = inspectFile(path)
-      const fh = await open(info.file, constants.O_RDONLY | constants.O_NOFOLLOW)
+      if (info.version === undefined) throw new Error('找不到文件')
+      let fh: Awaited<ReturnType<typeof open>>
       try {
+        fh = await open(info.file, constants.O_RDONLY | constants.O_NOFOLLOW)
+      } catch (err) {
+        throw mapSafeWorkspaceFsError(err, root)
+      }
+      try {
+        const fst = await fh.stat()
+        if (!fst.isFile() || fst.nlink !== 1) throw new Error('工作区禁止链接或特殊文件')
         const header = Buffer.alloc(16)
         const { bytesRead } = await fh.read(header, 0, 16, 0)
-        if (bytesRead >= 8 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47
-          && header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a) {
-          return 'image/png'
-        }
-        if (bytesRead >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
-          return 'image/jpeg'
-        }
-        if (bytesRead >= 6 && header.subarray(0, 4).toString('ascii') === 'GIF8'
-          && (header[4] === 0x37 || header[4] === 0x39) && header[5] === 0x61) {
-          return 'image/gif'
-        }
-        if (bytesRead >= 12 && header.subarray(0, 4).toString('ascii') === 'RIFF'
-          && header.subarray(8, 12).toString('ascii') === 'WEBP') {
-          return 'image/webp'
-        }
-        if (bytesRead >= 2 && header[0] === 0x42 && header[1] === 0x4d) {
-          return 'image/bmp'
-        }
-        return null
+        return detectImageMimeFromBuffer(header.subarray(0, bytesRead))
+      } catch (err) {
+        throw mapSafeWorkspaceFsError(err, root)
       } finally {
         await fh.close()
       }
@@ -574,40 +739,32 @@ export function createWorkspaceTools(options: {
         }
       }, heartbeatIntervalMs)
       heartbeat.unref?.()
-      const chunks: Buffer[] = []
-      let capturedBytes = 0
-      let captureOverflow = false
+      const capture = createBashOutputCapture(MAX_BASH_CAPTURE_BYTES)
       try {
         const res = await baseBashOps.exec(command, logicalCwd, {
           ...execOpts,
           onData(chunk) {
             hooks.onActivity()
-            if (capturedBytes < MAX_BASH_CAPTURE_BYTES) {
-              const remaining = MAX_BASH_CAPTURE_BYTES - capturedBytes
-              if (chunk.length <= remaining) {
-                chunks.push(chunk)
-                capturedBytes += chunk.length
-              } else {
-                chunks.push(chunk.subarray(0, remaining))
-                capturedBytes += remaining
-                captureOverflow = true
-              }
-            } else {
-              captureOverflow = true
-            }
+            capture.push(chunk)
           },
         })
         hooks.onActivity()
         return res
       } finally {
         clearInterval(heartbeat)
-        if (chunks.length > 0) {
-          const rawCombined = Buffer.concat(chunks).toString('utf8')
-            + (captureOverflow ? '\n[dao: 命令原始输出超过 2 MB 捕获上限，后续字节已丢弃]\n' : '')
-          const overLimit = Buffer.byteLength(rawCombined, 'utf8') > DEFAULT_BASH_MAX_BYTES
-            || rawCombined.split('\n').length > DEFAULT_BASH_MAX_LINES
-          const fullLogHintPath = overLimit ? saveTruncatedBashLog(root, jobId, rawCombined, getSecrets()) : undefined
-          const compacted = compactBashOutput(rawCombined, { fullLogHintPath })
+        const captured = capture.finalize()
+        if (captured.text.length > 0) {
+          // Always scrub secrets across the full reassembled output BEFORE BOTH spilling logs
+          // and returning compacted output to the model so cross-chunk secrets never leak.
+          const secretsNow = getSecrets()
+          const scrubbedCombined = scrubSecrets(captured.text, secretsNow)
+          const overLimit = Buffer.byteLength(scrubbedCombined, 'utf8') > DEFAULT_BASH_MAX_BYTES
+            || scrubbedCombined.split('\n').length > DEFAULT_BASH_MAX_LINES
+          const fullLogHintPath = overLimit ? saveTruncatedBashLog(root, jobId, scrubbedCombined, secretsNow) : undefined
+          const compacted = compactBashOutput(scrubbedCombined, {
+            fullLogHintPath,
+            partialCapture: captured.overflowed,
+          })
           execOpts.onData(Buffer.from(compacted.text, 'utf8'))
         }
       }
@@ -673,23 +830,13 @@ export function createWorkspaceTools(options: {
       if (!rawPath) {
         return baseReadTool.execute(toolCallId, rawParams, signal, onUpdate, extCtx)
       }
-      // Always execute security & path guard checks before consulting any deduplication cache.
-      const info = inspectFile(rawPath)
-      if (info.version === undefined) throw new Error('找不到文件')
-      const mime = await read.detectImageMimeType(rawPath)
+      // Single verified FD snapshot drives MIME detection, SHA-256 deduplication, and returned content,
+      // eliminating hash/body TOCTOU skew and sanitizing all FS errors before they can reach the model.
+      const { info, buffer, mime } = await readVerifiedWorkspaceSnapshot(rawPath)
       const isImage = Boolean(mime)
       let sha256: string | null = null
       if (readDedup) {
-        const fh = await open(info.file, constants.O_RDONLY | constants.O_NOFOLLOW)
-        try {
-          const fst = await fh.stat()
-          if (!fst.isFile() || fst.nlink !== 1) throw new Error('工作区禁止链接或特殊文件')
-          if (fst.size > maxFileBytes) throw new Error(`文件超过允许上限 (${maxFileBytes} B)`)
-          const buf = await fh.readFile()
-          sha256 = createHash('sha256').update(buf).digest('hex')
-        } finally {
-          await fh.close()
-        }
+        sha256 = createHash('sha256').update(buffer).digest('hex')
         const dedupKey = isImage
           ? `${info.name}|img`
           : `${info.name}|${params.offset ?? 1}|${params.limit ?? 'default'}`
@@ -709,7 +856,15 @@ export function createWorkspaceTools(options: {
       const effectiveParams = (!isImage && !explicitLimit)
         ? { ...params, limit: DEFAULT_READ_TEXT_MAX_LINES }
         : params
-      const result = await baseReadTool.execute(toolCallId, effectiveParams, signal, onUpdate, extCtx)
+      const snapshotReadTool = defineTool(createReadToolDefinition(WORKSPACE_CWD, {
+        operations: {
+          access: async () => {},
+          detectImageMimeType: async () => mime,
+          readFile: async () => buffer,
+        },
+        autoResizeImages: false,
+      }))
+      const result = await snapshotReadTool.execute(toolCallId, effectiveParams, signal, onUpdate, extCtx)
 
       // Apply 16 KiB soft cap on default (unbounded) text reads so huge single-line JSON/logs do not flood context.
       let finalResult = result
