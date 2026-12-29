@@ -73,7 +73,9 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     const rows = db.prepare(`
       SELECT slug, category, content
       FROM memory_entries
-      WHERE deleted_at IS NULL AND category IN ('user', 'decision', 'project', 'archive')
+      WHERE deleted_at IS NULL
+        AND category IN ('user', 'decision', 'project', 'archive')
+        AND NOT (category = 'archive' AND slug LIKE 'compaction-%')
       ORDER BY updated_at ASC
     `).all() as Array<{ slug: string; category: MemoryCategory; content: string }>
     const blocks = rows

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -155,7 +155,8 @@ test('P0-1 & P0-2: synthetic merged turns write zero usage and getEntries() usag
   assert.equal(fetched?.attempts?.[0]?.reasoningTokens, 300)
   await timeline.stop()
 
-  // 3. Verify recordNativeCompaction indexes into FTS + compactions table WITHOUT polluting MEMORY.md.
+  // 3. Verify recordNativeCompaction indexes into FTS + compactions table WITHOUT polluting MEMORY.md
+  //    even after subsequent saveMemory()/forgetMemory() triggers rebuildCoreMemory()!
   memory.saveMemory({ slug: 'pref-1', category: 'user', content: '偏好简洁中文' })
   const coreBefore = memory.loadCoreMemory()
   const compRec = memory.recordNativeCompaction({
@@ -165,6 +166,8 @@ test('P0-1 & P0-2: synthetic merged turns write zero usage and getEntries() usag
   })
   assert.ok(compRec)
   assert.equal(memory.loadCoreMemory(), coreBefore, 'native compaction must NOT duplicate into MEMORY.md')
+  memory.saveMemory({ slug: 'pref-2', category: 'user', content: '保持客观直白' })
+  assert.doesNotMatch(memory.loadCoreMemory(), /原生压缩摘要/, 'rebuildCoreMemory must never pull compaction-* entries into MEMORY.md')
   assert.ok(memory.searchMemory('Alpha').length > 0, 'native compaction summary must remain FTS searchable')
   assert.ok(!memory.searchMemory('Alpha')[0]!.content.includes('sk-1234567890abcdef1234'))
 })
@@ -395,4 +398,143 @@ test('P1: bash output compaction, .dao-tmp log spill, read dedup + 16 KiB defaul
   assert.ok(loopNudge && /连续 3 次/.test(loopNudge))
   // Cooldown prevents immediate spam on 4th repeat
   assert.equal(guard.inspectToolResult('grep', { pattern: 'foo' }, 'none'), null)
+})
+
+test('Audit hardening: .dao-tmp symlink escape blocked, missing read hides host path, emoji slice valid, retry accumulates usage', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dao-audit-hard-'))
+  const workspace = join(dataDir, 'workspace')
+  const outside = join(dataDir, 'outside-secret')
+  mkdirSync(workspace, { recursive: true })
+  mkdirSync(outside, { recursive: true })
+  writeFileSync(join(outside, 'cmd-keep.log'), 'important-control-plane-file')
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }))
+
+  // 1. Symlink .dao-tmp -> outside MUST NOT write or delete anything outside workspace
+  symlinkSync(outside, join(workspace, '.dao-tmp'))
+  const secretToken = 'secret-audit-token-987654321'
+  const readDedup = createReadDedupCache()
+  const tools = createWorkspaceTools({
+    root: workspace,
+    dataDir,
+    jobId: 'job-sym',
+    mode: 'autonomous',
+    readDedup,
+    hooks: {
+      signal: AbortSignal.timeout(10_000),
+      onText() {},
+      onActivity() {},
+      onCheckpoint() {},
+      approve: async () => true,
+    },
+    getSecrets: () => [secretToken],
+    onSideEffect() {},
+  })
+  const bashTool = tools.find(tool => tool.name === 'bash')!
+  const readTool = tools.find(tool => tool.name === 'read')!
+
+  const symBash = await bashTool.execute(
+    'b-sym',
+    { command: `seq 1 300 | awk '{print "line-" $1 " ${secretToken} abcdefghijklmnopqrstuvwxyz"}'` },
+    AbortSignal.timeout(5000),
+    undefined,
+    {} as never,
+  )
+  const symText = (symBash.content[0] as { text: string }).text
+  assert.doesNotMatch(symText, /\.dao-tmp\/cmd-/, 'must refuse saving bash log when .dao-tmp is a symlink')
+  assert.deepEqual(readdirSync(outside), ['cmd-keep.log'], 'must never write into symlinked outside directory')
+
+  // Replace symlink with real directory and verify secrets are scrubbed in saved .dao-tmp log too
+  unlinkSync(join(workspace, '.dao-tmp'))
+  await bashTool.execute(
+    'b-real',
+    { command: `seq 1 300 | awk '{print "line-" $1 " ${secretToken} abcdefghijklmnopqrstuvwxyz"}'` },
+    AbortSignal.timeout(5000),
+    undefined,
+    {} as never,
+  )
+  const realLogs = readdirSync(join(workspace, '.dao-tmp')).filter(f => f.startsWith('cmd-'))
+  assert.equal(realLogs.length, 1)
+  assert.doesNotMatch(readFileSync(join(workspace, '.dao-tmp', realLogs[0]!), 'utf8'), new RegExp(secretToken))
+
+  // 2. Missing file in smartReadTool throws generic error WITHOUT leaking host path
+  await assert.rejects(
+    readTool.execute('r-miss', { path: 'does-not-exist.txt' }, AbortSignal.timeout(5000), undefined, {} as never),
+    err => {
+      const msg = err instanceof Error ? err.message : String(err)
+      assert.equal(msg, '找不到文件')
+      assert.ok(!msg.includes(dataDir))
+      return true
+    },
+  )
+
+  // 3. Emoji surrogate pairs are never split into lone surrogates by compactBashOutput
+  const emojiHeavy = '🚀🎉🔥'.repeat(2000)
+  const emojiCompact = compactBashOutput(emojiHeavy, { maxBytes: 4096, maxLines: 10 })
+  assert.equal(emojiCompact.truncated, true)
+  const loneSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+  assert.equal(loneSurrogateRe.test(emojiCompact.text), false, 'compacted UTF-16 string must remain well-formed without lone surrogates')
+
+  // 4. Multi-attempt retry accumulates job_usage across attempts while keeping per-attempt stats separate
+  const db = openDatabase(dataDir)
+  const memory = createMemoryStore(db, dataDir)
+  let reqIdx = 0
+  const retryServer = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    reqIdx++
+    if (reqIdx === 1) {
+      // Attempt 1, step 1: read-only ls tool call with usage (no side effect!)
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ id: 'r1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'ls', arguments: '{}' } }] }, finish_reason: null }] })}\n\n`)
+      res.write(`data: ${JSON.stringify({ id: 'r1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200 } })}\n\n`)
+      res.end('data: [DONE]\n\n')
+      return
+    }
+    if (reqIdx === 2) {
+      // Attempt 1, step 2: transient 503 triggers retry!
+      res.writeHead(503).end('transient upstream 503')
+      return
+    }
+    // Attempt 2 succeeds with fresh usage
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    res.write(`data: ${JSON.stringify({ id: 'r3', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: '重试后成功' }, finish_reason: null }] })}\n\n`)
+    res.write(`data: ${JSON.stringify({ id: 'r3', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 600, completion_tokens: 100, total_tokens: 700 } })}\n\n`)
+    res.end('data: [DONE]\n\n')
+  })
+  await new Promise<void>(done => retryServer.listen(0, '127.0.0.1', done))
+  t.after(() => {
+    db.close()
+    retryServer.close()
+    retryServer.closeAllConnections()
+  })
+  const addr = retryServer.address()
+  assert(addr && typeof addr !== 'string')
+
+  const adapter = createPiAdapter({
+    dataDir,
+    apiKey: 'test-key',
+    baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+    model: 'local-test',
+    retryDelaysMs: [10],
+    memory,
+    logError() {},
+  })
+  const emittedUsages: JobUsage[] = []
+  const emittedAttempts: JobAttempt[] = []
+  await adapter.run({ jobId: 'j-retry-usage', prompt: '列目录' }, {
+    signal: AbortSignal.timeout(10_000),
+    onText() {},
+    onActivity() {},
+    onCheckpoint() {},
+    onUsage: u => emittedUsages.push(u),
+    onAttempt: a => emittedAttempts.push(a),
+    approve: async () => false,
+  })
+  assert.equal(emittedAttempts.length, 2)
+  assert.equal(emittedAttempts[0]?.status, 'failed')
+  assert.equal(emittedAttempts[0]?.inputTokens, 1000)
+  assert.equal(emittedAttempts[1]?.status, 'ok')
+  assert.equal(emittedAttempts[1]?.inputTokens, 600)
+  const finalUsage = emittedUsages.at(-1)!
+  assert.equal(finalUsage.inputTokens, 1600, 'job_usage must accumulate failed + succeeded attempts')
+  assert.equal(finalUsage.outputTokens, 300)
 })

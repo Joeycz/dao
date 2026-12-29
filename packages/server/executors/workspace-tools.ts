@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, lstatSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, unlinkSync, writeSync } from 'node:fs'
 import { open, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import {
@@ -82,6 +82,11 @@ function sliceUtf8Head(text: string, maxBytes: number): string {
     if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) lo = mid
     else hi = mid - 1
   }
+  // Never end on a lone high surrogate (0xD800–0xDBFF).
+  if (lo > 0) {
+    const code = text.charCodeAt(lo - 1)
+    if (code >= 0xd800 && code <= 0xdbff) lo -= 1
+  }
   return text.slice(0, lo)
 }
 
@@ -93,6 +98,11 @@ function sliceUtf8Tail(text: string, maxBytes: number): string {
     const mid = (lo + hi) >> 1
     if (Buffer.byteLength(text.slice(mid), 'utf8') <= maxBytes) hi = mid
     else lo = mid + 1
+  }
+  // Never start on a lone low surrogate (0xDC00–0xDFFF).
+  if (lo < text.length) {
+    const code = text.charCodeAt(lo)
+    if (code >= 0xdc00 && code <= 0xdfff) lo += 1
   }
   return text.slice(lo)
 }
@@ -144,25 +154,64 @@ export function compactBashOutput(
   }
 }
 
-function saveTruncatedBashLog(workspaceRoot: string, jobId: string, fullText: string): string | undefined {
+function saveTruncatedBashLog(
+  workspaceRoot: string,
+  jobId: string,
+  fullText: string,
+  secrets: string[] = [],
+): string | undefined {
   try {
-    const tmpDir = join(workspaceRoot, '.dao-tmp')
-    mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
+    const realRoot = realpathSync(workspaceRoot)
+    const tmpDir = join(realRoot, '.dao-tmp')
+    const existingDirStat = lstatSync(tmpDir, { throwIfNoEntry: false })
+    if (existingDirStat) {
+      // Refuse to touch .dao-tmp if sandbox replaced it with a symlink or non-directory.
+      if (existingDirStat.isSymbolicLink() || !existingDirStat.isDirectory()) return undefined
+    } else {
+      mkdirSync(tmpDir, { mode: 0o700 })
+    }
+    const verifiedDirStat = lstatSync(tmpDir, { throwIfNoEntry: false })
+    if (!verifiedDirStat || verifiedDirStat.isSymbolicLink() || !verifiedDirStat.isDirectory()) return undefined
+    const realTmpDir = realpathSync(tmpDir)
+    if (realTmpDir !== join(realRoot, '.dao-tmp')) return undefined
+
     const safeJob = jobId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'job'
     const filename = `cmd-${safeJob}-${randomUUID().slice(0, 8)}.log`
-    const fullPath = join(tmpDir, filename)
-    writeFileSync(fullPath, fullText, { mode: 0o600 })
-    // Best-effort prune old command logs (keep newest 40) so .dao-tmp stays bounded.
-    const existing = readdirSync(tmpDir)
+    const fullPath = join(realTmpDir, filename)
+    const scrubbed = scrubSecrets(fullText, secrets)
+    const fd = openSync(fullPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+    try {
+      const payload = Buffer.from(scrubbed, 'utf8')
+      let offset = 0
+      while (offset < payload.length) {
+        offset += writeSync(fd, payload, offset, payload.length - offset)
+      }
+    } finally {
+      closeSync(fd)
+    }
+
+    // Best-effort prune old command logs strictly inside realTmpDir using lstat (never following symlinks).
+    const existing = readdirSync(realTmpDir)
       .filter(f => f.startsWith('cmd-') && f.endsWith('.log'))
       .map(f => {
-        const p = join(tmpDir, f)
-        try { return { p, mtime: statSync(p).mtimeMs } } catch { return null }
+        const p = join(realTmpDir, f)
+        try {
+          const st = lstatSync(p)
+          if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) return null
+          return { p, mtime: st.mtimeMs }
+        } catch {
+          return null
+        }
       })
       .filter((x): x is { p: string; mtime: number } => Boolean(x))
       .sort((a, b) => b.mtime - a.mtime)
     for (const stale of existing.slice(40)) {
-      try { rmSync(stale.p, { force: true }) } catch { /* ignore */ }
+      try {
+        const st = lstatSync(stale.p)
+        if (st.isFile() && !st.isSymbolicLink() && st.nlink === 1 && dirname(realpathSync(stale.p)) === realTmpDir) {
+          unlinkSync(stale.p)
+        }
+      } catch { /* ignore */ }
     }
     return `.dao-tmp/${filename}`
   } catch {
@@ -557,7 +606,7 @@ export function createWorkspaceTools(options: {
             + (captureOverflow ? '\n[dao: 命令原始输出超过 2 MB 捕获上限，后续字节已丢弃]\n' : '')
           const overLimit = Buffer.byteLength(rawCombined, 'utf8') > DEFAULT_BASH_MAX_BYTES
             || rawCombined.split('\n').length > DEFAULT_BASH_MAX_LINES
-          const fullLogHintPath = overLimit ? saveTruncatedBashLog(root, jobId, rawCombined) : undefined
+          const fullLogHintPath = overLimit ? saveTruncatedBashLog(root, jobId, rawCombined, getSecrets()) : undefined
           const compacted = compactBashOutput(rawCombined, { fullLogHintPath })
           execOpts.onData(Buffer.from(compacted.text, 'utf8'))
         }
@@ -626,12 +675,21 @@ export function createWorkspaceTools(options: {
       }
       // Always execute security & path guard checks before consulting any deduplication cache.
       const info = inspectFile(rawPath)
+      if (info.version === undefined) throw new Error('找不到文件')
       const mime = await read.detectImageMimeType(rawPath)
       const isImage = Boolean(mime)
       let sha256: string | null = null
       if (readDedup) {
-        const buf = await readFile(info.file, { flag: constants.O_RDONLY | constants.O_NOFOLLOW })
-        sha256 = createHash('sha256').update(buf).digest('hex')
+        const fh = await open(info.file, constants.O_RDONLY | constants.O_NOFOLLOW)
+        try {
+          const fst = await fh.stat()
+          if (!fst.isFile() || fst.nlink !== 1) throw new Error('工作区禁止链接或特殊文件')
+          if (fst.size > maxFileBytes) throw new Error(`文件超过允许上限 (${maxFileBytes} B)`)
+          const buf = await fh.readFile()
+          sha256 = createHash('sha256').update(buf).digest('hex')
+        } finally {
+          await fh.close()
+        }
         const dedupKey = isImage
           ? `${info.name}|img`
           : `${info.name}|${params.offset ?? 1}|${params.limit ?? 'default'}`

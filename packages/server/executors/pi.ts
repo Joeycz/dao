@@ -1051,19 +1051,6 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           hooks.onText(fallbackText)
         }
 
-        hooks.onUsage?.({
-          providerId: candidate.id,
-          model: candidate.model,
-          inputTokens: totalUsage.inputTokens,
-          outputTokens: totalUsage.outputTokens,
-          cacheReadTokens: totalUsage.cacheReadTokens,
-          cacheWriteTokens: totalUsage.cacheWriteTokens,
-          reasoningTokens: totalUsage.reasoningTokens,
-          requestCount: totalUsage.requestCount,
-          compactionCount: totalUsage.compactionCount,
-          durationMs: Math.max(0, Date.now() - turnStartedAt),
-        })
-
         // Commit session atomically under lock:
         // - User turn with no concurrent commits: lossless atomic rename of pending-<jobId>.jsonl -> main.jsonl.
         // - Concurrent user turn (main.jsonl advanced while running) or scheduled background run:
@@ -1159,7 +1146,23 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
 
       let hadSideEffect = false
       let totalAttempt = 0
+      let jobTotalUsage = emptyIncrementalUsage()
       let lastErrorMessage = '处理这次请求时遇到异常，请检查 AI 服务设置或稍后再试'
+
+      const emitCumulativeUsage = (candidate: ResolvedProvider) => {
+        hooks.onUsage?.({
+          providerId: candidate.id,
+          model: candidate.model,
+          inputTokens: jobTotalUsage.inputTokens,
+          outputTokens: jobTotalUsage.outputTokens,
+          cacheReadTokens: jobTotalUsage.cacheReadTokens,
+          cacheWriteTokens: jobTotalUsage.cacheWriteTokens,
+          reasoningTokens: jobTotalUsage.reasoningTokens,
+          requestCount: jobTotalUsage.requestCount,
+          compactionCount: jobTotalUsage.compactionCount,
+          durationMs: Math.max(0, Date.now() - startedAt),
+        })
+      }
 
       for (let idx = 0; idx < candidates.length; idx++) {
         const candidate = candidates[idx]!
@@ -1179,6 +1182,8 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               startedAt,
               attemptUsageHolder,
             )
+            jobTotalUsage = mergeIncrementalUsage(jobTotalUsage, tokens)
+            emitCumulativeUsage(candidate)
             hooks.onAttempt?.({
               attempt: totalAttempt,
               providerId: candidate.id,
@@ -1197,19 +1202,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
             return
           } catch (err) {
             const partial = attemptUsageHolder.value
-            if (partial.inputTokens > 0 || partial.outputTokens > 0 || partial.cacheReadTokens > 0 || partial.cacheWriteTokens > 0) {
-              hooks.onUsage?.({
-                providerId: candidate.id,
-                model: candidate.model,
-                inputTokens: partial.inputTokens,
-                outputTokens: partial.outputTokens,
-                cacheReadTokens: partial.cacheReadTokens,
-                cacheWriteTokens: partial.cacheWriteTokens,
-                reasoningTokens: partial.reasoningTokens,
-                requestCount: partial.requestCount,
-                compactionCount: partial.compactionCount,
-                durationMs: Math.max(0, Date.now() - startedAt),
-              })
+            if (partial.inputTokens > 0 || partial.outputTokens > 0 || partial.cacheReadTokens > 0 || partial.cacheWriteTokens > 0 || partial.requestCount > 0) {
+              jobTotalUsage = mergeIncrementalUsage(jobTotalUsage, partial)
+              emitCumulativeUsage(candidate)
             }
             hooks.signal.throwIfAborted()
             const classified = classifyError(err)
