@@ -17,6 +17,13 @@ const mesh = require('../packages/desktop/mesh.cjs') as {
   withSecret: (hdrs: Record<string, string>, reqUrl: string, origin: string, secret: string) => Record<string, string>
   probeAnswered: (res: { status: number; headers?: { get: (k: string) => string | null } }) => boolean
   afterWake: (opts: { online: () => boolean; probe: () => Promise<boolean>; sleep?: (ms: number) => Promise<void> }) => Promise<string>
+  recoveryBackoff: (attempt: number, random?: () => number) => number
+  createStuckTracker: (opts?: { stuckMs?: number; cooldownMs?: number; now?: () => number }) => {
+    noteUnreachable: (t?: number) => boolean
+    noteHealthy: () => void
+    noteRestart: (t?: number) => void
+  }
+  proxyEnvFromResolved: (resolved: string, baseEnv?: Record<string, string | undefined>) => Record<string, string | undefined>
   errorText: (stderr: string, code: number) => string
   freshJoinDir: (state: string) => string
   replaceState: (state: string) => void
@@ -133,4 +140,55 @@ test('Built-in Mesh: shell scripts pass bash -n and compose.http01.yaml keeps is
   assert.match(mainCjs, /onBeforeSendHeaders/)
   assert.match(mainCjs, /joinMeshServer/)
   assert.match(mainCjs, /recoverMesh/)
+  assert.match(mainCjs, /scheduleMeshRecovery/)
+  assert.match(mainCjs, /powerMonitor\.on\('suspend'/)
+  assert.match(mainCjs, /resolveProxy/)
+})
+
+test('Built-in Mesh: stuck tracker, dead-helper backoff recovery, OS proxy env, and link-local noise filtering', () => {
+  // Exponential backoff caps at 30s for dead/failed helper revival
+  assert.equal(mesh.recoveryBackoff(0, () => 0.5), 2000)
+  assert.equal(mesh.recoveryBackoff(1, () => 0.5), 4000)
+  assert.equal(mesh.recoveryBackoff(3, () => 0.5), 16000)
+  assert.equal(mesh.recoveryBackoff(8, () => 0.5), 30000)
+
+  // Stuck tracker fires only after continuous unreachable window and enforces cooldown
+  const tracker = mesh.createStuckTracker({ stuckMs: 20_000, cooldownMs: 60_000 })
+  assert.equal(tracker.noteUnreachable(1000), false)
+  assert.equal(tracker.noteUnreachable(15_000), false)
+  tracker.noteHealthy()
+  assert.equal(tracker.noteUnreachable(25_000), false)
+  assert.equal(tracker.noteUnreachable(45_000), true)
+  // Inside cooldown window -> must not spam restarts
+  assert.equal(tracker.noteUnreachable(50_000), false)
+  assert.equal(tracker.noteUnreachable(80_000), false)
+  // After cooldown expires + stuck window -> restarts again
+  assert.equal(tracker.noteUnreachable(105_000), true)
+
+  // Live macOS/OS proxy resolution maps Electron resolveProxy strings into Go proxy env vars
+  const httpProxy = mesh.proxyEnvFromResolved('PROXY 127.0.0.1:7897; DIRECT', { PATH: '/usr/bin', ALL_PROXY: 'socks5://old:1' })
+  assert.equal(httpProxy.HTTPS_PROXY, 'http://127.0.0.1:7897')
+  assert.equal(httpProxy.HTTP_PROXY, 'http://127.0.0.1:7897')
+  assert.equal(httpProxy.NO_PROXY, '127.0.0.1,localhost,::1')
+  assert.equal(httpProxy.ALL_PROXY, undefined)
+
+  const socksProxy = mesh.proxyEnvFromResolved('SOCKS5 127.0.0.1:1080', { HTTPS_PROXY: 'http://old:1' })
+  assert.equal(socksProxy.ALL_PROXY, 'socks5://127.0.0.1:1080')
+  assert.equal(socksProxy.HTTPS_PROXY, undefined)
+
+  const direct = mesh.proxyEnvFromResolved('DIRECT', { PATH: '/usr/bin' })
+  assert.equal(direct.HTTPS_PROXY, undefined)
+
+  // networkSignature ignores macOS link-local churn (fe80:: / 169.254.x.x)
+  const connectMod = require('../packages/desktop/connect.cjs') as {
+    networkSignature: (ifaces: Record<string, Array<{ internal?: boolean; family?: string; address?: string }>>) => string
+  }
+  assert.equal(
+    connectMod.networkSignature({
+      awdl0: [{ internal: false, family: 'IPv6', address: 'fe80::1234:5678' }],
+      en1: [{ internal: false, family: 'IPv4', address: '169.254.10.2' }],
+      en0: [{ internal: false, family: 'IPv4', address: '10.0.0.5' }],
+    }),
+    'en0:IPv4:10.0.0.5',
+  )
 })

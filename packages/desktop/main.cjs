@@ -118,6 +118,10 @@ function startDesktop() {
   let meshStarting = null
   let meshRestarting = null
   let meshWakeCheck = null
+  let meshRecoveryTimer = null
+  let meshRecoveryAttempt = 0
+  const meshStuck = mesh.createStuckTracker()
+  let suspended = false
   let joiningMesh = false
   let quitting = false
   let offlineInfo = null
@@ -148,6 +152,35 @@ function startDesktop() {
     return savedOrigin || ''
   }
 
+  function clearMeshRecovery() {
+    if (meshRecoveryTimer) {
+      clearTimeout(meshRecoveryTimer)
+      meshRecoveryTimer = null
+    }
+  }
+
+  async function resolveHelperEnv(controlUrl) {
+    try {
+      const resolved = await session.defaultSession.resolveProxy(controlUrl)
+      return mesh.proxyEnvFromResolved(resolved, process.env)
+    } catch {
+      return process.env
+    }
+  }
+
+  function scheduleMeshRecovery(why, { immediate = false } = {}) {
+    if (!savedMesh || quitting || joiningMesh || suspended || meshNode || meshStarting || meshRestarting) return
+    clearMeshRecovery()
+    const delay = immediate ? 0 : mesh.recoveryBackoff(meshRecoveryAttempt)
+    meshRecoveryAttempt += 1
+    if (debugMode) console.log(`[mesh] scheduling recovery (${why}) in ${delay}ms (attempt ${meshRecoveryAttempt})`)
+    meshRecoveryTimer = setTimeout(() => {
+      meshRecoveryTimer = null
+      void restartMesh(why, null)
+    }, delay)
+    meshRecoveryTimer.unref?.()
+  }
+
   async function stopMeshAndWait() {
     const node = meshNode
     meshNode = null
@@ -170,7 +203,7 @@ function startDesktop() {
       try {
         await stopMeshAndWait()
         const bin = mesh.helperPath(__dirname)
-        const free = await mesh.waitPortFree(cfg.port, 5000)
+        const free = await mesh.waitPortFree(cfg.port, 8000)
         if (quitting) return null
         let port = cfg.port
         if (!free) {
@@ -180,12 +213,14 @@ function startDesktop() {
           saveMeshConfig(cfg)
         }
         const state = mesh.stateDir(app.getPath('userData'), cfg.control)
+        const env = await resolveHelperEnv(cfg.control)
         const node = await mesh.start({
           bin,
           control: cfg.control,
           target: cfg.target,
           state,
           port,
+          env,
           log: line => { if (debugMode) console.log('[mesh]', line) },
         })
         if (quitting) {
@@ -193,10 +228,23 @@ function startDesktop() {
           return null
         }
         node.child.on('exit', () => {
-          if (meshNode === node) meshNode = null
+          if (meshNode === node) {
+            meshNode = null
+            // Unexpected helper exit (not intentional stopMeshAndWait): auto-revive with backoff.
+            if (!quitting && !joiningMesh && savedMesh) {
+              scheduleMeshRecovery('helper-exit', { immediate: false })
+            }
+          }
         })
+        const prevOrigin = activeOrigin
         meshNode = node
         activeOrigin = `http://${node.listen}`
+        meshRecoveryAttempt = 0
+        clearMeshRecovery()
+        meshStuck.noteRestart()
+        if (appWindow && !appWindow.isDestroyed() && prevOrigin && prevOrigin !== activeOrigin) {
+          void appWindow.loadURL(activeOrigin).catch(() => {})
+        }
         return node
       } finally {
         meshStarting = null
@@ -207,13 +255,18 @@ function startDesktop() {
 
   async function restartMesh(why, expectNode = meshNode) {
     if (!savedMesh || quitting || joiningMesh || meshRestarting) return
-    if (expectNode && meshNode !== expectNode) return
+    if (expectNode !== null && meshNode !== expectNode) return
+    let needsRetry = false
     meshRestarting = (async () => {
       try {
+        clearMeshRecovery()
+        meshStuck.noteRestart()
         if (debugMode) console.log(`[mesh] restarting helper (${why})`)
         await stopMeshAndWait()
         await session.defaultSession.closeAllConnections().catch(() => {})
-        await ensureMesh(savedMesh)
+        const node = await ensureMesh(savedMesh)
+        if (!node || quitting) return
+        await session.defaultSession.closeAllConnections().catch(() => {})
         if (appWindow && !appWindow.isDestroyed()) {
           startDeviceChannel(0)
         } else if (setupWindow && !setupWindow.isDestroyed() && offlineInfo && !offlineRetryPaused) {
@@ -221,22 +274,34 @@ function startDesktop() {
         }
       } catch (err) {
         if (debugMode) console.log(`[mesh] restart failed (${why}):`, err?.message || err)
+        if (err?.removed) {
+          clearMeshRecovery()
+          offlineRetryPaused = true
+          stopOfflineRetry()
+          openOnboarding({ origin: displayTargetLabel(), reason: err.message, mode: 'mesh', removed: true })
+        } else {
+          needsRetry = true
+        }
       } finally {
         meshRestarting = null
       }
     })()
     await meshRestarting
+    if (needsRetry && savedMesh && !meshNode && !quitting && !joiningMesh) {
+      scheduleMeshRecovery(`${why}-retry`, { immediate: false })
+    }
   }
 
   function recoverMesh(why = 'wake') {
-    if (!savedMesh || !meshNode || meshWakeCheck || meshRestarting || joiningMesh || quitting) return
+    if (!savedMesh || meshWakeCheck || meshRestarting || joiningMesh || quitting) return
     const node = meshNode
-    const origin = `http://${node.listen}`
+    const origin = node ? `http://${node.listen}` : null
     meshWakeCheck = (async () => {
       try {
         const verdict = await mesh.afterWake({
           online: () => net.isOnline(),
           probe: async () => {
+            if (!node || meshNode !== node || !origin) return false
             const res = await fetch(`${origin}/api/health`, {
               headers: { [mesh.HEADER]: node.secret },
               cache: 'no-store',
@@ -244,9 +309,18 @@ function startDesktop() {
             })
             return mesh.probeAnswered(res)
           },
+          probes: node ? 2 : 1,
+          gapMs: node ? 1000 : 0,
         })
-        if (verdict === 'restart' && meshNode === node && !quitting && !joiningMesh) {
-          await restartMesh(why, node)
+        if (quitting || joiningMesh) return
+        if (verdict === 'restart') {
+          if (node) {
+            if (meshNode === node) await restartMesh(why, node)
+          } else if (!meshNode) {
+            await restartMesh(why, null)
+          }
+        } else if (verdict === 'offline' && !meshNode) {
+          scheduleMeshRecovery(`${why}-offline`, { immediate: false })
         }
       } catch { /* ignore */ } finally {
         meshWakeCheck = null
@@ -444,6 +518,9 @@ function startDesktop() {
     }
 
     ;(async () => {
+      if (savedMesh && !meshNode && !quitting && !joiningMesh) {
+        scheduleMeshRecovery('channel-missing-helper', { immediate: net.isOnline() })
+      }
       const cookie = await getSessionCookieHeader(origin)
       pairedOnline = Boolean(cookie)
       if (!cookie || controller.signal.aborted) {
@@ -458,6 +535,31 @@ function startDesktop() {
           headers: { Cookie: cookie, Accept: 'text/event-stream', ...meshHeaders() },
           signal: controller.signal,
         })
+        const proxyErr = res.status === 502 ? res.headers.get(mesh.ERROR_HEADER) : null
+        if (proxyErr === 'removed') {
+          channelOnline = false
+          rebuildMenu()
+          clearMeshRecovery()
+          offlineRetryPaused = true
+          stopOfflineRetry()
+          openOnboarding({
+            origin: displayTargetLabel(),
+            reason: '这台设备已从私网中被移除，请粘贴新的 dao://join 邀请链接重新接入。',
+            mode: 'mesh',
+            removed: true,
+          })
+          return
+        }
+        if (proxyErr) {
+          channelOnline = false
+          rebuildMenu()
+          if (savedMesh && meshNode && net.isOnline() && meshStuck.noteUnreachable()) {
+            void restartMesh('stuck', meshNode)
+          }
+          scheduleReconnect(attempt)
+          return
+        }
+        meshStuck.noteHealthy()
         if (res.status === 401 || res.status === 403) {
           pairedOnline = false
           channelOnline = false
@@ -548,6 +650,13 @@ function startDesktop() {
       } catch {
         channelOnline = false
         rebuildMenu()
+        if (!controller.signal.aborted && savedMesh && !quitting && !joiningMesh) {
+          if (!meshNode) {
+            scheduleMeshRecovery('channel-refused', { immediate: false })
+          } else if (net.isOnline() && meshStuck.noteUnreachable()) {
+            void restartMesh('channel-stuck', meshNode)
+          }
+        }
         scheduleReconnect(attempt)
       }
     })()
@@ -705,7 +814,10 @@ function startDesktop() {
 
   async function reloadAppInPlace() {
     if (!appWindow || appWindow.isDestroyed() || !activeOrigin) return
+    suspended = false
     if (savedMesh && !meshNode) {
+      clearMeshRecovery()
+      meshRecoveryAttempt = 0
       try { await ensureMesh(savedMesh) } catch { /* fall through */ }
     }
     const probe = await probeServer(activeOrigin, meshHeaders())
@@ -865,6 +977,7 @@ function startDesktop() {
       if (savedMesh || (activeOrigin && activeOrigin !== origin)) {
         if (computerGuard.isGranted()) computerGuard.revoke('server-switched')
         stopDeviceChannel()
+        clearMeshRecovery()
         await stopMeshAndWait()
       }
       savedMesh = null
@@ -944,6 +1057,7 @@ function startDesktop() {
     }
     joiningMesh = true
     stopOfflineRetry()
+    clearMeshRecovery()
     const state = mesh.stateDir(app.getPath('userData'), parsedJoin.control)
     const fresh = mesh.freshJoinDir(state)
     let tempNode = null
@@ -951,6 +1065,7 @@ function startDesktop() {
       const sameControl = Boolean(savedMesh && savedMesh.control === parsedJoin.control)
       const preferredPort = sameControl ? savedMesh.port : 0
       const tempPort = await mesh.freePort(0)
+      const env = await resolveHelperEnv(parsedJoin.control)
       tempNode = await mesh.start({
         bin,
         control: parsedJoin.control,
@@ -958,6 +1073,7 @@ function startDesktop() {
         state: fresh,
         port: tempPort,
         key: parsedJoin.key,
+        env,
         log: line => { if (debugMode) console.log('[mesh-join]', line) },
       })
       const probe = await probeServer(`http://${tempNode.listen}`, { [mesh.HEADER]: tempNode.secret })
@@ -975,7 +1091,7 @@ function startDesktop() {
       stopDeviceChannel()
       await stopMeshAndWait()
       if (mesh.hasNode(state)) {
-        await mesh.logout({ bin, control: parsedJoin.control, state })
+        await mesh.logout({ bin, control: parsedJoin.control, state, env })
       }
       mesh.replaceState(state)
 
@@ -997,13 +1113,16 @@ function startDesktop() {
   }
 
   function handleSystemWakeOrNetwork(why) {
+    suspended = false
     // Drop half-open pre-sleep sockets so Chromium & Node fetch immediately establish clean TCP streams.
     void session.defaultSession.closeAllConnections().catch(() => {})
     if (savedMesh) {
-      if (meshNode) {
-        recoverMesh(why)
-      } else if (setupWindow && !setupWindow.isDestroyed() && offlineInfo && !offlineRetryPaused) {
+      if (setupWindow && !setupWindow.isDestroyed() && offlineInfo && !offlineRetryPaused) {
         void retryOfflineNow(why)
+      } else {
+        // Recover BOTH stuck live helpers AND helpers that died/failed during a brief DarkWake.
+        meshRecoveryAttempt = 0
+        recoverMesh(why)
       }
     } else if (setupWindow && !setupWindow.isDestroyed() && offlineInfo?.origin && !offlineRetryPaused) {
       void retryOfflineNow(why)
@@ -1097,6 +1216,10 @@ function startDesktop() {
     return buildAgentDeployPrompt(providerName, mode)
   })
 
+  powerMonitor.on('suspend', () => {
+    suspended = true
+    clearMeshRecovery()
+  })
   powerMonitor.on('resume', () => handleSystemWakeOrNetwork('wake'))
   powerMonitor.on('unlock-screen', () => handleSystemWakeOrNetwork('wake'))
   watchNetwork()
@@ -1104,6 +1227,7 @@ function startDesktop() {
   app.on('before-quit', () => {
     quitting = true
     stopOfflineRetry()
+    clearMeshRecovery()
     if (networkWatchTimer) clearInterval(networkWatchTimer)
     syncKillSwitchHotkey(false)
     if (computerGuard.isGranted()) computerGuard.revoke('app-quit')

@@ -10,6 +10,8 @@ const HEADER = 'X-Dao-Net'
 const ERROR_HEADER = 'x-dao-net-error'
 const PORT_MIN = 20000
 const PORT_MAX = 39999
+const STUCK_MS = 20_000
+const RESTART_COOLDOWN_MS = 60_000
 
 const binName = (platform = process.platform) => (platform === 'win32' ? 'dao-net.exe' : 'dao-net')
 
@@ -182,13 +184,14 @@ function errorText(stderr, code) {
   return last.length > 260 ? `${last.slice(0, 260)}…` : last
 }
 
-function start({ bin, control, target, state, hostname = deviceName(), port, key = '', timeoutMs = 75_000, spawnImpl = spawn, log = () => {} }) {
+function start({ bin, control, target, state, hostname = deviceName(), port, key = '', env, timeoutMs = 75_000, spawnImpl = spawn, log = () => {} }) {
   return new Promise((resolve, reject) => {
     if (!bin) return reject(new Error('当前客户端未包含内置私网组件（dao-net），请先运行 scripts/build-mesh-helper.sh 编译。'))
     fs.mkdirSync(state, { recursive: true, mode: 0o700 })
     const child = spawnImpl(bin, helperArgs({ control, target, state, hostname, port, key }), {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(env ? { env } : {}),
     })
     let out = ''
     let err = ''
@@ -233,7 +236,7 @@ function start({ bin, control, target, state, hostname = deviceName(), port, key
   })
 }
 
-function logout({ bin, control, state, hostname = deviceName(), timeoutMs = 20_000, spawnImpl = spawn }) {
+function logout({ bin, control, state, hostname = deviceName(), env, timeoutMs = 20_000, spawnImpl = spawn }) {
   return new Promise(resolve => {
     if (!bin) return resolve({ ok: false, why: 'no helper' })
     let err = ''
@@ -250,7 +253,11 @@ function logout({ bin, control, state, hostname = deviceName(), timeoutMs = 20_0
       try { child?.kill() } catch { /* ignore */ }
     }, timeoutMs)
     try {
-      child = spawnImpl(bin, logoutArgs({ control, state, hostname }), { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+      child = spawnImpl(bin, logoutArgs({ control, state, hostname }), {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        ...(env ? { env } : {}),
+      })
     } catch (e) {
       return finish({ ok: false, why: e.message })
     }
@@ -286,6 +293,90 @@ async function afterWake({
   return 'restart'
 }
 
+/**
+ * Backoff (2s -> 4s -> 8s -> 15s -> 30s, ±20% jitter) for reviving an exited or
+ * failed-to-restart dao-net helper without spinning aggressively during DarkWake or outages.
+ */
+function recoveryBackoff(attempt, random = Math.random) {
+  const base = Math.min(30_000, 2000 * Math.pow(2, Math.max(0, attempt)))
+  return Math.round(base * (0.8 + 0.4 * random()))
+}
+
+/**
+ * General stuck-helper recovery (modeled after Dreamshift's mesh.cjs): when the host is
+ * online but the helper keeps returning proxy 502 unreachable/broken for `stuckMs`,
+ * request one restart per `cooldownMs`. Any healthy server response resets the timer.
+ */
+function createStuckTracker({ stuckMs = STUCK_MS, cooldownMs = RESTART_COOLDOWN_MS, now = Date.now } = {}) {
+  let stuckSince = 0
+  let lastRestart = -Infinity
+  return {
+    noteUnreachable(t = now()) {
+      if (!stuckSince) {
+        stuckSince = t
+        return false
+      }
+      if (t - stuckSince >= stuckMs && t - lastRestart >= cooldownMs) {
+        lastRestart = t
+        stuckSince = 0
+        return true
+      }
+      return false
+    },
+    noteHealthy() {
+      stuckSince = 0
+    },
+    noteRestart(t = now()) {
+      lastRestart = t
+      stuckSince = 0
+    },
+  }
+}
+
+/**
+ * Translate Electron's `session.resolveProxy(controlUrl)` PAC string (e.g.
+ * "PROXY 127.0.0.1:7897; DIRECT" or "SOCKS5 127.0.0.1:7897") into standard Go proxy
+ * environment variables for `dao-net`. On macOS, Tailscale's tshttpproxy reads env vars
+ * rather than SystemConfiguration, so this keeps Finder/Dock launches working behind
+ * system proxies and picks up live proxy toggles on helper restart.
+ */
+function proxyEnvFromResolved(resolved, baseEnv = process.env) {
+  const env = { ...baseEnv }
+  const first = String(resolved || '')
+    .split(';')
+    .map(part => part.trim())
+    .find(Boolean)
+  if (!first || /^DIRECT$/i.test(first)) {
+    return env
+  }
+  const m = /^(PROXY|HTTP|HTTPS|SOCKS5|SOCKS4|SOCKS)\s+([^\s;]+)$/i.exec(first)
+  if (!m) return env
+  const kind = m[1].toUpperCase()
+  const hostPort = m[2]
+  const noProxy = '127.0.0.1,localhost,::1'
+  env.NO_PROXY = noProxy
+  env.no_proxy = noProxy
+  if (kind === 'PROXY' || kind === 'HTTP' || kind === 'HTTPS') {
+    const scheme = kind === 'HTTPS' ? 'https' : 'http'
+    const proxyUrl = `${scheme}://${hostPort}`
+    env.HTTP_PROXY = proxyUrl
+    env.HTTPS_PROXY = proxyUrl
+    env.http_proxy = proxyUrl
+    env.https_proxy = proxyUrl
+    delete env.ALL_PROXY
+    delete env.all_proxy
+  } else {
+    const proxyUrl = `socks5://${hostPort}`
+    env.ALL_PROXY = proxyUrl
+    env.all_proxy = proxyUrl
+    delete env.HTTP_PROXY
+    delete env.HTTPS_PROXY
+    delete env.http_proxy
+    delete env.https_proxy
+  }
+  return env
+}
+
 function withSecret(requestHeaders, reqUrl, origin, secret) {
   if (!secret || !origin) return requestHeaders
   try {
@@ -303,6 +394,8 @@ module.exports = {
   ERROR_HEADER,
   PORT_MIN,
   PORT_MAX,
+  STUCK_MS,
+  RESTART_COOLDOWN_MS,
   binName,
   helperPath,
   looksLikeJoin,
@@ -327,5 +420,8 @@ module.exports = {
   logout,
   probeAnswered,
   afterWake,
+  recoveryBackoff,
+  createStuckTracker,
+  proxyEnvFromResolved,
   withSecret,
 }

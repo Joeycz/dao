@@ -216,6 +216,8 @@ function networkSignature(interfaces) {
     if (!Array.isArray(list)) continue
     for (const addr of list) {
       if (!addr || addr.internal || !addr.address) continue
+      // Skip link-local IPv4/IPv6 churn (e.g. macOS awdl0/llw0/utun fe80::) that fires false switches.
+      if (/^(169\.254\.|fe80:)/i.test(addr.address)) continue
       entries.push(`${name}:${addr.family || ''}:${addr.address}`)
     }
   }
