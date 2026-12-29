@@ -491,7 +491,7 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     `).all(`%${trimmed}%`, safeLimit) as { slug: string; content: string }[]
   }
 
-  function buildPromptAppendix(options: { includePrivate?: boolean } = {}): string[] {
+  function buildPromptAppendix(options: { includePrivate?: boolean; includeCheckpoints?: boolean } = {}): string[] {
     const appendix: string[] = []
     const externalCore = loadCoreMemory()
     const privateCore = options.includePrivate ? loadPrivateCoreMemory() : ''
@@ -501,9 +501,11 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
     if (core) {
       appendix.push(`以下是已归档的长期记忆与前序会话摘要（可使用 memory_search 检索更多细节，使用 memory_save 记录重要事实）：\n${core}`)
     }
-    const checkpoints = loadPendingCheckpoints()
-    if (checkpoints) {
-      appendix.push(`注意：上一轮未完成回复前，以下已批准的工作区修改已落盘，请基于最新磁盘文件继续处理：\n${checkpoints}`)
+    if (options.includeCheckpoints !== false) {
+      const checkpoints = loadPendingCheckpoints()
+      if (checkpoints) {
+        appendix.push(`注意：上一轮未完成回复前，以下已批准的工作区修改已落盘，请基于最新磁盘文件继续处理：\n${checkpoints}`)
+      }
     }
     return appendix
   }

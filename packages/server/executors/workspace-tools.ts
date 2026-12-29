@@ -10,6 +10,7 @@ import {
   createReadToolDefinition,
   createWriteToolDefinition,
   defineTool,
+  resizeImage,
   type BashOperations,
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
@@ -29,8 +30,79 @@ export const DEFAULT_BASH_MAX_BYTES = 8 * 1024
 export const DEFAULT_BASH_MAX_LINES = 200
 export const DEFAULT_READ_TEXT_MAX_LINES = 500
 export const DEFAULT_READ_TEXT_MAX_BYTES = 16 * 1024
+export const DEFAULT_READ_IMAGE_MAX_WIDTH = 1600
+export const DEFAULT_READ_IMAGE_MAX_HEIGHT = 2000
+export const DEFAULT_READ_IMAGE_MAX_BASE64_BYTES = 360 * 1024
+export const DEFAULT_READ_IMAGE_JPEG_QUALITY = 82
 const MAX_BASH_CAPTURE_BYTES = 2 * 1024 * 1024
 const DAO_TMP_LOG_RE = /^cmd-[a-zA-Z0-9_-]{1,12}-[0-9a-f]{8}\.log$/
+
+export interface CompressedImageResult {
+  data: string
+  mimeType: string
+  wasResized: boolean
+  dimensionNote?: string
+}
+
+/**
+ * Downscale/re-encode oversized images for LLM vision context while preserving readability
+ * on standard cards (up to 1600x2000) and gracefully falling back to the raw buffer if WASM
+ * image processing is unavailable or returns null.
+ */
+export async function compressImageBufferForModel(
+  buffer: Buffer,
+  mimeType: string,
+  options: {
+    maxWidth?: number
+    maxHeight?: number
+    maxBytes?: number
+    jpegQuality?: number
+  } = {},
+): Promise<CompressedImageResult> {
+  const cleanMime = mimeType.split(';')[0]?.trim().toLowerCase() || 'image/png'
+  const maxWidth = options.maxWidth ?? DEFAULT_READ_IMAGE_MAX_WIDTH
+  const maxHeight = options.maxHeight ?? DEFAULT_READ_IMAGE_MAX_HEIGHT
+  const maxBytes = options.maxBytes ?? DEFAULT_READ_IMAGE_MAX_BASE64_BYTES
+  const jpegQuality = options.jpegQuality ?? DEFAULT_READ_IMAGE_JPEG_QUALITY
+  const rawBase64Bytes = Math.ceil(buffer.byteLength / 3) * 4
+
+  // Keep small animated GIFs untouched so frame data isn't flattened unnecessarily.
+  if (cleanMime === 'image/gif' && rawBase64Bytes <= maxBytes) {
+    return {
+      data: buffer.toString('base64'),
+      mimeType: cleanMime,
+      wasResized: false,
+    }
+  }
+
+  try {
+    const resized = await resizeImage(buffer, cleanMime, {
+      maxWidth,
+      maxHeight,
+      maxBytes,
+      jpegQuality,
+    })
+    if (resized && resized.data) {
+      const dimensionNote = resized.wasResized
+        ? `[图片已优化：原始 ${resized.originalWidth}x${resized.originalHeight} -> 当前 ${resized.width}x${resized.height}（${resized.mimeType}，约 ${(resized.data.length / 1024).toFixed(0)} KB base64）；如需检查超长图局部文字细节请先裁剪局部片段]`
+        : undefined
+      return {
+        data: resized.data,
+        mimeType: resized.mimeType,
+        wasResized: resized.wasResized,
+        dimensionNote,
+      }
+    }
+  } catch {
+    // Graceful fallback to original image bytes so image inspection never breaks.
+  }
+
+  return {
+    data: buffer.toString('base64'),
+    mimeType: cleanMime,
+    wasResized: false,
+  }
+}
 
 function decodeUtf8HeadBuffer(buf: Buffer): string {
   if (buf.length === 0) return ''
@@ -180,6 +252,7 @@ export interface ReadDedupEntry {
 
 export interface ReadDedupCache {
   entries: Map<string, ReadDedupEntry>
+  imagesReadCount: number
   seedInlineFile(relOrWorkspacePath: string, sha256: string, isImage: boolean): void
   invalidateFile(relPosix: string): void
   clear(): void
@@ -196,8 +269,9 @@ export function createReadDedupCache(): ReadDedupCache {
         : trimmed.replace(/^\.\//, '')
     return stripped.replace(/\\/g, '/')
   }
-  return {
+  const cache: ReadDedupCache = {
     entries,
+    imagesReadCount: 0,
     seedInlineFile(rawPath: string, sha256: string, isImage: boolean) {
       const rel = normalizeKeyPath(rawPath)
       if (!rel || !sha256) return
@@ -211,8 +285,10 @@ export function createReadDedupCache(): ReadDedupCache {
     },
     clear() {
       entries.clear()
+      cache.imagesReadCount = 0
     },
   }
+  return cache
 }
 
 function sliceUtf8Head(text: string, maxBytes: number): string {
@@ -849,6 +925,31 @@ export function createWorkspaceTools(options: {
             }],
             details: undefined,
           }
+        }
+      }
+
+      if (isImage && mime && mime !== 'image/bmp') {
+        const compressed = await compressImageBufferForModel(buffer, mime)
+        let note = `Read image file ${rawPath} [${compressed.mimeType}]`
+        if (compressed.dimensionNote) note += `\n${compressed.dimensionNote}`
+        if (readDedup) {
+          readDedup.imagesReadCount += 1
+          if (readDedup.imagesReadCount >= 4) {
+            note += `\n[提示：本任务已读取 ${readDedup.imagesReadCount} 张图片，请聚焦关键画面并避免连续读取过多整图占用上下文]`
+          }
+          if (sha256) {
+            readDedup.entries.set(`${info.name}|img`, { sha256, isImage: true })
+          }
+        }
+        const unsupportedModel = extCtx?.model && !extCtx.model.input.includes('image')
+          ? { imageUnsupportedByModel: extCtx.model.id }
+          : undefined
+        return {
+          content: [
+            { type: 'text', text: note },
+            { type: 'image', data: compressed.data, mimeType: compressed.mimeType },
+          ],
+          details: unsupportedModel,
         }
       }
 

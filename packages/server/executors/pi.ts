@@ -26,7 +26,7 @@ import { isSafeInlineImageMime } from '../uploads.ts'
 import { createMemoryTools } from './memory-tools.ts'
 import { assessShellCommand, classifyError, formatToolSummary, sleepAbortable } from './retry-policy.ts'
 import type { ExecutorAdapter, ExecutorHooks, ExecutorRunInput } from './types.ts'
-import { createReadDedupCache, createWorkspaceTools, enforcePathGuard, WORKSPACE_CWD } from './workspace-tools.ts'
+import { compressImageBufferForModel, createReadDedupCache, createWorkspaceTools, enforcePathGuard, WORKSPACE_CWD } from './workspace-tools.ts'
 
 export { assessShellCommand }
 
@@ -276,7 +276,7 @@ export function trimOversizedMainSessionFile(mainPath: string, sessionsDir: stri
 
   const serialize = (entries: SessionEntry[]) => `${[header, ...entries].map(e => JSON.stringify(e)).join('\n')}\n`
 
-  // Step 2: If still oversized, strip base64 image blocks from user messages older than the last 2 user turns.
+  // Step 2: If still oversized, strip base64 image blocks from user AND toolResult messages older than the last 2 user turns.
   if (Buffer.byteLength(serialize(kept), 'utf8') > maxBytes) {
     const userIndices: number[] = []
     for (let i = 0; i < kept.length; i++) {
@@ -286,14 +286,21 @@ export function trimOversizedMainSessionFile(mainPath: string, sessionsDir: stri
     const stripBeforeIdx = userIndices.length > 2 ? userIndices[userIndices.length - 2]! : -1
     if (stripBeforeIdx > 0) {
       kept = kept.map((entry, idx) => {
-        if (idx >= stripBeforeIdx || entry.type !== 'message' || entry.message.role !== 'user' || !Array.isArray(entry.message.content)) {
+        if (idx >= stripBeforeIdx || entry.type !== 'message') {
+          return entry
+        }
+        const role = entry.message.role
+        if ((role !== 'user' && role !== 'toolResult') || !Array.isArray(entry.message.content)) {
           return entry
         }
         let hadImage = false
+        const placeholder = role === 'toolResult'
+          ? '[历史工具读取的图片已归档，原文件保存在工作区]'
+          : '[历史图片已归档，原文件保存在工作区]'
         const nextContent = entry.message.content.map(part => {
           if (part && typeof part === 'object' && part.type === 'image') {
             hadImage = true
-            return { type: 'text' as const, text: '[历史图片已归档，原文件保存在工作区]' }
+            return { type: 'text' as const, text: placeholder }
           }
           return part
         })
@@ -352,13 +359,183 @@ export function shouldAllowEmptyThinkingSignature(baseUrl: string, model: string
 }
 
 /**
- * Place dynamic turn clock metadata at the end of the user turn envelope (after the static
- * system prompt + tool definitions + conversation prefix) so cross-turn Prompt Caching stays intact.
+ * Place dynamic turn clock metadata (plus any transient recovery checkpoints or newly added
+ * memory delta lines) at the end of the user turn envelope (after the static system prompt +
+ * tool definitions + conversation prefix) so cross-turn Prompt Caching stays intact.
  */
-export function appendTurnRuntimeContext(promptText: string, startedAtMs: number, timeZone?: string): string {
+export function appendTurnRuntimeContext(
+  promptText: string,
+  startedAtMs: number,
+  timeZone?: string,
+  extras?: { pendingCheckpoints?: string; memoryDeltaLines?: string[] },
+): string {
   const localClock = formatLocalClock(startedAtMs, timeZone)
   const tzLine = timeZone ? `\n用户时区：${timeZone}` : ''
-  return `${promptText}\n\n[Dao 运行环境]\n本轮开始时间：${localClock}${tzLine}`
+  const extraBlocks: string[] = []
+  const checkpoints = extras?.pendingCheckpoints?.trim()
+  if (checkpoints) {
+    extraBlocks.push(`[未完成回复前已落盘的工作区修改]\n${checkpoints}`)
+  }
+  const deltaLines = (extras?.memoryDeltaLines ?? []).map(l => l.trim()).filter(Boolean)
+  if (deltaLines.length > 0) {
+    extraBlocks.push(`[本会话开始后新增的长期记忆]\n${deltaLines.join('\n')}`)
+  }
+  const extraTail = extraBlocks.length > 0 ? `\n\n${extraBlocks.join('\n\n')}` : ''
+  return `${promptText}\n\n[Dao 运行环境]\n本轮开始时间：${localClock}${tzLine}${extraTail}`
+}
+
+/**
+ * Resolve Pi native auto-compaction thresholds from the model's context window so large-window
+ * sessions compact before grinding through 80+ turns at 160K–184K tokens and reset cleanly to
+ * ~20K–30K post-compaction instead of ~50K.
+ */
+export function resolveCompactionSettings(contextWindow: number): {
+  enabled: boolean
+  reserveTokens: number
+  keepRecentTokens: number
+} {
+  const cw = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 65536
+  if (cw >= 180_000) {
+    return {
+      enabled: true,
+      reserveTokens: 40_000,
+      keepRecentTokens: 10_000,
+    }
+  }
+  return {
+    enabled: true,
+    reserveTokens: Math.min(28_000, Math.max(12_000, Math.round(cw * 0.22))),
+    keepRecentTokens: Math.min(10_000, Math.max(6_000, Math.round(cw * 0.12))),
+  }
+}
+
+/**
+ * Keep the recorded `<addendum>` section inside an existing main session frozen across turns
+ * whenever new memories are purely additive (e.g. background cron `memory_save`), preventing
+ * Pi SDK from emitting a mid-session `role: "system"` patch that invalidates the entire 100K+
+ * Prompt Cache prefix. Any forgotten, overwritten, or locality-restricted memory immediately
+ * unfreezes and refreshes the system addendum.
+ */
+export function resolveSessionMemoryAppendix(options: {
+  sessionPath: string
+  sessionsDir: string
+  isScheduled: boolean
+  isolatedPrivateHistory: boolean
+  freshCoreAppendix: string[]
+}): { appendPrompt: string[]; memoryDeltaLines: string[]; frozeSystemAddendum: boolean } {
+  if (options.isolatedPrivateHistory) {
+    return { appendPrompt: [], memoryDeltaLines: [], frozeSystemAddendum: false }
+  }
+  if (options.isScheduled || !existsSync(options.sessionPath)) {
+    return { appendPrompt: options.freshCoreAppendix, memoryDeltaLines: [], frozeSystemAddendum: false }
+  }
+
+  let branch: SessionEntry[]
+  try {
+    const sm = SessionManager.open(options.sessionPath, options.sessionsDir, WORKSPACE_CWD)
+    branch = sm.getBranch()
+  } catch {
+    return { appendPrompt: options.freshCoreAppendix, memoryDeltaLines: [], frozeSystemAddendum: false }
+  }
+
+  let hasSystemMessage = false
+  let recordedAddendumTag: string | undefined
+  let latestCompactionIdx = -1
+  for (let i = 0; i < branch.length; i++) {
+    const entry = branch[i]!
+    if (entry.type === 'compaction') {
+      latestCompactionIdx = i
+    } else if (entry.type === 'message' && entry.message.role === 'system') {
+      hasSystemMessage = true
+      const sec = (entry.message as { sections?: Record<string, string | null> }).sections
+      if (sec && Object.prototype.hasOwnProperty.call(sec, 'addendum')) {
+        const val = sec.addendum
+        recordedAddendumTag = val === null ? undefined : val
+      }
+    }
+  }
+
+  if (!hasSystemMessage) {
+    return { appendPrompt: options.freshCoreAppendix, memoryDeltaLines: [], frozeSystemAddendum: false }
+  }
+
+  const unwrapAddendum = (tag: string | undefined): string | undefined => {
+    if (!tag) return undefined
+    const m = tag.match(/^<addendum>\n([\s\S]*)\n<\/addendum>$/)
+    return m ? m[1]! : tag
+  }
+
+  const recordedAppend = unwrapAddendum(recordedAddendumTag)
+  const freshCoreText = options.freshCoreAppendix.join('\n\n')
+  if ((recordedAppend ?? '') === freshCoreText) {
+    return {
+      appendPrompt: recordedAppend ? [recordedAppend] : [],
+      memoryDeltaLines: [],
+      frozeSystemAddendum: true,
+    }
+  }
+
+  const toLines = (text: string) => text.split('\n').map(l => l.trim()).filter(Boolean)
+  const recordedLines = recordedAppend ? toLines(recordedAppend) : []
+  const freshLines = freshCoreText ? toLines(freshCoreText) : []
+  const freshSet = new Set(freshLines)
+
+  // Safety & privacy invariant: if ANY previously recorded line was forgotten, modified,
+  // or removed due to locality restriction (or was a legacy checkpoint line), unfreeze and refresh.
+  const allRecordedStillValid = recordedLines.every(line => freshSet.has(line))
+  if (!allRecordedStillValid) {
+    return { appendPrompt: options.freshCoreAppendix, memoryDeltaLines: [], frozeSystemAddendum: false }
+  }
+
+  // Only new additive lines exist: keep system addendum byte-identical and surface the unseen
+  // delta lines at the tail of the current user message instead.
+  const recordedSet = new Set(recordedLines)
+  const activeStartIdx = latestCompactionIdx >= 0 ? latestCompactionIdx : 0
+  let activeTranscriptText = ''
+  const seenMemorySlugs = new Set<string>()
+  for (let i = activeStartIdx; i < branch.length; i++) {
+    const entry = branch[i]!
+    if (entry.type !== 'message') continue
+    if (entry.message.role === 'system' || !('content' in entry.message)) continue
+    const content = entry.message.content
+    if (typeof content === 'string') {
+      activeTranscriptText += `\n${content}`
+    } else if (Array.isArray(content)) {
+      for (const part of content) {
+        if (!part || typeof part !== 'object') continue
+        if (part.type === 'text' && typeof part.text === 'string') {
+          activeTranscriptText += `\n${part.text}`
+        } else if (part.type === 'toolCall' && part.name === 'memory_save') {
+          const slug = (part.arguments as { slug?: unknown } | undefined)?.slug
+          if (typeof slug === 'string' && slug.trim()) {
+            seenMemorySlugs.add(slug.trim())
+          }
+        }
+      }
+    }
+  }
+
+  const memoryDeltaLines: string[] = []
+  let deltaChars = 0
+  for (const line of freshLines) {
+    if (recordedSet.has(line)) continue
+    if (line.startsWith('以下是已归档的长期记忆')) continue
+    if (activeTranscriptText.includes(line)) continue
+    const slugMatch = line.match(/^-\s+\[[a-z]+\]\s+\(([^)]+)\)/)
+    if (slugMatch) {
+      const slug = slugMatch[1]!
+      if (seenMemorySlugs.has(slug) || activeTranscriptText.includes(`(${slug})`)) continue
+    }
+    if (memoryDeltaLines.length >= 6 || deltaChars + line.length > 1200) break
+    memoryDeltaLines.push(line)
+    deltaChars += line.length
+  }
+
+  return {
+    appendPrompt: recordedAppend ? [recordedAppend] : [],
+    memoryDeltaLines,
+    frozeSystemAddendum: true,
+  }
 }
 
 const CONVERGENCE_SKIP_TOOLS = new Set([
@@ -368,14 +545,23 @@ const CONVERGENCE_SKIP_TOOLS = new Set([
   'sub_run',
 ])
 
+const BROWSER_INSPECT_TOOLS = new Set([
+  'browser_snapshot',
+  'browser_extract',
+  'browser_tabs',
+  'browser_screenshot',
+])
+
 export function createConvergenceGuard() {
   let toolRounds = 0
   let lastSig = ''
   let sameCallStreak = 0
   let callsSinceLoopNudge = 99
-  let nudgedAt45 = false
+  let nudgedAt30 = false
+  let nudgedAt55 = false
   let nudgedAt80 = false
   let recentLowProgressCount = 0
+  const recentTools: string[] = []
 
   return {
     noteAssistantToolRound() {
@@ -384,6 +570,9 @@ export function createConvergenceGuard() {
     inspectToolResult(toolName: string, args: unknown, resultText: string): string | null {
       if (CONVERGENCE_SKIP_TOOLS.has(toolName)) return null
       callsSinceLoopNudge += 1
+      recentTools.push(toolName)
+      if (recentTools.length > 12) recentTools.shift()
+
       let argsSerialized = ''
       try { argsSerialized = JSON.stringify(args ?? {}) } catch { argsSerialized = String(args) }
       const argsHash = createHash('sha256').update(argsSerialized).digest('hex').slice(0, 16)
@@ -406,13 +595,27 @@ export function createConvergenceGuard() {
         callsSinceLoopNudge = 0
         return '\n\n[系统提醒：最近连续 3 次相同调用未获得新增信息。请结合已有结果更换方法或直接推进下一步，避免无效重复查询。]'
       }
+      if (toolRounds >= 55 && !nudgedAt55) {
+        nudgedAt55 = true
+        callsSinceLoopNudge = 0
+        return '\n\n[系统提醒：本任务已执行 55 轮工具调用。请立即收束，避免重复验证已有结论或在同一阻断点反复试错；完成必要收尾后直接向用户汇报结果。]'
+      }
+      if (toolRounds >= 30 && !nudgedAt30) {
+        nudgedAt30 = true
+        callsSinceLoopNudge = 0
+        return '\n\n[系统提醒：本任务已执行 30 轮工具调用。请核对核心目标是否已满足，若当前路径反复受阻请及时切换方案或向用户说明现状，避免无效拉长步骤。]'
+      }
+      if (toolRounds >= 14 && recentTools.length === 12 && callsSinceLoopNudge >= 8) {
+        const browserCount = recentTools.filter(t => t.startsWith('browser_')).length
+        const inspectCount = recentTools.filter(t => BROWSER_INSPECT_TOOLS.has(t)).length
+        if (browserCount >= 10 && inspectCount >= 5) {
+          callsSinceLoopNudge = 0
+          return '\n\n[系统提醒：近期连续执行了多轮浏览器页面探测与重试。请基于已确认的页面状态直接切换方案或推进关键操作，勿在同一入口反复试探。]'
+        }
+      }
       if (toolRounds >= 80 && !nudgedAt80 && (sameCallStreak >= 2 || recentLowProgressCount >= 2)) {
         nudgedAt80 = true
         return '\n\n[系统提醒：本任务已执行较多步骤且近期进展较慢。请核对已完成事项与剩余核心目标，避免对已确认正常的细节反复微调，尽快完成必要验证并交付结果。]'
-      }
-      if (toolRounds >= 45 && !nudgedAt45 && (sameCallStreak >= 2 || recentLowProgressCount >= 2)) {
-        nudgedAt45 = true
-        return '\n\n[系统提醒：本任务已执行超过 45 轮，请核对已完成事项与剩余核心目标，避免重复验证已有结论。]'
       }
       return null
     },
@@ -589,10 +792,17 @@ async function preparePromptWithAttachments(
           const stat = lstatSync(full, { throwIfNoEntry: false })
           if (stat && stat.isFile() && !stat.isSymbolicLink() && stat.size <= MAX_INLINE_IMAGE_BYTES) {
             const buf = await readFile(full, { flag: constants.O_RDONLY | constants.O_NOFOLLOW })
+            const rawMime = att.mimeType.split(';')[0]!.trim()
+            const compressed = await compressImageBufferForModel(buf, rawMime, {
+              maxWidth: 1600,
+              maxHeight: 2000,
+              maxBytes: 512 * 1024,
+              jpegQuality: 85,
+            })
             images.push({
               type: 'image',
-              data: buf.toString('base64'),
-              mimeType: att.mimeType.split(';')[0]!.trim(),
+              data: compressed.data,
+              mimeType: compressed.mimeType,
             })
             inlineImageHashes.push({
               workspacePath: att.workspacePath,
@@ -798,7 +1008,12 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
             modelRuntime: subRuntime,
             model: subModel,
             sessionManager: SessionManager.inMemory(WORKSPACE_CWD),
-            settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false }, images: { autoResize: false } }),
+            settingsManager: SettingsManager.inMemory({
+              cacheWarming: 'off',
+              retry: { enabled: false },
+              images: { autoResize: false },
+              compaction: resolveCompactionSettings(subModel.contextWindow),
+            }),
             resourceLoader: resources([], options.mode, true, false, false),
             customTools: subTools,
             tools: subToolNames,
@@ -1026,9 +1241,19 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       const tools = customTools.map(tool => tool.name)
       const hasBrowser = tools.includes('browser_open')
       const hasScheduler = tools.includes('schedule_upsert')
-      const appendPrompt = isolatedPrivateHistory
+      const freshCoreAppendix = isolatedPrivateHistory
         ? []
-        : (config.memory?.buildPromptAppendix({ includePrivate: candidate.locality === 'private' }) ?? [])
+        : (config.memory?.buildPromptAppendix({ includePrivate: candidate.locality === 'private', includeCheckpoints: false }) ?? [])
+      const { appendPrompt, memoryDeltaLines } = resolveSessionMemoryAppendix({
+        sessionPath: pending,
+        sessionsDir: dir,
+        isScheduled,
+        isolatedPrivateHistory,
+        freshCoreAppendix,
+      })
+      const pendingCheckpoints = (!isolatedPrivateHistory && !isScheduled)
+        ? (config.memory?.loadPendingCheckpoints() ?? '')
+        : ''
 
       const { session } = await createAgentSession({
         cwd: WORKSPACE_CWD,
@@ -1038,7 +1263,12 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         sessionManager: isScheduled
           ? SessionManager.inMemory(WORKSPACE_CWD)
           : SessionManager.open(pending, dir, WORKSPACE_CWD),
-        settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false }, images: { autoResize: false } }),
+        settingsManager: SettingsManager.inMemory({
+          cacheWarming: 'off',
+          retry: { enabled: false },
+          images: { autoResize: false },
+          compaction: resolveCompactionSettings(selectedModel.contextWindow),
+        }),
         resourceLoader: resources(appendPrompt, mode, false, hasBrowser, hasScheduler),
         customTools,
         tools,
@@ -1254,7 +1484,10 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         for (const inlineImg of preparedPrompt.inlineImageHashes) {
           readDedup.seedInlineFile(inlineImg.workspacePath, inlineImg.sha256, true)
         }
-        const promptForModel = appendTurnRuntimeContext(preparedPrompt.text, turnStartedAt, activeTz)
+        const promptForModel = appendTurnRuntimeContext(preparedPrompt.text, turnStartedAt, activeTz, {
+          pendingCheckpoints,
+          memoryDeltaLines,
+        })
         await session.prompt(promptForModel, {
           expandPromptTemplates: false,
           ...(preparedPrompt.images.length > 0 ? { images: preparedPrompt.images } : {}),

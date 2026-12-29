@@ -4,6 +4,7 @@ import { createServer, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { deflateSync } from 'node:zlib'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
 import { formatAxTree, type CdpBrowserManager } from '../packages/server/browser/cdp.ts'
 import type { BrowserInteractions } from '../packages/server/browser/interactions.ts'
@@ -17,16 +18,20 @@ import {
   createConvergenceGuard,
   createPiAdapter,
   findLatestAttemptAssistant,
+  resolveCompactionSettings,
+  resolveSessionMemoryAppendix,
   sanitizeLegacySyntheticUsageInSession,
   shouldAllowEmptyThinkingSignature,
   trimOversizedMainSessionFile,
 } from '../packages/server/executors/pi.ts'
 import {
   compactBashOutput,
+  compressImageBufferForModel,
   createBashOutputCapture,
   createReadDedupCache,
   createWorkspaceTools,
   DEFAULT_BASH_MAX_BYTES,
+  DEFAULT_READ_IMAGE_MAX_BASE64_BYTES,
 } from '../packages/server/executors/workspace-tools.ts'
 import { createMemoryStore } from '../packages/server/memory.ts'
 import { sliceSafeChars } from '../packages/server/scrub.ts'
@@ -1114,4 +1119,244 @@ test('Codex audit round 2: P1-05 private locality commit order, P2-13 proxy upst
   currentLocality = 'external'
   await privAdapter.run({ jobId: 'ext-2', prompt: '外部问题' }, pHooks)
   assert.doesNotMatch(privBodies[1]!, /TOPSECRET_888|PRIVATE_DATA_MARKER_555/, 'external provider must never receive private session history')
+})
+
+function makeNoisyPng(width: number, height: number): Buffer {
+  // Pure-Node PNG encoder generating a high-entropy RGB image that exceeds the 360 KB read cap.
+  const crcTable = new Uint32Array(256)
+  for (let n = 0; n < 256; n++) {
+    let c = n
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
+    crcTable[n] = c >>> 0
+  }
+  const crc32 = (buf: Buffer) => {
+    let c = 0xffffffff
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8)
+    return (c ^ 0xffffffff) >>> 0
+  }
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4)
+    len.writeUInt32BE(data.length, 0)
+    const tag = Buffer.from(type, 'ascii')
+    const crc = Buffer.alloc(4)
+    crc.writeUInt32BE(crc32(Buffer.concat([tag, data])), 0)
+    return Buffer.concat([len, tag, data, crc])
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8 // bit depth
+  ihdr[9] = 2 // RGB
+  const stride = 1 + width * 3
+  const raw = Buffer.alloc(stride * height)
+  let seed = 0x12345678
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * stride
+    raw[rowOff] = 0
+    for (let x = 0; x < width; x++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      const px = rowOff + 1 + x * 3
+      raw[px] = (seed >>> 16) & 0xff
+      raw[px + 1] = ((seed >>> 8) ^ y) & 0xff
+      raw[px + 2] = (seed ^ x) & 0xff
+    }
+  }
+  const idat = deflateSync(raw, { level: 1 })
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', idat),
+    chunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+test('Token efficiency round 2: frozen system addendum preserves Prompt Cache across cron memory_save, read compresses tall PNGs, compaction & convergence guard tuned', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dao-token-r2-'))
+  const workspace = join(dataDir, 'workspace')
+  mkdirSync(workspace, { recursive: true })
+  const db = openDatabase(dataDir)
+  const memory = createMemoryStore(db, dataDir)
+  t.after(() => {
+    db.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  // 1. Seed initial memory and run multi-turn Anthropic mock verifying byte-identical system prompt
+  //    even after background cron memory_save + workspace checkpoint, and immediate refresh on forgetMemory.
+  memory.saveMemory({ slug: 'mem-initial', category: 'user', content: '初始偏好：保留严谨风格' })
+  const recordedRequests: Array<{ system?: unknown; messages?: Array<{ role: string; content: unknown }> }> = []
+  const anthServer = createServer(async (req, res) => {
+    let raw = ''
+    for await (const c of req) raw += c
+    recordedRequests.push(JSON.parse(raw) as { system?: unknown; messages?: Array<{ role: string; content: unknown }> })
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    const idx = recordedRequests.length
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: `m${idx}`, type: 'message', role: 'assistant', model: 'deepseek-v4.1-flash', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 100, output_tokens: 1, cache_read_input_tokens: idx > 1 ? 95 : 0 } } })}\n\n`)
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`)
+    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `回复-${idx}` } })}\n\n`)
+    res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`)
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 8 } })}\n\n`)
+    res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`)
+    res.end()
+  })
+  await new Promise<void>(done => anthServer.listen(0, '127.0.0.1', done))
+  t.after(() => {
+    anthServer.close()
+    anthServer.closeAllConnections()
+  })
+  const addr = anthServer.address()
+  assert(addr && typeof addr !== 'string')
+
+  const adapter = createPiAdapter({
+    dataDir,
+    apiKey: 'k-test',
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    model: 'deepseek-v4.1-flash',
+    api: 'anthropic-messages',
+    memory,
+  })
+  const hooks = {
+    signal: AbortSignal.timeout(5000),
+    onText() {},
+    onActivity() {},
+    onCheckpoint() {},
+    approve: async () => true,
+  }
+
+  // Turn 1: establishes baseline system prompt with mem-initial
+  await adapter.run({ jobId: 'r2-1', prompt: '第一轮问题' }, hooks)
+  const sys1 = JSON.stringify(recordedRequests[0]?.system)
+  assert.match(sys1, /mem-initial/)
+
+  // Background cron adds a new project memory + pending workspace checkpoint
+  memory.saveMemory({ slug: 'cron-guobu-post', category: 'project', content: '22:04 已发布国补汽车细则原创帖' })
+  memory.recordWorkspaceCheckpoint('2026-12-29T14:10:00Z 已写入 make_xhs_guobu.py')
+
+  // Turn 2: system prompt MUST stay byte-identical (Prompt Cache intact!), while delta memory & checkpoint ride on user turn tail
+  await adapter.run({ jobId: 'r2-2', prompt: '第二轮问题' }, hooks)
+  const sys2 = JSON.stringify(recordedRequests[1]?.system)
+  assert.equal(sys2, sys1, 'additive memory_save and pending checkpoints MUST NOT mutate the cached leading system prompt')
+  const turn2LastUser = JSON.stringify(recordedRequests[1]?.messages?.at(-1))
+  assert.match(turn2LastUser, /本会话开始后新增的长期记忆/)
+  assert.match(turn2LastUser, /cron-guobu-post/)
+  assert.match(turn2LastUser, /未完成回复前已落盘的工作区修改/)
+  assert.match(turn2LastUser, /make_xhs_guobu\.py/)
+
+  // Turn 3: no new memory -> system prompt STILL identical, and cron-guobu-post is NOT duplicated in user message
+  await adapter.run({ jobId: 'r2-3', prompt: '第三轮问题' }, hooks)
+  const sys3 = JSON.stringify(recordedRequests[2]?.system)
+  assert.equal(sys3, sys1)
+  const turn3LastUser = JSON.stringify(recordedRequests[2]?.messages?.at(-1))
+  assert.doesNotMatch(turn3LastUser, /cron-guobu-post/, 'already surfaced memory delta must not repeat on subsequent turns')
+
+  // Turn 4: forgetMemory MUST unfreeze & immediately purge the forgotten fact from the system prompt
+  assert.equal(memory.forgetMemory('mem-initial'), true)
+  await adapter.run({ jobId: 'r2-4', prompt: '第四轮问题' }, hooks)
+  const sys4 = JSON.stringify(recordedRequests[3]?.system)
+  assert.doesNotMatch(sys4, /mem-initial/, 'forgotten memory MUST unfreeze and refresh system prompt immediately')
+  assert.match(sys4, /cron-guobu-post/, 'refreshed system prompt now absorbs previously added active memories')
+
+  // Direct unit check on resolveSessionMemoryAppendix with non-existent session
+  const freshRes = resolveSessionMemoryAppendix({
+    sessionPath: join(dataDir, 'sessions', 'does-not-exist.jsonl'),
+    sessionsDir: join(dataDir, 'sessions'),
+    isScheduled: false,
+    isolatedPrivateHistory: false,
+    freshCoreAppendix: ['line-a'],
+  })
+  assert.deepEqual(freshRes.appendPrompt, ['line-a'])
+  assert.equal(freshRes.frozeSystemAddendum, false)
+
+  // 2. Oversized PNG read compression + multi-image hint + readDedup still hits on raw SHA-256
+  const bigPng = makeNoisyPng(240, 2100)
+  assert.ok(bigPng.byteLength > 400 * 1024 && bigPng.byteLength < 1800 * 1024, `expected noisy PNG between 400 KB and 1.8 MB, got ${bigPng.byteLength}`)
+  const compressed = await compressImageBufferForModel(bigPng, 'image/png')
+  assert.equal(compressed.wasResized, true)
+  assert.ok(compressed.data.length <= DEFAULT_READ_IMAGE_MAX_BASE64_BYTES, `expected compressed base64 <= ${DEFAULT_READ_IMAGE_MAX_BASE64_BYTES}, got ${compressed.data.length}`)
+  assert.match(compressed.dimensionNote ?? '', /240x2100/)
+
+  writeFileSync(join(workspace, 'tall.png'), bigPng)
+  for (let i = 1; i <= 3; i++) {
+    writeFileSync(join(workspace, `small-${i}.png`), makeNoisyPng(40 + i, 40))
+  }
+  const readDedup = createReadDedupCache()
+  const wsTools = createWorkspaceTools({
+    root: workspace,
+    dataDir,
+    jobId: 'img-job',
+    mode: 'autonomous',
+    readDedup,
+    hooks,
+    getSecrets: () => [],
+    onSideEffect() {},
+  })
+  const readTool = wsTools.find(tool => tool.name === 'read')!
+  const rImg1 = await readTool.execute('img-1', { path: 'tall.png' }, hooks.signal, undefined, {} as never)
+  const imgBlock1 = rImg1.content.find(c => c.type === 'image') as { type: 'image'; data: string; mimeType: string } | undefined
+  assert.ok(imgBlock1)
+  assert.ok(imgBlock1.data.length <= DEFAULT_READ_IMAGE_MAX_BASE64_BYTES)
+
+  // Second read of identical tall.png still deduplicates cleanly via raw SHA-256
+  const rImg1Dup = await readTool.execute('img-1-dup', { path: 'tall.png' }, hooks.signal, undefined, {} as never)
+  assert.equal(rImg1Dup.content.some(c => c.type === 'image'), false)
+  assert.match((rImg1Dup.content[0] as { text: string }).text, /无需重复读取/)
+
+  // Reading 3 more distinct images (total 4) surfaces the multi-image budget hint
+  await readTool.execute('img-2', { path: 'small-1.png' }, hooks.signal, undefined, {} as never)
+  await readTool.execute('img-3', { path: 'small-2.png' }, hooks.signal, undefined, {} as never)
+  const rImg4 = await readTool.execute('img-4', { path: 'small-3.png' }, hooks.signal, undefined, {} as never)
+  assert.match((rImg4.content[0] as { text: string }).text, /已读取 4 张图片/)
+
+  // 3. trimOversizedMainSessionFile strips BOTH old user AND old toolResult images when oversized
+  const trimDir = join(dataDir, 'trim-tool-imgs')
+  mkdirSync(trimDir, { recursive: true })
+  const bigPath = join(trimDir, 'main.jsonl')
+  const sm = SessionManager.open(bigPath, trimDir, '/workspace')
+  sm.appendMessage({ role: 'user', content: 'turn 1', timestamp: 1 })
+  sm.appendMessage({
+    role: 'toolResult',
+    toolCallId: 'tc-1',
+    toolName: 'read',
+    content: [
+      { type: 'text', text: 'Read image file tall.png' },
+      { type: 'image', data: 'B'.repeat(4000), mimeType: 'image/jpeg' },
+    ],
+    isError: false,
+    timestamp: 2,
+  })
+  sm.appendMessage({ role: 'user', content: 'turn 2', timestamp: 3 })
+  sm.appendMessage({ role: 'user', content: 'turn 3', timestamp: 4 })
+  assert.equal(trimOversizedMainSessionFile(bigPath, trimDir, 2048), true)
+  const trimmedText = readFileSync(bigPath, 'utf8')
+  assert.doesNotMatch(trimmedText, /B{200}/, 'old toolResult base64 image must be archived when main.jsonl exceeds maxBytes')
+  assert.match(trimmedText, /历史工具读取的图片已归档/)
+
+  // 4. Compaction budget tuning scales cleanly by model contextWindow
+  assert.deepEqual(resolveCompactionSettings(200_000), { enabled: true, reserveTokens: 40_000, keepRecentTokens: 10_000 })
+  const smallComp = resolveCompactionSettings(65_536)
+  assert.equal(smallComp.enabled, true)
+  assert.ok(smallComp.reserveTokens >= 12_000 && smallComp.reserveTokens <= 20_000)
+  assert.ok(smallComp.keepRecentTokens >= 6_000 && smallComp.keepRecentTokens <= 10_000)
+
+  // 5. Convergence guard fires browser inspection thrashing + unconditional 30/55 round checkpoints
+  const guard = createConvergenceGuard()
+  let browserNudge: string | null = null
+  for (let i = 1; i <= 16; i++) {
+    guard.noteAssistantToolRound()
+    const tool = i % 2 === 0 ? 'browser_snapshot' : 'browser_click'
+    const n = guard.inspectToolResult(tool, { step: i }, `res-${i}`)
+    if (n && /浏览器页面探测/.test(n)) browserNudge = n
+  }
+  assert.ok(browserNudge, 'alternating browser_click / browser_snapshot thrashing must trigger nudge after round 14')
+
+  let nudge30: string | null = null
+  let nudge55: string | null = null
+  for (let i = 17; i <= 56; i++) {
+    guard.noteAssistantToolRound()
+    const n = guard.inspectToolResult('bash', { cmd: `echo ${i}` }, `out-${i}`)
+    if (n && /30 轮/.test(n)) nudge30 = n
+    if (n && /55 轮/.test(n)) nudge55 = n
+  }
+  assert.ok(nudge30, 'unconditional checkpoint nudge must fire at round 30')
+  assert.ok(nudge55, 'unconditional checkpoint nudge must fire at round 55')
 })
