@@ -1,9 +1,5 @@
 import type { Job, JobMediaArtifact } from '../shared/protocol.ts'
 
-export const NEARBY_BROWSER_WINDOW_MS = 30 * 60 * 1000
-export const CONSECUTIVE_BROWSER_WINDOW_MS = 2 * 60 * 60 * 1000
-export const MAX_INTERVENING_NON_BROWSER_TURNS = 3
-
 export interface AggregatedBrowserCard {
   key: string
   tabId: string | null
@@ -78,31 +74,26 @@ function aggregateArtifacts(artifacts: JobMediaArtifact[], groupByHost: boolean)
 }
 
 /**
- * Aggregates browser activity into ONE clean browser card per session cluster,
- * always kept in its exact chronological position (before the turn's reply):
- * - Consecutive browser turns (0 intervening turns) within 2 hours merge into ONE card.
- * - Nearby browser turns (<= 3 intervening non-browser turns) within 30 minutes merge into ONE card.
- * - Earlier turns in a merged cluster render no duplicate card ('superseded').
+ * Treats the cloud browser card as a single ephemeral workspace across the timeline:
+ * - While one or more browser jobs are actively running/waiting, each active browser job
+ *   shows its live card and all older completed browser turns immediately retire ('superseded').
+ * - When no browser job is active, ONLY the single most recent turn that used the browser
+ *   retains a browser card (in its natural chronological position), regardless of elapsed time
+ *   or whether turns alternated between user and scheduled runs.
+ * - All earlier browser turns render no duplicate card ('superseded').
  */
 export function computeTimelineBrowserPlan(
   jobs: Job[],
   activeBrowserJobIds?: string | ReadonlySet<string> | null,
-  options?: { nearbyWindowMs?: number; consecutiveWindowMs?: number },
 ): Map<string, TurnBrowserPlan> {
-  const nearbyWindowMs = options?.nearbyWindowMs ?? NEARBY_BROWSER_WINDOW_MS
-  const consecutiveWindowMs = options?.consecutiveWindowMs ?? CONSECUTIVE_BROWSER_WINDOW_MS
   const activeSet = activeBrowserJobIds instanceof Set
     ? activeBrowserJobIds
     : (typeof activeBrowserJobIds === 'string' && activeBrowserJobIds ? new Set([activeBrowserJobIds]) : new Set<string>())
   const plans = new Map<string, TurnBrowserPlan>()
-  type Cluster = {
-    indices: number[]
-    artifacts: JobMediaArtifact[]
-    lastUpdatedAt: number
-    hasActive: boolean
-    source: 'user' | 'schedule'
-  }
-  const clusters: Cluster[] = []
+
+  const activeBrowserIndices: number[] = []
+  const allBrowserIndices: number[] = []
+  const previewsByIndex = new Map<number, JobMediaArtifact[]>()
 
   for (let i = 0; i < jobs.length; i++) {
     const job = jobs[i]!
@@ -114,51 +105,30 @@ export function computeTimelineBrowserPlan(
       plans.set(job.id, { mode: 'none', cards: [], totalVisits: 0, mergedTurns: 0 })
       continue
     }
-
-    const source: 'user' | 'schedule' = job.source === 'schedule' ? 'schedule' : 'user'
-    const prevCluster = clusters[clusters.length - 1]
-    const prevIdx = prevCluster ? prevCluster.indices[prevCluster.indices.length - 1]! : -1
-    const gapTurns = prevIdx >= 0 ? (i - prevIdx - 1) : Number.POSITIVE_INFINITY
-    const gapMs = prevCluster ? Math.max(0, job.createdAt - prevCluster.lastUpdatedAt) : Number.POSITIVE_INFINITY
-    const canMerge = !!prevCluster
-      && !active
-      && !prevCluster.hasActive
-      && prevCluster.source === source
-      && (
-        (gapTurns === 0 && gapMs <= consecutiveWindowMs)
-        || (gapTurns <= MAX_INTERVENING_NON_BROWSER_TURNS && gapMs <= nearbyWindowMs)
-      )
-
-    if (canMerge) {
-      prevCluster.indices.push(i)
-      prevCluster.artifacts.push(...previews)
-      prevCluster.lastUpdatedAt = Math.max(prevCluster.lastUpdatedAt, job.updatedAt || job.createdAt)
-    } else {
-      clusters.push({
-        indices: [i],
-        artifacts: [...previews],
-        lastUpdatedAt: job.updatedAt || job.createdAt,
-        hasActive: active,
-        source,
-      })
-    }
+    previewsByIndex.set(i, previews)
+    allBrowserIndices.push(i)
+    if (active) activeBrowserIndices.push(i)
   }
 
-  for (const cluster of clusters) {
-    const tailIdx = cluster.indices[cluster.indices.length - 1]!
-    for (let k = 0; k < cluster.indices.length - 1; k++) {
-      const earlier = jobs[cluster.indices[k]!]!
-      plans.set(earlier.id, { mode: 'superseded', cards: [], totalVisits: 0, mergedTurns: 0 })
+  if (allBrowserIndices.length === 0) return plans
+
+  const visibleIndices = activeBrowserIndices.length > 0
+    ? new Set(activeBrowserIndices)
+    : new Set([allBrowserIndices[allBrowserIndices.length - 1]!])
+
+  for (const idx of allBrowserIndices) {
+    const job = jobs[idx]!
+    if (!visibleIndices.has(idx)) {
+      plans.set(job.id, { mode: 'superseded', cards: [], totalVisits: 0, mergedTurns: 0 })
+      continue
     }
-    const tailJob = jobs[tailIdx]!
-    const tailActive = isJobActive(tailJob.status)
-    const sourceArtifacts = tailActive ? getPreviewArtifacts(tailJob) : cluster.artifacts
-    const agg = aggregateArtifacts(sourceArtifacts, !tailActive)
-    plans.set(tailJob.id, {
+    const active = isJobActive(job.status)
+    const agg = aggregateArtifacts(previewsByIndex.get(idx) ?? [], !active)
+    plans.set(job.id, {
       mode: 'card',
       cards: agg.cards,
       totalVisits: agg.totalVisits,
-      mergedTurns: cluster.indices.length,
+      mergedTurns: 1,
     })
   }
 

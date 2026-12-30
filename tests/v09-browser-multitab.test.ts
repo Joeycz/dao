@@ -536,12 +536,20 @@ test('Anti-tab-explosion: newTab=true reuses exact URL, caps same-origin tabs at
   }
 })
 
-test('Timeline browser aggregation: merges consecutive/nearby historical turns into ONE card with newest site first', () => {
+test('Timeline browser card stays ephemeral: keeps only the latest finished card or currently active cards across user/schedule turns', () => {
   const base = 1_700_000_000_000
-  const makeJob = (id: string, seq: number, status: Job['status'], offsetMin: number, media: NonNullable<Job['mediaArtifacts']>): Job => ({
+  const makeJob = (
+    id: string,
+    seq: number,
+    status: Job['status'],
+    offsetMin: number,
+    media: NonNullable<Job['mediaArtifacts']>,
+    source: 'user' | 'schedule' = 'user',
+  ): Job => ({
     seq,
     id,
     prompt: `turn-${seq}`,
+    source,
     status,
     output: 'done',
     error: null,
@@ -552,38 +560,39 @@ test('Timeline browser aggregation: merges consecutive/nearby historical turns i
     mediaArtifacts: media,
   })
 
-  // Turn 1 (t=0): visits 3 pages on search.example.com + 1 on docs.example.com
+  // Turn 1 (t=0, schedule): visits multiple pages
   const j1 = makeJob('j1', 1, 'completed', 0, [
     { id: 'a1', mimeType: 'image/jpeg', createdAt: base + 1000, tabId: 't1', pageUrl: 'https://search.example.com/top', title: '热榜' },
-    { id: 'a2', mimeType: 'image/jpeg', createdAt: base + 2000, tabId: 't2', pageUrl: 'https://search.example.com/q=1', title: '搜索1' },
-    { id: 'a3', mimeType: 'image/jpeg', createdAt: base + 3000, tabId: 't3', pageUrl: 'https://search.example.com/q=2', title: '搜索2' },
-    { id: 'a4', mimeType: 'image/jpeg', createdAt: base + 4000, tabId: 't4', pageUrl: 'https://www.docs.example.com/s?wd=x', title: '资料库' },
-  ])
-  // Turn 2 (t=55m, consecutive scheduled run within 2h): visits social.example.com + a chrome-error page -> merges with Turn 1 and filters chrome-error!
-  const j2 = makeJob('j2', 2, 'completed', 55, [
-    { id: 'a5-err', mimeType: 'image/jpeg', createdAt: base + 3_305_000, tabId: 't-err', pageUrl: 'chrome-error://chromewebdata/', title: 'err' },
-    { id: 'a5', mimeType: 'image/jpeg', createdAt: base + 3_310_000, tabId: 't5', pageUrl: 'https://social.example.com/u/1', title: '个人主页' },
-  ])
-  // Turn 3 (t=240m, >2h gap -> new independent cluster)
-  const j3 = makeJob('j3', 3, 'running', 240, [
-    { id: 'a6', mimeType: 'image/jpeg', createdAt: base + 14_400_000, tabId: 't6', pageUrl: 'https://news.example/1', title: '新闻' },
-  ])
+    { id: 'a2', mimeType: 'image/jpeg', createdAt: base + 2000, tabId: 't2', pageUrl: 'https://www.docs.example.com/s?wd=x', title: '资料库' },
+  ], 'schedule')
+  // Turn 2 (t=240m, user, >2h gap & different source): visits social.example.com + chrome-error -> supersedes j1 globally
+  const j2 = makeJob('j2', 2, 'completed', 240, [
+    { id: 'a5-err', mimeType: 'image/jpeg', createdAt: base + 14_405_000, tabId: 't-err', pageUrl: 'chrome-error://chromewebdata/', title: 'err' },
+    { id: 'a5-1', mimeType: 'image/jpeg', createdAt: base + 14_408_000, tabId: 't4', pageUrl: 'https://search.example.com/q=1', title: '搜索1' },
+    { id: 'a5-2', mimeType: 'image/jpeg', createdAt: base + 14_410_000, tabId: 't5', pageUrl: 'https://social.example.com/u/1', title: '个人主页' },
+  ], 'user')
+  // Turn 3 (t=250m, text-only): does not erase j2's retained latest card
+  const j3TextOnly = makeJob('j3-text', 3, 'completed', 250, [], 'user')
 
-  const plans = computeTimelineBrowserPlan([j1, j2, j3], 'j3')
-  assert.equal(plans.get('j1')?.mode, 'superseded')
-  assert.equal(plans.get('j1')?.cards.length, 0)
-
-  const p2 = plans.get('j2')!
+  const finishedPlans = computeTimelineBrowserPlan([j1, j2, j3TextOnly])
+  assert.equal(finishedPlans.get('j1')?.mode, 'superseded')
+  assert.equal(finishedPlans.get('j1')?.cards.length, 0)
+  const p2 = finishedPlans.get('j2')!
   assert.equal(p2.mode, 'card')
-  assert.equal(p2.mergedTurns, 2)
-  assert.equal(p2.cards.length, 3, 'chrome-error:// filtered out; 3 real host entries remain')
+  assert.equal(p2.cards.length, 2, 'chrome-error:// filtered out; 2 real host entries remain')
   assert.equal(p2.cards[0]?.host, 'social.example.com', 'newest-visited host must be first/default preview')
-  assert.equal(p2.cards[2]?.host, 'search.example.com')
-  assert.equal(p2.cards[2]?.visitCount, 3)
+  assert.equal(finishedPlans.get('j3-text')?.mode, 'none')
 
-  const p3 = plans.get('j3')!
-  assert.equal(p3.mode, 'card')
-  assert.equal(p3.cards.length, 1)
+  // Turn 4 starts running with browser -> immediately retires j2 so only active card is shown
+  const j4Running = makeJob('j4', 4, 'running', 260, [
+    { id: 'a6', mimeType: 'image/jpeg', createdAt: base + 15_600_000, tabId: 't6', pageUrl: 'https://news.example/1', title: '新闻' },
+  ], 'schedule')
+  const activePlans = computeTimelineBrowserPlan([j1, j2, j3TextOnly, j4Running], 'j4')
+  assert.equal(activePlans.get('j1')?.mode, 'superseded')
+  assert.equal(activePlans.get('j2')?.mode, 'superseded')
+  assert.equal(activePlans.get('j3-text')?.mode, 'none')
+  assert.equal(activePlans.get('j4')?.mode, 'card')
+  assert.equal(activePlans.get('j4')?.cards[0]?.host, 'news.example')
 })
 
 test('Workspace read tool detects PNG/JPEG image magic bytes and returns native multimodal image block', async () => {
