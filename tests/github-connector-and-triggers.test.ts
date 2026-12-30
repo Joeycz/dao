@@ -591,12 +591,18 @@ test('GitHub App Device Flow login, secret redaction, automatic refresh_token re
   assert.ok(secretsList.includes(firstAccess))
   assert.ok(secretsList.includes(firstRefresh))
 
-  // GET /api/connectors exposes authMode + installUrl without leaking secrets
+  // GET /api/connectors exposes built-in defaultGitHubApp + authMode + installUrl without leaking secrets
   const listRes = await app.inject({ method: 'GET', url: '/api/connectors', headers: authHeaders() })
   assert.equal(listRes.statusCode, 200)
-  const listJson = listRes.json() as { connectors: Array<{ id: string; authMode?: string; installUrl?: string }> }
+  const listJson = listRes.json() as {
+    connectors: Array<{ id: string; authMode?: string; installUrl?: string }>
+    defaultGitHubApp?: { slug: string; clientId: string; isDefault: boolean } | null
+  }
   assert.ok(!JSON.stringify(listJson).includes(firstAccess))
   assert.ok(!JSON.stringify(listJson).includes(firstRefresh))
+  assert.equal(listJson.defaultGitHubApp?.slug, 'dao-agents')
+  assert.equal(listJson.defaultGitHubApp?.clientId, 'Iv23liGFuq3NLnnZDKeq')
+  assert.equal(listJson.defaultGitHubApp?.isDefault, true)
   const ghConn = listJson.connectors.find(c => c.id === 'github')
   assert.equal(ghConn?.authMode, 'github_app')
   assert.equal(ghConn?.installUrl, 'https://github.com/apps/dao-agents/installations/new')

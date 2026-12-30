@@ -23,17 +23,27 @@ export interface GitHubAppIdentity {
 }
 
 /**
- * Default built-in GitHub App (optional via env or baked-in slug/clientId).
- * No client_secret or private key is ever needed: Device Flow and refresh_token
- * renewal work purely with the public Client ID.
+ * Dao's official default GitHub App (https://github.com/apps/dao-agents).
+ * Public identifier only — no client_secret or private key is ever needed;
+ * Device Flow and refresh_token renewal work purely with the public Client ID.
+ * Self-hosted deployments can override via DAO_GITHUB_APP_SLUG + DAO_GITHUB_APP_CLIENT_ID,
+ * or disable the built-in default with DAO_GITHUB_APP_SLUG=off.
  */
+export const DEFAULT_GITHUB_APP = Object.freeze({
+  slug: 'dao-agents',
+  clientId: 'Iv23liGFuq3NLnnZDKeq',
+})
+
 export function getDefaultGitHubApp(env: NodeJS.ProcessEnv = process.env): GitHubAppIdentity | null {
   const slug = (env.DAO_GITHUB_APP_SLUG || '').trim().toLowerCase()
+  if (slug === 'none' || slug === 'off' || slug === 'disabled') {
+    return null
+  }
   const clientId = (env.DAO_GITHUB_APP_CLIENT_ID || '').trim()
   if (slug && clientId && !validateGitHubAppIdentity({ slug, clientId })) {
     return { slug, clientId, isDefault: true }
   }
-  return null
+  return { ...DEFAULT_GITHUB_APP, isDefault: true }
 }
 
 export function validateGitHubAppIdentity(input: { slug?: string; clientId?: string }): string | null {
