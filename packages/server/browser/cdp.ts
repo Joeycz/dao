@@ -440,6 +440,8 @@ export function createCdpBrowserManager(options: {
   let lastFrameAt = 0
   let snapshotInFlight: Promise<void> | null = null
   const refreshTimers = new Set<NodeJS.Timeout>()
+  const popupOpenerByTabId = new Map<string, string>() // popup tabId -> opener tabId
+  let lastHumanInputAt = 0
 
   function getActiveTab(): TabSession | null {
     if (activeTabId && tabPool.has(activeTabId)) return tabPool.get(activeTabId)!
@@ -565,15 +567,18 @@ export function createCdpBrowserManager(options: {
     tab.ws.send(JSON.stringify({ id, method, params }))
   }
 
-  async function syncTargetsFromHttp(createIfEmpty = true): Promise<void> {
+  async function syncTargetsFromHttp(createIfEmpty = true): Promise<{ addedIds: string[]; removedIds: string[] }> {
+    const addedIds: string[] = []
+    const removedIds: string[] = []
     const httpInfo = await resolveHttpBase()
     if (!httpInfo) {
       if (tabPool.size === 0) {
         const entry = createTabEntry('default', endpoint)
         tabPool.set('default', entry)
         activeTabId = 'default'
+        addedIds.push('default')
       }
-      return
+      return { addedIds, removedIds }
     }
     let changed = false
     const listRes = await fetch(`${httpInfo.base}/json/list`, { signal: AbortSignal.timeout(5_000) })
@@ -600,6 +605,7 @@ export function createCdpBrowserManager(options: {
           const entry = createTabEntry(id, wsUrl, t.url || 'about:blank', t.title || '')
           tabPool.set(id, entry)
           trackUrlOrigin(entry.url)
+          addedIds.push(id)
           changed = true
         }
       }
@@ -609,6 +615,7 @@ export function createCdpBrowserManager(options: {
             rejectTabInflight(tab, '标签页已关闭')
             try { tab.ws?.close() } catch { /* ignore */ }
             tabPool.delete(id)
+            removedIds.push(id)
             changed = true
           }
         }
@@ -617,14 +624,56 @@ export function createCdpBrowserManager(options: {
     if (tabPool.size === 0 && createIfEmpty) {
       const created = await createRawTab('about:blank')
       if (!created) throw new Error('无法从 Chrome DevTools 接口获取页面 WebSocket 地址')
+      addedIds.push(created.id)
       changed = true
     }
     if (!activeTabId || !tabPool.has(activeTabId)) {
-      const first = tabPool.values().next().value as TabSession | undefined
-      activeTabId = first?.id ?? null
+      const preferredOpener = activeTabId ? popupOpenerByTabId.get(activeTabId) : undefined
+      const fallback = (preferredOpener ? tabPool.get(preferredOpener) : undefined)
+        ?? (tabPool.values().next().value as TabSession | undefined)
+      activeTabId = fallback?.id ?? null
       changed = true
     }
+    for (const id of removedIds) {
+      popupOpenerByTabId.delete(id)
+    }
     if (changed) broadcastTabs()
+    return { addedIds, removedIds }
+  }
+
+  async function followHumanOpenedPopup(
+    beforeIds: Set<string>,
+    openerId: string,
+    expectedUrl?: string,
+  ): Promise<string | null> {
+    const { addedIds } = await syncTargetsFromHttp(false).catch(() => ({ addedIds: [] as string[], removedIds: [] as string[] }))
+    const freshIds = addedIds.filter(id => !beforeIds.has(id) && tabPool.has(id))
+    if (freshIds.length === 0) return null
+    const preferred = (expectedUrl && freshIds.find(id => {
+      const u = tabPool.get(id)?.url || ''
+      return u === expectedUrl || (expectedUrl.length > 12 && u.startsWith(expectedUrl.slice(0, 40)))
+    })) || freshIds[0]!
+    popupOpenerByTabId.set(preferred, openerId)
+    await activateTab(preferred).catch(() => {})
+    schedulePostInputFrames([150, 550, 1200])
+    return preferred
+  }
+
+  async function recoverClosedActiveTab(closedTabId: string): Promise<void> {
+    await new Promise(r => setTimeout(r, 80))
+    if (activeTabId !== closedTabId && activeTabId && tabPool.has(activeTabId)) return
+    const openerId = popupOpenerByTabId.get(closedTabId)
+    await syncTargetsFromHttp(false).catch(() => {})
+    if (tabPool.has(closedTabId)) return
+    const targetId = (openerId && tabPool.has(openerId))
+      ? openerId
+      : (activeTabId && tabPool.has(activeTabId)
+          ? activeTabId
+          : (tabPool.keys().next().value as string | undefined))
+    if (targetId) {
+      await activateTab(targetId).catch(() => {})
+      schedulePostInputFrames([150, 600, 1400])
+    }
   }
 
   async function createRawTab(initialUrl = 'about:blank'): Promise<TabSession | null> {
@@ -698,11 +747,15 @@ export function createCdpBrowserManager(options: {
         }, { once: true })
 
         socket.addEventListener('close', () => {
+          const wasActive = activeTabId === tab.id
           if (tab.ws === socket) {
             tab.ws = null
             tab.screencastActive = false
           }
           rejectTabInflight(tab, '浏览器 CDP 连接已关闭')
+          if (wasActive && screencastListeners.size > 0) {
+            void recoverClosedActiveTab(tab.id)
+          }
         })
 
         socket.addEventListener('message', ev => {
@@ -744,6 +797,23 @@ export function createCdpBrowserManager(options: {
                 tab.lastActivityAt = Date.now()
                 trackUrlOrigin(navUrl)
                 broadcastTabs()
+              }
+              return
+            }
+            if (msg.method === 'Page.windowOpen' && msg.params) {
+              const openUrl = typeof msg.params.url === 'string' ? msg.params.url : ''
+              if (tab.id === activeTabId && screencastListeners.size > 0 && Date.now() - lastHumanInputAt < 5_000) {
+                const beforeIds = new Set(tabPool.keys())
+                const openerId = tab.id
+                for (const delay of [120, 450]) {
+                  const timer = setTimeout(() => {
+                    refreshTimers.delete(timer)
+                    if (activeTabId !== openerId) return
+                    void followHumanOpenedPopup(beforeIds, openerId, openUrl || undefined)
+                  }, delay)
+                  timer.unref?.()
+                  refreshTimers.add(timer)
+                }
               }
               return
             }
@@ -2052,6 +2122,10 @@ export function createCdpBrowserManager(options: {
     }
 
     const tab = await ensureActiveConnected()
+    lastHumanInputAt = Date.now()
+    const mayOpenPopup = (input.kind === 'mouse' && (input.action === 'click' || input.action === 'up'))
+      || (input.kind === 'key' && input.key === 'Enter')
+    const beforeTabIds = mayOpenPopup ? new Set(tabPool.keys()) : null
     if (input.kind === 'mouse') {
       const button = input.button ?? 'left'
       if (input.action === 'move') {
@@ -2115,6 +2189,20 @@ export function createCdpBrowserManager(options: {
       } else if (input.action === 'reload') {
         await sendOnTab(tab, 'Page.reload', {})
         await new Promise(r => setTimeout(r, 350))
+      }
+    }
+    if (mayOpenPopup && beforeTabIds) {
+      await new Promise(r => setTimeout(r, 150))
+      const switchedTo = await followHumanOpenedPopup(beforeTabIds, tab.id)
+      if (!switchedTo && screencastListeners.size > 0) {
+        const openerId = tab.id
+        const delayedCheck = setTimeout(() => {
+          refreshTimers.delete(delayedCheck)
+          if (activeTabId !== openerId) return
+          void followHumanOpenedPopup(beforeTabIds, openerId)
+        }, 450)
+        delayedCheck.unref?.()
+        refreshTimers.add(delayedCheck)
       }
     }
     const active = getActiveTab() ?? tab
@@ -2341,6 +2429,7 @@ export function createCdpBrowserManager(options: {
       }
     }
     tabPool.clear()
+    popupOpenerByTabId.clear()
     activeTabId = null
   }
 
