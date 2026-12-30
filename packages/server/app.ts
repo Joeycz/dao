@@ -1291,6 +1291,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       const body = z.object({ bypassGate: z.boolean().optional() }).parse(req.body ?? {})
       const result = await timeline.runIdempotentAsync(`schedules:run:${id}`, key, { id, ...body }, async () => {
         try {
+          browserInteractions.clearTakeoverCooldown()
           const outcome = await scheduler.runSchedule(id, session.deviceName, { bypassGate: body.bypassGate })
           return { ok: true, ...outcome }
         } catch (err) {
@@ -1414,6 +1415,9 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         }
       }
       const state = await browser.dispatchHumanInput(body)
+      if (state.url && /^https?:\/\//i.test(state.url)) {
+        browserInteractions.clearTakeoverCooldown(state.url)
+      }
       return { ok: true, ...state }
     })
 
@@ -1920,6 +1924,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         if (row.status === 'queued' || row.status === 'running' || row.status === 'waiting') {
           throw new RequestError(409, '任务仍在执行中，无需重试')
         }
+        browserInteractions.clearTakeoverCooldown()
 
         if (row.source === 'schedule' && row.schedule_id) {
           const schedExists = db.prepare('SELECT id FROM schedules WHERE id = ?').get(row.schedule_id) as { id: string } | undefined

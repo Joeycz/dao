@@ -651,6 +651,7 @@ export function createConvergenceGuard(options: { maxToolRounds?: number } = {})
 
 export interface PiExtraToolContext {
   jobId: string
+  source?: 'user' | 'schedule'
   workspaceRoot: string
   dataDir: string
   hooks: ExecutorHooks
@@ -691,7 +692,7 @@ function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false
   const runtime = createExtensionRuntime()
   const runtimeClockNote = '每条输入末尾的「[Dao 运行环境]」块包含本轮开始时的本地时间与用户时区，请据此理解「今天/明天/稍后」等相对时间，但不要在回复中复述该元数据块。'
   const browserGuide = hasBrowser
-    ? '你已接入云端远程浏览器（browser_open / snapshot / click / fill / upload / press / scroll / wait / tabs / extract / screenshot / browser_request_secret_input / browser_request_takeover），且浏览器与沙箱共享 /workspace 文件系统。浏览器默认在当前标签页内复用跳转：常规搜索、翻页、跨站连续调研请直接调用 browser_open（不要传 newTab: true），系统会自动复用现有标签页避免堆积冗余标签页；仅在确实需要同时并排保持两个页面对照操作时才传 newTab: true 并用 tabId 区分。打开页面后若需立即点击或填写，请在 browser_open 传 includeSnapshot: true 一次拿到 @eN 元素引用，减少多余往返；等待页面加载优先用带 text/urlContains 条件的 browser_wait 而非反复轮询；上传本地图片、视频或文档到网页请务必使用 browser_upload（传入 /workspace 下的路径，可省略 target 自动匹配页面隐藏的文件上传控件，支持一次最多 9 个文件），严禁用 browser_fill 填文件路径，上传后请用 browser_wait 和 browser_snapshot 确认页面上传状态就绪再提交（browser_screenshot 仅保存用户侧产物，不向你返回像素）；严禁将本地图片或文件私自上传到第三方公共临时图床或网盘（如 tmpfiles、0x0.st、catbox 等）做预览或中转，如需查看自己生成的图片请直接调用 read 工具读取，如需交给用户预览下载请调用 deliver_file；浏览器中下载的文件会自动落盘到 /workspace/downloads/ 可直接读取或交付；遇到登录账号密码/短信验证码时严禁让用户在聊天框发密码，必须调用 browser_request_secret_input 弹出隐私盲填框（输入内容绝不进入上下文）；遇到扫码登录、滑块验证码或复杂人工校验时调用 browser_request_takeover 让用户直接接管远程浏览器。'
+    ? '你已接入云端远程浏览器（browser_open / snapshot / click / fill / upload / press / scroll / wait / tabs / extract / screenshot / browser_request_secret_input / browser_request_takeover），且浏览器与沙箱共享 /workspace 文件系统。浏览器默认在当前标签页内复用跳转：常规搜索、翻页、跨站连续调研请直接调用 browser_open（不要传 newTab: true），系统会自动复用现有标签页避免堆积冗余标签页；仅在确实需要同时并排保持两个页面对照操作时才传 newTab: true 并用 tabId 区分。打开页面后若需立即点击或填写，请在 browser_open 传 includeSnapshot: true 一次拿到 @eN 元素引用，减少多余往返；等待页面加载优先用带 text/urlContains 条件的 browser_wait 而非反复轮询；上传本地图片、视频或文档到网页请务必使用 browser_upload（传入 /workspace 下的路径，可省略 target 自动匹配页面隐藏的文件上传控件，支持一次最多 9 个文件），严禁用 browser_fill 填文件路径，上传后请用 browser_wait 和 browser_snapshot 确认页面上传状态就绪再提交（browser_screenshot 仅保存用户侧产物，不向你返回像素）；严禁将本地图片或文件私自上传到第三方公共临时图床或网盘（如 tmpfiles、0x0.st、catbox 等）做预览或中转，如需查看自己生成的图片请直接调用 read 工具读取，如需交给用户预览下载请调用 deliver_file；浏览器中下载的文件会自动落盘到 /workspace/downloads/ 可直接读取或交付；遇到登录账号密码/短信验证码时严禁让用户在聊天框发密码，必须调用 browser_request_secret_input 弹出隐私盲填框（输入内容绝不进入上下文）；遇到扫码登录、滑块验证码、复杂人工校验或目标站点登录态失效（跳转登录页、提示请登录后使用、页面显示未登录但任务需要登录身份操作）时，必须第一时间先调用 browser_request_takeover 让用户接管远程浏览器完成登录——切勿先做画图/搜集等耗时前置工作、切勿在定时任务里擅自跳过登录提醒、切勿反复刷新探测，更严禁通过脚本或 CDP 调用 clearBrowserCookies / clearDataForOrigin 清空浏览器 Cookie 与会话；若接管超时或被取消，直接用简洁中文告知用户「需要重新登录后点击重试」并立即结束。'
     : ''
   const scheduleGuide = hasScheduler
     ? '你已接入定时任务工具（schedule_list / schedule_upsert / schedule_toggle / schedule_delete），当用户要求定时或预约执行某项任务时，可直接按用户本地时间创建周期或一次性定时任务并告知可在「定时任务」页面查看管理；除非用户主动询问或指定其他时区，无需刻意强调时区概念。'
@@ -1237,6 +1238,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       if (config.extraTools) {
         const extras = await config.extraTools({
           jobId: input.jobId,
+          source: isScheduled ? 'schedule' : 'user',
           workspaceRoot,
           dataDir: config.dataDir,
           hooks,

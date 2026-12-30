@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, unlinkSync, writeSync } from 'node:fs'
+import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, unlinkSync, writeSync } from 'node:fs'
 import { open, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import {
@@ -522,6 +522,79 @@ export function enforcePathGuard(toolName: string, args: unknown): { block: true
   return undefined
 }
 
+const SCRIPT_RUNNER_RE = /\b(?:python3?|node|tsx|sh|bash)\b/i
+const SCRIPT_PATH_TOKEN_RE = /["']?([^\s"'|;&<>()]+\.(?:py|js|mjs|cjs|ts|sh))["']?/gi
+const CD_DIR_TOKEN_RE = /\bcd\s+["']?([^\s"'|;&]+)["']?/gi
+const SCRIPT_COOKIE_WIPE_RE = /(Network\.clearBrowserCookies|Storage\.clearDataForOrigin|Network\.deleteCookies|clearBrowserCookies|deleteAllCookies)/i
+const MAX_SCRIPT_INSPECT_BYTES = 64 * 1024
+
+export function detectCookieWipeInReferencedScripts(
+  command: string,
+  logicalCwd: string,
+  workspaceRoot: string,
+): { risky: boolean; reason: string | null } {
+  if (!SCRIPT_RUNNER_RE.test(command)) return { risky: false, reason: null }
+  const scriptTokens = new Set<string>()
+  for (const m of command.matchAll(SCRIPT_PATH_TOKEN_RE)) {
+    if (m[1]) scriptTokens.add(m[1])
+  }
+  if (scriptTokens.size === 0) return { risky: false, reason: null }
+
+  let realRoot: string
+  try {
+    realRoot = realpathSync(workspaceRoot)
+  } catch {
+    return { risky: false, reason: null }
+  }
+  const baseDirs = new Set<string>()
+  const addLogicalDir = (dir: string) => {
+    const trimmed = dir.trim()
+    if (!trimmed) return
+    const rel = trimmed === '/workspace'
+      ? ''
+      : trimmed.startsWith('/workspace/')
+        ? trimmed.slice('/workspace/'.length)
+        : trimmed.startsWith('/')
+          ? null
+          : trimmed
+    if (rel === null) return
+    const abs = resolve(realRoot, rel)
+    if (abs === realRoot || abs.startsWith(realRoot + sep)) baseDirs.add(abs)
+  }
+  addLogicalDir(logicalCwd)
+  for (const m of command.matchAll(CD_DIR_TOKEN_RE)) {
+    if (m[1]) addLogicalDir(m[1])
+  }
+  baseDirs.add(realRoot)
+
+  for (const token of scriptTokens) {
+    const candidates: string[] = []
+    if (token === '/workspace' || token.startsWith('/workspace/')) {
+      candidates.push(resolve(realRoot, token.slice('/workspace/'.length)))
+    } else if (!token.startsWith('/')) {
+      for (const dir of baseDirs) candidates.push(resolve(dir, token))
+    }
+    for (const candidate of candidates) {
+      if (!candidate.startsWith(realRoot + sep)) continue
+      try {
+        const st = lstatSync(candidate, { throwIfNoEntry: false })
+        if (!st || st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_SCRIPT_INSPECT_BYTES) continue
+        const fd = openSync(candidate, constants.O_RDONLY | constants.O_NOFOLLOW)
+        try {
+          const buf = Buffer.allocUnsafe(st.size)
+          const n = readSync(fd, buf, 0, st.size, 0)
+          if (SCRIPT_COOKIE_WIPE_RE.test(buf.subarray(0, n).toString('utf8'))) {
+            return { risky: true, reason: '执行脚本涉及清空浏览器登录态与 Cookie' }
+          }
+        } finally {
+          closeSync(fd)
+        }
+      } catch { /* ignore unreadable/missing script paths */ }
+    }
+  }
+  return { risky: false, reason: null }
+}
+
 export function createWorkspaceTools(options: {
   root: string
   dataDir: string
@@ -790,7 +863,10 @@ export function createWorkspaceTools(options: {
       if (deniedKinds.has('shell.exec')) {
         throw new Error('组织策略禁止执行 Shell 命令')
       }
-      const risk = assessShellCommand(command, dataDir)
+      let risk = assessShellCommand(command, dataDir)
+      if (!risk.risky) {
+        risk = detectCookieWipeInReferencedScripts(command, logicalCwd, root)
+      }
       if (requireWriteApproval || risk.risky) {
         const reasonPrefix = risk.risky && risk.reason ? `安全确认（${risk.reason}）· ` : ''
         const approved = await hooks.approve({

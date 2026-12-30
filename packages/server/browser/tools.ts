@@ -12,8 +12,64 @@ import { assertSafeOutboundUrl } from '../net-guard.ts'
 import { sliceSafeChars } from '../scrub.ts'
 import type { SecretsVault } from '../secrets.ts'
 import type { CdpBrowserManager } from './cdp.ts'
-import type { BrowserInteractions } from './interactions.ts'
+import { normalizeTakeoverSiteKey, type BrowserInteractions } from './interactions.ts'
 import { classifySensitiveUrl, isHighRiskBrowserAction } from './sensitive-sites.ts'
+
+export type BrowserLoginWallKind = 'login_wall' | 'logged_out_ui' | null
+
+const LOGIN_HOST_PREFIX_RE = /^(?:passport|login|signin|sign-in|accounts|sso|auth|id)\./i
+const LOGIN_PATH_SEGMENT_RE = /(?:^|\/)(?:newlogin|login|signin|sign-in|passport|visitor\/visitor|oauth2?\/authorize)(?:$|[/?#.])/i
+const LOGIN_TITLE_RE = /^(?:登录|登陆|账号登录|用户登录|扫码登录|微博登录|Sign\s*in|Log\s*in)\b|请先登录|登录后(?:继续|查看|使用)|登录验证/i
+const LOGIN_WALL_TEXT_RE = /前方拥堵[，,\s]*请登录后使用|请登录后(?:使用|继续|查看|操作)|请先登录后|请使用.{0,12}扫码|手机扫码安全登录|扫码登录|安全验证后登录|Sign in to continue|Log in to continue/i
+const LOGGED_OUT_UI_RE = /登录\s*\/\s*注册|立即登录/i
+
+export function detectBrowserLoginWall(input: {
+  url?: string
+  title?: string
+  snapshotText?: string
+}): { kind: BrowserLoginWallKind; site: string | null } {
+  const url = input.url || ''
+  const title = input.title || ''
+  const snapshotText = input.snapshotText || ''
+  const site = normalizeTakeoverSiteKey(url)
+
+  if (/^https?:\/\//i.test(url)) {
+    try {
+      const parsed = new URL(url)
+      if (LOGIN_HOST_PREFIX_RE.test(parsed.hostname) || LOGIN_PATH_SEGMENT_RE.test(parsed.pathname)) {
+        return { kind: 'login_wall', site }
+      }
+    } catch { /* ignore malformed URL */ }
+  }
+  if (title && LOGIN_TITLE_RE.test(title)) {
+    return { kind: 'login_wall', site }
+  }
+  if (snapshotText && LOGIN_WALL_TEXT_RE.test(snapshotText)) {
+    return { kind: 'login_wall', site }
+  }
+  if (snapshotText && LOGGED_OUT_UI_RE.test(snapshotText)) {
+    return { kind: 'logged_out_ui', site }
+  }
+  return { kind: null, site }
+}
+
+function formatLoginWallNote(
+  detection: { kind: BrowserLoginWallKind; site: string | null },
+  cooldownActive: boolean,
+): string {
+  if (!detection.kind) return ''
+  const siteLabel = detection.site || '当前站点'
+  if (cooldownActive) {
+    if (detection.kind === 'login_wall') {
+      return `\n[登录态失效提示（冷却中）：${siteLabel} 仍处于登录拦截/未登录状态，且此前定时任务等待人工登录已超时。请勿重复调用 browser_request_takeover、勿做耗时前置工作、严禁清空浏览器 Cookie，直接用简洁中文告知用户「${siteLabel} 登录态仍未恢复，请登录后点击重试」并立即结束本轮任务。]`
+    }
+    return `\n[未登录状态提示（冷却中）：页面出现登录入口，且 ${siteLabel} 此前等待人工登录已超时。若本任务需要已登录身份操作，请勿重复弹窗、勿做耗时前置工作、严禁清空浏览器 Cookie，直接告知用户「${siteLabel} 登录态仍未恢复，请登录后点击重试」并立即结束本轮任务。]`
+  }
+  if (detection.kind === 'login_wall') {
+    return `\n[登录态失效提示：当前页面已跳转登录页或触发登录拦截（${siteLabel}）。若任务需要登录态，请立即优先调用 browser_request_takeover（扫码/人工校验）或 browser_request_secret_input（账密/短信）通知用户重新登录，不要先做画图/搜集等耗时前置工作、不要反复刷新探测，且严禁清空浏览器 Cookie 或尝试绕过登录。]`
+  }
+  return `\n[未登录状态提示：页面出现「登录/注册」入口，${siteLabel} 当前可能处于未登录态。若后续操作需要已登录身份（如发帖、评论、转发、私信或查看个人数据），请立即先调用 browser_request_takeover 通知用户扫码登录，不要先做耗时前置工作，严禁清空浏览器 Cookie。]`
+}
 
 const MAX_BROWSER_UPLOAD_BYTES = 500 * 1024 * 1024 // 500 MB (covers images, PDFs, and HD short videos)
 const STAGE_CLEANUP_MS = 10 * 60 * 1000
@@ -254,6 +310,7 @@ export function createBrowserTools(options: {
           ? (result.reloaded ? '复用已有标签页并刷新' : '直接复用已有标签页')
           : '新建标签页'
         let snapshotSection = ''
+        let cleanSnapshotTree = ''
         if (params.includeSnapshot) {
           // Re-check human control state after async navigation & preview screenshot before capturing ARIA tree.
           if (!options.interactions.isHumanControlActive().active) {
@@ -281,8 +338,8 @@ export function createBrowserTools(options: {
                   // Page navigated away during screenshot/snapshot: drop mismatched inline snapshot & refs.
                   options.browser.clearTabRefs?.(result.tabId)
                 } else {
-                  const cleanTree = scrubSecrets(snap.treeText, allSecrets())
-                  snapshotSection = `\n\n[页面交互快照]\n${cleanTree}`
+                  cleanSnapshotTree = scrubSecrets(snap.treeText, allSecrets())
+                  snapshotSection = `\n\n[页面交互快照]\n${cleanSnapshotTree}`
                 }
               }
             }
@@ -300,10 +357,19 @@ export function createBrowserTools(options: {
               ? '\n[风控熔断提示：已连续多次遇到站点加载失败或限流拦截，严禁继续重试、轮询或尝试接口绕过，请立即停止对该站点的操作并如实向用户汇报现状。]'
               : '\n[站点访问受限提示：当前页面未能正常加载（可能触发站点限流、反爬拦截或网络异常）。如再次受限请立即停手并如实汇报，避免加重风控或浪费步骤。]')
           : ''
+        const loginDetection = isErrorPage
+          ? { kind: null as BrowserLoginWallKind, site: null }
+          : detectBrowserLoginWall({ url: result.url, title: result.title, snapshotText: cleanSnapshotTree })
+        const loginCooldownActive = Boolean(
+          ctx.source === 'schedule'
+          && loginDetection.site
+          && options.interactions.isTakeoverCooldownActive?.(loginDetection.site),
+        )
+        const loginNote = formatLoginWallNote(loginDetection, loginCooldownActive)
         return {
           content: [{
             type: 'text',
-            text: `已打开页面：${safeTitle}\nTab ID: ${result.tabId}（${tabNote}，当前共 ${result.tabs.length} 个标签页）\nURL: ${safeUrl}${result.sensitive ? '\n[提示：当前为高敏站点，如需账号密码请使用 browser_request_secret_input，如需扫码/验证码请使用 browser_request_takeover]' : ''}${rateLimitNote}${snapshotSection}`,
+            text: `已打开页面：${safeTitle}\nTab ID: ${result.tabId}（${tabNote}，当前共 ${result.tabs.length} 个标签页）\nURL: ${safeUrl}${result.sensitive ? '\n[提示：当前为高敏站点，如需账号密码请使用 browser_request_secret_input，如需扫码/验证码请使用 browser_request_takeover]' : ''}${rateLimitNote}${loginNote}${snapshotSection}`,
           }],
           details: undefined,
         }
@@ -324,10 +390,17 @@ export function createBrowserTools(options: {
         const snap = await options.browser.snapshot(targetTabId, { secrets: secretsNow })
         rememberTab(snap.tabId)
         const cleanTree = scrubSecrets(snap.treeText, secretsNow)
+        const loginDetection = detectBrowserLoginWall({ url: snap.url, title: snap.title, snapshotText: cleanTree })
+        const loginCooldownActive = Boolean(
+          ctx.source === 'schedule'
+          && loginDetection.site
+          && options.interactions.isTakeoverCooldownActive?.(loginDetection.site),
+        )
+        const loginNote = formatLoginWallNote(loginDetection, loginCooldownActive)
         return {
           content: [{
             type: 'text',
-            text: `页面 [Tab ${snap.tabId ?? 'active'}]：${scrubSecrets(snap.title || '(无标题)', secretsNow)} (${scrubSecrets(snap.url, secretsNow)})\n\n${cleanTree}`,
+            text: `页面 [Tab ${snap.tabId ?? 'active'}]：${scrubSecrets(snap.title || '(无标题)', secretsNow)} (${scrubSecrets(snap.url, secretsNow)})${loginNote}\n\n${cleanTree}`,
           }],
           details: undefined,
         }
@@ -737,12 +810,38 @@ export function createBrowserTools(options: {
           jobId: ctx.jobId,
           tabId: jobDefaultTabId,
           reason: params.reason,
+          isScheduled: ctx.source === 'schedule',
           hooks: ctx.hooks,
         })
         ctx.hooks.onActivity()
         await capturePreviewArtifact(jobDefaultTabId)
         if (!outcome.completed) {
-          return { content: [{ type: 'text', text: `用户取消了远程浏览器接管（${outcome.note || '未完成'}）。` }], details: undefined }
+          const siteLabel = normalizeTakeoverSiteKey(outcome.url) || '目标站点'
+          if (outcome.cooldownSkipped) {
+            return {
+              content: [{
+                type: 'text',
+                text: `${siteLabel} 此前定时任务等待人工登录已超时，暂不重复弹出接管窗口。请立即停止本轮任务，用简洁中文直接告知用户「${siteLabel} 登录态仍未恢复，请登录后点击重试」，切勿尝试绕过登录或清空浏览器 Cookie。`,
+              }],
+              details: undefined,
+            }
+          }
+          if (outcome.timedOut) {
+            return {
+              content: [{
+                type: 'text',
+                text: `等待用户接管登录超时（${outcome.note || '未完成'}）。请立即停止本轮任务，用简洁中文直接告知用户「${siteLabel} 登录态已失效，等待登录超时，请重新登录后点击重试」，切勿继续硬跑、尝试绕过或报无关错误。`,
+              }],
+              details: undefined,
+            }
+          }
+          return {
+            content: [{
+              type: 'text',
+              text: `用户取消了远程浏览器接管（${outcome.note || '未完成'}）。请立即停止需要登录态的操作并简洁告知用户，不要重复弹出接管请求。`,
+            }],
+            details: undefined,
+          }
         }
         ctx.onSideEffect()
         const secretsNow = allSecrets()

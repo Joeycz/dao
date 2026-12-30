@@ -13,7 +13,36 @@ interface PendingTakeover {
   tabId?: string
   submitting: boolean
   cancelTimer: () => void
-  resolve: (result: { completed: boolean; note?: string; url: string; title: string }) => void
+  resolve: (result: { completed: boolean; timedOut?: boolean; cooldownSkipped?: boolean; note?: string; url: string; title: string }) => void
+}
+
+const MULTI_PART_TLDS = new Set([
+  'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
+  'co.uk', 'org.uk', 'ac.uk', 'co.jp', 'ne.jp', 'or.jp',
+  'com.hk', 'com.tw', 'com.au', 'co.kr', 'com.sg',
+])
+
+export function normalizeTakeoverSiteKey(urlOrOrigin: string): string | null {
+  const raw = (urlOrOrigin || '').trim()
+  if (!raw) return null
+  let host = ''
+  try {
+    host = raw.includes('://')
+      ? new URL(raw).hostname.toLowerCase()
+      : raw.toLowerCase().split('/')[0]!.split(':')[0]!
+  } catch {
+    return null
+  }
+  host = host.replace(/\.$/, '')
+  if (!host) return null
+  if (host === 'localhost' || /^\d+(?:\.\d+){3}$/.test(host) || host.includes(':')) return host
+  const parts = host.split('.').filter(Boolean)
+  if (parts.length <= 2) return host
+  const lastTwo = parts.slice(-2).join('.')
+  if (MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.')
+  }
+  return lastTwo
 }
 
 interface PendingBlindInput {
@@ -30,12 +59,14 @@ export function createBrowserInteractions(options: {
   secrets: SecretsVault
   sensitiveSites?: string[]
   takeoverTimeoutMs?: number
+  takeoverCooldownMs?: number
   blindInputTimeoutMs?: number
   notify?: NotificationSink
   emit: (event: StreamEventPayload) => void
 }) {
   const { db, browser, secrets, sensitiveSites, notify, emit } = options
   const takeoverTimeoutMs = options.takeoverTimeoutMs ?? 15 * 60 * 1000
+  const takeoverCooldownMs = options.takeoverCooldownMs ?? 6 * 60 * 60 * 1000
   const blindInputTimeoutMs = options.blindInputTimeoutMs ?? 10 * 60 * 1000
   let activeTakeover: PendingTakeover | null = null
   let activeBlindInput: PendingBlindInput | null = null
@@ -43,6 +74,29 @@ export function createBrowserInteractions(options: {
   let blindInputBusy = false
   const takeoverWaiters: Array<() => void> = []
   const blindInputWaiters: Array<() => void> = []
+  const timedOutTakeoverSites = new Map<string, { at: number; jobId: string; origin: string; url: string }>()
+
+  function isTakeoverCooldownActive(urlOrOrigin: string): boolean {
+    if (takeoverCooldownMs <= 0) return false
+    const siteKey = normalizeTakeoverSiteKey(urlOrOrigin)
+    if (!siteKey) return false
+    const entry = timedOutTakeoverSites.get(siteKey)
+    if (!entry) return false
+    if (Date.now() - entry.at >= takeoverCooldownMs) {
+      timedOutTakeoverSites.delete(siteKey)
+      return false
+    }
+    return true
+  }
+
+  function clearTakeoverCooldown(urlOrOrigin?: string): void {
+    if (!urlOrOrigin) {
+      timedOutTakeoverSites.clear()
+      return
+    }
+    const siteKey = normalizeTakeoverSiteKey(urlOrOrigin)
+    if (siteKey) timedOutTakeoverSites.delete(siteKey)
+  }
 
   function waitForTurn(
     isBusy: () => boolean,
@@ -86,8 +140,9 @@ export function createBrowserInteractions(options: {
     jobId: string
     tabId?: string
     reason: string
+    isScheduled?: boolean
     hooks: ExecutorHooks
-  }): Promise<{ completed: boolean; note?: string; url: string; title: string }> {
+  }): Promise<{ completed: boolean; timedOut?: boolean; cooldownSkipped?: boolean; note?: string; url: string; title: string }> {
     if (input.hooks.signal.aborted) {
       return { completed: false, note: '任务已中止', url: '', title: '' }
     }
@@ -126,6 +181,21 @@ export function createBrowserInteractions(options: {
       ? classifySensitiveUrl(meta.url, sensitiveSites)
       : { sensitive: false, origin: meta.origin }
 
+    const siteKey = normalizeTakeoverSiteKey(meta.origin || check.origin || meta.url)
+    if (input.isScheduled && siteKey && isTakeoverCooldownActive(siteKey)) {
+      takeoverBusy = false
+      wakeNext(takeoverWaiters)
+      recordAudit(db, 'system', 'browser.takeover_cooldown_skipped', { siteKey, origin: meta.origin || check.origin, url: meta.url }, { jobId: input.jobId })
+      return {
+        completed: false,
+        timedOut: false,
+        cooldownSkipped: true,
+        note: '该站点此前定时任务等待人工登录已超时，暂不重复弹出接管窗口',
+        url: meta.url,
+        title: meta.title,
+      }
+    }
+
     const now = Date.now()
     const req: BrowserTakeoverRequest = {
       id: randomUUID(),
@@ -146,7 +216,7 @@ export function createBrowserInteractions(options: {
 
     return await new Promise(resolve => {
       let settled = false
-      const finish = (res: { completed: boolean; note?: string; url: string; title: string }) => {
+      const finish = (res: { completed: boolean; timedOut?: boolean; cooldownSkipped?: boolean; note?: string; url: string; title: string }) => {
         if (settled) return
         settled = true
         clearTimeout(timeoutTimer)
@@ -159,9 +229,12 @@ export function createBrowserInteractions(options: {
       }
       const timeoutTimer = setTimeout(() => {
         if (settled || activeTakeover?.submitting) return
-        recordAudit(db, 'system', 'browser.takeover_timeout', { id: req.id, origin: req.origin }, { jobId: req.jobId })
+        if (siteKey && takeoverCooldownMs > 0) {
+          timedOutTakeoverSites.set(siteKey, { at: Date.now(), jobId: req.jobId, origin: req.origin, url: req.url })
+        }
+        recordAudit(db, 'system', 'browser.takeover_timeout', { id: req.id, origin: req.origin, siteKey }, { jobId: req.jobId })
         emit({ type: 'browser.takeover.resolved', data: { id: req.id, jobId: req.jobId, status: 'timeout' } })
-        finish({ completed: false, note: '等待人工接管超时，已自动释放任务队列', url: req.url, title: req.title })
+        finish({ completed: false, timedOut: true, cooldownSkipped: false, note: '等待人工接管超时，已自动释放任务队列', url: req.url, title: req.title })
       }, takeoverTimeoutMs)
       timeoutTimer.unref?.()
       const onAbort = () => {
@@ -207,6 +280,10 @@ export function createBrowserInteractions(options: {
     if (activeTakeover !== current) return false
 
     const status = input.completed ? 'completed' : 'cancelled'
+    if (input.completed) {
+      clearTakeoverCooldown(current.request.origin || current.request.url)
+      clearTakeoverCooldown(url)
+    }
     recordAudit(db, actor, 'browser.takeover_resolved', {
       id,
       status,
@@ -411,6 +488,9 @@ export function createBrowserInteractions(options: {
 
     // Never log plaintext values; record only field names, authoritative origin, and sanitized failure reason.
     const status = fillResult.ok ? 'filled' : 'failed'
+    if (fillResult.ok) {
+      clearTakeoverCooldown(fillResult.origin || current.request.origin || current.request.url)
+    }
     recordAudit(db, actor, fillResult.ok ? 'browser.blind_input_filled' : 'browser.blind_input_failed', {
       id,
       origin: fillResult.origin,
@@ -436,6 +516,8 @@ export function createBrowserInteractions(options: {
     resolveTakeover,
     requestBlindInput,
     submitBlindInput,
+    isTakeoverCooldownActive,
+    clearTakeoverCooldown,
   }
 }
 
