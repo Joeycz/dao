@@ -128,10 +128,11 @@ export function createConnectorTriggerEngine(options: {
   store: ConnectorStore
   timeline: Timeline
   notify?: NotificationSink
+  resolveToken?: (connectorId: string) => Promise<string | null>
   allowPrivateHttp?: boolean
   tickIntervalMs?: number
 }) {
-  const { db, store, timeline, notify, allowPrivateHttp } = options
+  const { db, store, timeline, notify, resolveToken, allowPrivateHttp } = options
   const tickIntervalMs = options.tickIntervalMs ?? 30_000
   let timer: NodeJS.Timeout | null = null
   const inFlight = new Set<string>()
@@ -143,7 +144,7 @@ export function createConnectorTriggerEngine(options: {
     inFlight.add(row.id)
     try {
       const conn = store.get(row.connector_id)
-      const token = store.getSecret(row.connector_id)
+      const token = resolveToken ? await resolveToken(row.connector_id) : store.getSecret(row.connector_id)
       if (!conn || !conn.enabled || !token) {
         return { status: 'skipped', matchedCount: 0, message: '关联连接器未启用或缺少令牌' }
       }

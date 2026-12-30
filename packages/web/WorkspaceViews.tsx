@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import {
-  Archive, Brain, Clock, GitBranch, Pause, Play, Plug, Plus, RefreshCw, ShieldAlert, Trash2, Zap,
+  Archive, Brain, Check, Clock, Copy, ExternalLink, GitBranch, Loader2, Pause, Play, Plug, Plus, RefreshCw, ShieldAlert, Trash2, Zap,
 } from 'lucide-react'
 import type {
-  AccessLevel, CompactionRecord, ConnectorEntry, ConnectorTriggerEntry, GitHubTriggerEventKind, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ScheduleEntry, ScheduleKind, ScheduleMisfirePolicy, SecretEntry,
+  AccessLevel, CompactionRecord, ConnectorEntry, ConnectorTriggerEntry, GitHubDeviceFlowState, GitHubTriggerEventKind, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ScheduleEntry, ScheduleKind, ScheduleMisfirePolicy, SecretEntry,
 } from '../shared/protocol.ts'
 import type { Post } from './client.ts'
 
@@ -185,7 +185,7 @@ export function MemoryView({ post, listMemories }: {
   </div>
 }
 
-export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
+export function ConnectorsView({ post, listVaultAndMcp, getGitHubDeviceFlow, embedded }: {
   post: Post
   listVaultAndMcp: () => Promise<{
     secrets: SecretEntry[]
@@ -193,7 +193,9 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
     servers: McpServerEntry[]
     connectors?: ConnectorEntry[]
     triggers?: ConnectorTriggerEntry[]
+    defaultGitHubApp?: { slug: string; clientId: string; isDefault: boolean } | null
   }>
+  getGitHubDeviceFlow?: (flowId: string) => Promise<GitHubDeviceFlowState | null>
   embedded?: boolean
 }) {
   const [secretsList, setSecretsList] = useState<SecretEntry[]>([])
@@ -201,14 +203,20 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
   const [servers, setServers] = useState<McpServerEntry[]>([])
   const [connectorsList, setConnectorsList] = useState<ConnectorEntry[]>([])
   const [triggersList, setTriggersList] = useState<ConnectorTriggerEntry[]>([])
+  const [defaultGitHubApp, setDefaultGitHubApp] = useState<{ slug: string; clientId: string; isDefault: boolean } | null>(null)
 
-  // GitHub connector form state
+  // GitHub connector state (1-click Device Flow primary, PAT collapsed in Advanced)
   const [ghToken, setGhToken] = useState('')
+  const [ghAppSlug, setGhAppSlug] = useState('')
+  const [ghAppClientId, setGhAppClientId] = useState('')
   const [ghReadLevel, setGhReadLevel] = useState<AccessLevel>('auto')
   const [ghWriteLevel, setGhWriteLevel] = useState<AccessLevel>('ask')
   const [ghAllowedRepos, setGhAllowedRepos] = useState('')
   const [ghBusy, setGhBusy] = useState(false)
   const [ghNotice, setGhNotice] = useState('')
+  const [ghFlow, setGhFlow] = useState<GitHubDeviceFlowState | null>(null)
+  const [ghCopied, setGhCopied] = useState(false)
+  const [ghInstalledCount, setGhInstalledCount] = useState<number | null>(null)
 
   // GitHub event trigger form state
   const [trName, setTrName] = useState('')
@@ -233,6 +241,12 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
   const [mcpLevel, setMcpLevel] = useState<AccessLevel>('ask')
 
   const ghConnector = connectorsList.find(c => c.kind === 'github') ?? null
+  const hasSavedAppIdentity = Boolean(
+    defaultGitHubApp || (ghConnector?.config.appSlug && ghConnector?.config.appClientId),
+  )
+  const hasAppIdentity = Boolean(
+    hasSavedAppIdentity || (ghAppSlug.trim() && ghAppClientId.trim()),
+  )
 
   async function load() {
     const data = await listVaultAndMcp()
@@ -242,17 +256,74 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
     const nextConns = data.connectors ?? []
     setConnectorsList(nextConns)
     setTriggersList(data.triggers ?? [])
+    setDefaultGitHubApp(data.defaultGitHubApp ?? null)
     const gh = nextConns.find(c => c.kind === 'github')
     if (gh) {
       setGhReadLevel(gh.readLevel)
       setGhWriteLevel(gh.writeLevel)
       setGhAllowedRepos((gh.config.allowedRepos ?? []).join(', '))
+      if (gh.config.appSlug) setGhAppSlug(prev => prev || gh.config.appSlug || '')
+      if (gh.config.appClientId) setGhAppClientId(prev => prev || gh.config.appClientId || '')
     }
   }
 
   useEffect(() => { void load() }, [])
 
-  async function handleSaveGitHub(e: React.FormEvent) {
+  // Poll active GitHub Device Flow until completed/failed/cancelled
+  useEffect(() => {
+    if (!ghFlow || !getGitHubDeviceFlow) return
+    if (ghFlow.status !== 'starting' && ghFlow.status !== 'waiting_auth') return
+    let stopped = false
+    const timer = window.setInterval(async () => {
+      if (stopped) return
+      const next = await getGitHubDeviceFlow(ghFlow.flowId)
+      if (!next || stopped) return
+      setGhFlow(next)
+      if (next.status === 'completed') {
+        window.clearInterval(timer)
+        if (typeof next.installedReposCount === 'number') setGhInstalledCount(next.installedReposCount)
+        setGhNotice(next.progressMessage || `已连接 @${next.accountLogin || 'GitHub'}`)
+        void load()
+      } else if (next.status === 'failed' || next.status === 'cancelled') {
+        window.clearInterval(timer)
+      }
+    }, 2000)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [ghFlow?.flowId, ghFlow?.status, getGitHubDeviceFlow])
+
+  async function handleStartGitHubDeviceFlow(e?: React.FormEvent) {
+    e?.preventDefault()
+    if (ghBusy) return
+    setGhBusy(true)
+    setGhNotice('')
+    setGhCopied(false)
+    const allowedRepos = ghAllowedRepos.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean)
+    const res = await post<{ ok: boolean; flow?: GitHubDeviceFlowState }>('/connectors/github/device/start', {
+      connectorId: ghConnector?.id || 'github',
+      ...(ghAppSlug.trim() ? { appSlug: ghAppSlug.trim() } : {}),
+      ...(ghAppClientId.trim() ? { appClientId: ghAppClientId.trim() } : {}),
+      readLevel: ghReadLevel,
+      writeLevel: ghWriteLevel,
+      ...(allowedRepos.length ? { allowedRepos } : {}),
+    })
+    setGhBusy(false)
+    if (res.status === 'ok' && res.data.flow) {
+      setGhFlow(res.data.flow)
+    } else if (res.status === 'failed') {
+      setGhNotice('启动设备码登录失败，请检查 GitHub App slug 与 Client ID（需开启 Device Flow）')
+    }
+  }
+
+  async function handleCancelDeviceFlow() {
+    if (!ghFlow) return
+    await post(`/connectors/github/device/${encodeURIComponent(ghFlow.flowId)}/cancel`)
+    setGhFlow(null)
+  }
+
+  async function handleSaveGitHubPolicies(e: React.FormEvent) {
     e.preventDefault()
     if (!ghConnector && !ghToken.trim()) return
     setGhBusy(true)
@@ -265,7 +336,11 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
       readLevel: ghReadLevel,
       writeLevel: ghWriteLevel,
       ...(ghToken.trim() ? { token: ghToken.trim() } : {}),
-      config: { allowedRepos },
+      config: {
+        allowedRepos,
+        ...(ghAppSlug.trim() ? { appSlug: ghAppSlug.trim() } : {}),
+        ...(ghAppClientId.trim() ? { appClientId: ghAppClientId.trim() } : {}),
+      },
       verify: true,
     })
     setGhBusy(false)
@@ -273,11 +348,11 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
       setGhToken('')
       const c = res.data.connector
       setGhNotice(c?.lastStatus === 'ok'
-        ? `已连接 GitHub 账号 @${c.accountLogin || 'ok'}`
-        : `已保存，但验证失败：${c?.lastError || '请检查 Token 权限'}`)
+        ? `已保存并验证（@${c.accountLogin || 'ok'}）`
+        : `已保存，但验证失败：${c?.lastError || '请检查凭据或重新登录'}`)
       await load()
     } else if (res.status === 'failed') {
-      setGhNotice('保存失败，请检查令牌格式或仓库名称')
+      setGhNotice('保存失败，请检查格式或仓库名称')
     }
   }
 
@@ -288,9 +363,12 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
     const res = await post<{ ok: boolean; connector?: ConnectorEntry; error?: string | null }>(`/connectors/${encodeURIComponent(ghConnector.id)}/test`)
     setGhBusy(false)
     if (res.status === 'ok') {
+      if (typeof res.data.connector?.installedReposCount === 'number') {
+        setGhInstalledCount(res.data.connector.installedReposCount)
+      }
       setGhNotice(res.data.ok
-        ? `连接正常（@${res.data.connector?.accountLogin || 'ok'}）`
-        : `验证失败：${res.data.error || 'Token 无效'}`)
+        ? `连接正常（@${res.data.connector?.accountLogin || 'ok'}${typeof res.data.connector?.installedReposCount === 'number' ? ` · 已授权 ${res.data.connector.installedReposCount} 个仓库` : ''}）`
+        : `验证失败：${res.data.error || '登录已过期，请重新连接'}`)
       await load()
     }
   }
@@ -365,8 +443,8 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
           <h3><GitBranch size={15} style={{ verticalAlign: -2, marginRight: 6 }} />GitHub 连接器</h3>
           <p className="tab-hint">
             {ghConnector
-              ? `${ghConnector.enabled ? (ghConnector.lastStatus === 'ok' ? `已连接 @${ghConnector.accountLogin || 'GitHub'}` : '连接异常') : '已停用'} · ${ghConnector.keyHint}${ghConnector.config.allowedRepos?.length ? ` · 仅限 ${ghConnector.config.allowedRepos.length} 个仓库` : ' · 不限仓库'}`
-              : '接入 GitHub Fine-grained PAT 后，Dao 可直接读写 Issue / PR / CI，并安全拉取代码、跑测试、推分支提 PR（凭据绝不进入沙箱或 .git/config）。'}
+              ? `${ghConnector.enabled ? (ghConnector.lastStatus === 'ok' ? `已连接 @${ghConnector.accountLogin || 'GitHub'}` : '连接异常') : '已停用'} · ${ghConnector.authMode === 'github_app' ? 'GitHub App 自动续期' : `PAT · ${ghConnector.keyHint}`}${ghInstalledCount !== null ? ` · 已授权 ${ghInstalledCount} 个仓库` : ''}${ghConnector.config.allowedRepos?.length ? ` · 白名单 ${ghConnector.config.allowedRepos.length} 个仓库` : ''}`
+              : '一键通过 GitHub 设备授权码登录，无需手动复制粘贴令牌；登录后直接在 GitHub 页面勾选允许 Dao 访问的仓库，支持读写 Issue/PR/CI 及安全拉取代码提 PR。'}
           </p>
           {ghConnector?.lastError && (
             <p className="tab-hint" style={{ color: 'var(--danger, #b54708)', marginTop: 4 }}>{ghConnector.lastError}</p>
@@ -389,8 +467,8 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
               type="button"
               className="mini danger"
               disabled={ghBusy}
-              onClick={async () => { await post(`/connectors/${encodeURIComponent(ghConnector.id)}/delete`); setGhNotice(''); await load() }}
-              title="移除 GitHub 连接器"
+              onClick={async () => { await post(`/connectors/${encodeURIComponent(ghConnector.id)}/delete`); setGhNotice(''); setGhFlow(null); setGhInstalledCount(null); await load() }}
+              title="断开 GitHub 连接"
             >
               <Trash2 size={12} />
             </button>
@@ -398,44 +476,181 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
         )}
       </div>
 
-      <form className="inline-form" style={{ marginTop: 10 }} onSubmit={e => void handleSaveGitHub(e)}>
-        <input
-          type="password"
-          required={!ghConnector}
-          placeholder={ghConnector ? '更新 Fine-grained PAT（留空保持原令牌不变）' : '粘贴 GitHub Fine-grained PAT（github_pat_... 或 ghp_...）'}
-          value={ghToken}
-          onChange={e => setGhToken(e.target.value)}
-        />
-        <div className="inline-grid">
-          <label className="connector-field">
-            <span>只读权限（查询 / 克隆）</span>
-            <select value={ghReadLevel} onChange={e => setGhReadLevel(e.target.value as AccessLevel)}>
-              <option value="auto">允许自动（推荐）</option>
-              <option value="ask">每次问我</option>
-              <option value="never">禁止</option>
-            </select>
-          </label>
-          <label className="connector-field">
-            <span>写入权限（PR / 评论 / 推送）</span>
-            <select value={ghWriteLevel} onChange={e => setGhWriteLevel(e.target.value as AccessLevel)}>
-              <option value="ask">每次确认（推荐）</option>
-              <option value="auto">允许自动（合并/主干仍需确认）</option>
-              <option value="never">禁止写入</option>
-            </select>
-          </label>
+      {/* Primary 1-click Device Flow panel */}
+      {ghFlow && (ghFlow.status === 'starting' || ghFlow.status === 'waiting_auth') && (
+        <div className="gh-device-box">
+          <div className="gh-device-head">
+            <Loader2 size={15} className="spin" />
+            <strong>等待 GitHub 授权确认</strong>
+          </div>
+          {ghFlow.userCode && (
+            <div className="gh-device-code-row">
+              <code className="gh-device-code">{ghFlow.userCode}</code>
+              <button
+                type="button"
+                className="mini"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(ghFlow.userCode || '')
+                    setGhCopied(true)
+                    window.setTimeout(() => setGhCopied(false), 1800)
+                  } catch { /* ignore */ }
+                }}
+              >
+                {ghCopied ? <><Check size={12} />已复制</> : <><Copy size={12} />复制授权码</>}
+              </button>
+              {ghFlow.verificationUri && (
+                <a
+                  href={ghFlow.verificationUri}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="mini primary-link"
+                >
+                  打开 GitHub 输入 <ExternalLink size={12} />
+                </a>
+              )}
+            </div>
+          )}
+          <small className="tab-hint">{ghFlow.progressMessage}</small>
+          <div style={{ marginTop: 8 }}>
+            <button type="button" className="mini" onClick={() => void handleCancelDeviceFlow()}>取消登录</button>
+          </div>
         </div>
-        <input
-          placeholder="允许操作的仓库白名单（可选，逗号分隔，如 Joeycz/dao, Joeycz/zhi；留空按 Token 权限）"
-          value={ghAllowedRepos}
-          onChange={e => setGhAllowedRepos(e.target.value)}
-        />
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <button type="submit" className="primary" disabled={ghBusy}>
-            {ghBusy ? '验证中…' : (ghConnector ? '保存并验证' : '连接 GitHub')}
-          </button>
-          {ghNotice && <small className="tab-hint" role="status">{ghNotice}</small>}
+      )}
+
+      {ghFlow && ghFlow.status === 'completed' && ghFlow.installUrl && (
+        <div className="gh-device-box done">
+          <div className="gh-device-head">
+            <Check size={15} />
+            <strong>{ghFlow.progressMessage || `已连接 @${ghFlow.accountLogin}`}</strong>
+          </div>
+          <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+            <a href={ghFlow.installUrl} target="_blank" rel="noreferrer noopener" className="mini primary-link">
+              去 GitHub 选择授权仓库 <ExternalLink size={12} />
+            </a>
+            <button type="button" className="mini" onClick={() => setGhFlow(null)}>知道了</button>
+          </div>
         </div>
-      </form>
+      )}
+
+      {ghFlow && (ghFlow.status === 'failed' || ghFlow.status === 'cancelled') && (
+        <p className="tab-hint" style={{ color: 'var(--danger, #b54708)', marginTop: 8 }}>
+          {ghFlow.error || ghFlow.progressMessage}
+        </p>
+      )}
+
+      {!ghConnector && (!ghFlow || ghFlow.status === 'failed' || ghFlow.status === 'cancelled') && (
+        hasSavedAppIdentity ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 12, flexWrap: 'wrap' }}>
+            <button type="button" className="primary" disabled={ghBusy} onClick={() => void handleStartGitHubDeviceFlow()}>
+              <GitBranch size={14} />{ghBusy ? '正在获取授权码…' : '连接 GitHub'}
+            </button>
+            <small className="tab-hint">
+              使用 GitHub App（{defaultGitHubApp?.slug}）设备码登录 · 8 小时自动续期
+            </small>
+            {ghNotice && <small className="tab-hint" role="status">{ghNotice}</small>}
+          </div>
+        ) : (
+          <form className="inline-form" style={{ marginTop: 10 }} onSubmit={e => void handleStartGitHubDeviceFlow(e)}>
+            <p className="tab-hint">
+              首次使用需填写一次你的 GitHub App 公开标识（无需 Secret、回调地址或 Webhook）：
+              {' '}
+              <a href="https://github.com/settings/apps/new" target="_blank" rel="noreferrer noopener">
+                前往 GitHub 创建 App <ExternalLink size={11} style={{ verticalAlign: -1 }} />
+              </a>
+              （勾选 Enable Device Flow + Expire user authorization tokens + Contents/Issues/PRs/Actions 读写）。
+            </p>
+            <div className="inline-grid">
+              <input required placeholder="App slug（如 dao-agents）" value={ghAppSlug} onChange={e => setGhAppSlug(e.target.value)} />
+              <input required placeholder="Client ID（Iv23...，20位）" value={ghAppClientId} onChange={e => setGhAppClientId(e.target.value)} />
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <button type="submit" className="primary" disabled={ghBusy}>
+                <GitBranch size={14} />{ghBusy ? '正在获取授权码…' : '连接 GitHub'}
+              </button>
+              {ghNotice && <small className="tab-hint" role="status">{ghNotice}</small>}
+            </div>
+          </form>
+        )
+      )}
+
+      {ghConnector && (
+        <div style={{ marginTop: 12, display: 'grid', gap: 10 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            {ghConnector.authMode === 'github_app' && (ghConnector.installUrl || ghConnector.manageInstallationsUrl) && (
+              <a
+                href={ghConnector.installUrl || ghConnector.manageInstallationsUrl || 'https://github.com/settings/installations'}
+                target="_blank"
+                rel="noreferrer noopener"
+                className="mini primary-link"
+              >
+                在 GitHub 管理授权仓库 <ExternalLink size={12} />
+              </a>
+            )}
+            {hasAppIdentity && (
+              <button type="button" className="mini" disabled={ghBusy} onClick={() => void handleStartGitHubDeviceFlow()}>
+                重新登录 GitHub
+              </button>
+            )}
+            {ghNotice && <small className="tab-hint" role="status">{ghNotice}</small>}
+          </div>
+
+          <form className="inline-form" style={{ borderTop: '1px solid var(--line)', paddingTop: 10 }} onSubmit={e => void handleSaveGitHubPolicies(e)}>
+            <div className="inline-grid">
+              <label className="connector-field">
+                <span>只读权限（查询 / 克隆）</span>
+                <select value={ghReadLevel} onChange={e => setGhReadLevel(e.target.value as AccessLevel)}>
+                  <option value="auto">允许自动（推荐）</option>
+                  <option value="ask">每次问我</option>
+                  <option value="never">禁止</option>
+                </select>
+              </label>
+              <label className="connector-field">
+                <span>写入权限（PR / 评论 / 推送）</span>
+                <select value={ghWriteLevel} onChange={e => setGhWriteLevel(e.target.value as AccessLevel)}>
+                  <option value="ask">每次确认（推荐）</option>
+                  <option value="auto">允许自动（合并/主干仍需确认）</option>
+                  <option value="never">禁止写入</option>
+                </select>
+              </label>
+            </div>
+            <div>
+              <button type="submit" className="secondary" disabled={ghBusy}>保存权限设置</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <details style={{ marginTop: 10, fontSize: 12.5, color: 'var(--muted)' }}>
+        <summary style={{ cursor: 'pointer' }}>高级选项（自定义 GitHub App / 仓库白名单 / 手动 PAT 兜底）</summary>
+        <form className="inline-form" style={{ borderTop: 0, paddingTop: 8 }} onSubmit={e => void handleSaveGitHubPolicies(e)}>
+          <div className="inline-grid">
+            <input placeholder="自定义 GitHub App slug（可选，如 dao-agents）" value={ghAppSlug} onChange={e => setGhAppSlug(e.target.value)} />
+            <input placeholder="自定义 Client ID（Iv23...，可选）" value={ghAppClientId} onChange={e => setGhAppClientId(e.target.value)} />
+          </div>
+          <input
+            placeholder="额外仓库白名单（可选，逗号分隔，如 Joeycz/dao, Joeycz/zhi）"
+            value={ghAllowedRepos}
+            onChange={e => setGhAllowedRepos(e.target.value)}
+          />
+          <input
+            type="password"
+            placeholder="手动粘贴 Fine-grained PAT（仅不使用设备码登录时填写）"
+            value={ghToken}
+            onChange={e => setGhToken(e.target.value)}
+          />
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {ghAppSlug.trim() && ghAppClientId.trim() && (
+              <button type="button" className="primary" disabled={ghBusy} onClick={() => void handleStartGitHubDeviceFlow()}>
+                用此 App 设备码登录
+              </button>
+            )}
+            <button type="submit" className="secondary" disabled={ghBusy || (!ghConnector && !ghToken.trim())}>
+              保存高级配置
+            </button>
+          </div>
+        </form>
+      </details>
     </section>
 
     {ghConnector && (

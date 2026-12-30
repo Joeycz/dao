@@ -382,3 +382,277 @@ test('github_git safely clones, pushes feature branches without writing tokens t
   const remoteHeads = execFileSync('git', ['branch', '--list'], { cwd: bareRepo }).toString('utf8')
   assert.match(remoteHeads, /fix\/issue-1/)
 })
+
+test('GitHub App Device Flow login, secret redaction, automatic refresh_token renewal, and cancel work end-to-end', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dao-gh-device-'))
+  mkdirSync(join(dataDir, 'workspace'), { recursive: true })
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }))
+
+  const clientId = 'Iv23li1234567890abcd'
+  const firstAccess = 'ghu_FIRST_ACCESS_SECRET_001'
+  const firstRefresh = 'ghr_FIRST_REFRESH_SECRET_001'
+  const rotatedAccess = 'ghu_ROTATED_ACCESS_SECRET_002'
+  const rotatedRefresh = 'ghr_ROTATED_REFRESH_SECRET_002'
+
+  let devicePollCount = 0
+  let refreshCallCount = 0
+  let alwaysPending = false
+  const seenRefreshForms: Array<Record<string, string>> = []
+
+  const mockGitHub = createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    let bodyText = ''
+    for await (const chunk of req) bodyText += chunk
+
+    if (req.method === 'POST' && url.pathname === '/login/device/code') {
+      const form = Object.fromEntries(new URLSearchParams(bodyText).entries())
+      assert.equal(form.client_id, clientId)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        device_code: 'dev-code-123',
+        user_code: 'ABCD-1234',
+        verification_uri: 'https://github.com/login/device',
+        expires_in: 600,
+        interval: 5,
+      }))
+      return
+    }
+
+    if (req.method === 'POST' && url.pathname === '/login/oauth/access_token') {
+      const form = Object.fromEntries(new URLSearchParams(bodyText).entries())
+      assert.equal(form.client_id, clientId)
+      assert.equal(form.client_secret, undefined, 'Device Flow and refresh_token must never send a client_secret')
+
+      if (form.grant_type === 'urn:ietf:params:oauth:grant-type:device_code') {
+        devicePollCount += 1
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        if (alwaysPending || devicePollCount === 1) {
+          res.end(JSON.stringify({ error: 'authorization_pending' }))
+          return
+        }
+        if (devicePollCount === 2) {
+          res.end(JSON.stringify({ error: 'slow_down', interval: 0.03 }))
+          return
+        }
+        res.end(JSON.stringify({
+          access_token: firstAccess,
+          expires_in: 60, // < 1h so lazy renewal triggers immediately on next use
+          refresh_token: firstRefresh,
+          refresh_token_expires_in: 86400,
+          token_type: 'bearer',
+        }))
+        return
+      }
+
+      if (form.grant_type === 'refresh_token') {
+        refreshCallCount += 1
+        seenRefreshForms.push(form)
+        assert.equal(form.refresh_token, firstRefresh)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          access_token: rotatedAccess,
+          expires_in: 28800,
+          refresh_token: rotatedRefresh,
+          refresh_token_expires_in: 15897600,
+          token_type: 'bearer',
+        }))
+        return
+      }
+    }
+
+    const auth = req.headers.authorization || ''
+    if (auth !== `Bearer ${firstAccess}` && auth !== `Bearer ${rotatedAccess}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ message: 'Bad credentials' }))
+      return
+    }
+
+    if (req.method === 'GET' && url.pathname === '/user') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ login: 'joey', name: 'Joey' }))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/user/installations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ installations: [{ id: 901 }] }))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/user/installations/901/repositories') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ total_count: 2, repositories: [{ full_name: 'joey/dao' }] }))
+      return
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ message: `Not Found: ${req.method} ${url.pathname}` }))
+  })
+  await new Promise<void>(done => mockGitHub.listen(0, '127.0.0.1', done))
+  t.after(() => {
+    mockGitHub.close()
+    mockGitHub.closeAllConnections()
+  })
+  const addr = mockGitHub.address()
+  assert(addr && typeof addr !== 'string')
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+
+  const fakeExecutor: ExecutorAdapter = {
+    id: 'fake',
+    displayName: 'Fake',
+    async run(_input, hooks) {
+      hooks.onText('ok')
+    },
+  }
+  const config = configuration({
+    DAO_HOME: dataDir,
+    DAO_ORIGIN: 'http://127.0.0.1:5380',
+    DAO_LOCAL_CALLERS: 'off',
+    DEEPSEEK_API_KEY: 'sk-test-gh-device',
+  })
+  const app = createApp(config, {
+    executor: fakeExecutor,
+    allowPrivateWebFetch: true,
+    githubDevicePollDelayMs: 25,
+  })
+  await app.ready()
+  t.after(() => app.close())
+
+  const pairCode = app.dao.auth.bootstrapCode!
+  const pairRes = await app.inject({
+    method: 'POST',
+    url: '/api/pair',
+    headers: { 'x-dao-client': '1', 'idempotency-key': randomUUID(), origin: 'http://127.0.0.1:5380', host: '127.0.0.1:5380' },
+    payload: { token: pairCode, deviceName: 'test-dev', mode: 'bearer' },
+  })
+  assert.equal(pairRes.statusCode, 200)
+  const { accessToken: sessionToken } = pairRes.json() as { accessToken: string }
+  const authHeaders = () => ({
+    authorization: `Bearer ${sessionToken}`,
+    'x-dao-client': '1',
+    'idempotency-key': randomUUID(),
+    origin: 'http://127.0.0.1:5380',
+    host: '127.0.0.1:5380',
+  })
+
+  // 1) Start Device Flow
+  const startRes = await app.inject({
+    method: 'POST',
+    url: '/api/connectors/github/device/start',
+    headers: authHeaders(),
+    payload: {
+      appSlug: 'dao-agents',
+      appClientId: clientId,
+      oauthBaseUrl: baseUrl,
+      apiBaseUrl: baseUrl,
+    },
+  })
+  assert.equal(startRes.statusCode, 200)
+  const started = startRes.json() as {
+    ok: boolean
+    flow: { flowId: string; status: string; userCode: string; installUrl: string }
+  }
+  assert.equal(started.ok, true)
+  assert.equal(started.flow.status, 'waiting_auth')
+  assert.equal(started.flow.userCode, 'ABCD-1234')
+  assert.equal(started.flow.installUrl, 'https://github.com/apps/dao-agents/installations/new')
+
+  // 2) Poll status until completed (passes through authorization_pending -> slow_down -> access_token)
+  interface PolledFlow {
+    status: string
+    accountLogin?: string
+    installedReposCount?: number | null
+    connector?: { authMode?: string; installUrl?: string; accountLogin?: string }
+  }
+  let finalFlow: PolledFlow | null = null
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 25))
+    const statusRes = await app.inject({
+      method: 'GET',
+      url: `/api/connectors/github/device/${started.flow.flowId}`,
+      headers: authHeaders(),
+    })
+    assert.equal(statusRes.statusCode, 200)
+    const body = statusRes.json() as { flow?: PolledFlow }
+    assert.ok(!JSON.stringify(body).includes(firstAccess), 'access_token must never leak')
+    assert.ok(!JSON.stringify(body).includes(firstRefresh), 'refresh_token must never leak')
+    if (body.flow && body.flow.status !== 'waiting_auth') {
+      finalFlow = body.flow
+      break
+    }
+  }
+  assert.ok(finalFlow, 'Device Flow should complete')
+  assert.equal(finalFlow.status, 'completed')
+  assert.equal(finalFlow.accountLogin, 'joey')
+  assert.equal(finalFlow.installedReposCount, 2)
+  assert.equal(finalFlow.connector?.authMode, 'github_app')
+  assert.equal(finalFlow.connector?.installUrl, 'https://github.com/apps/dao-agents/installations/new')
+  assert.equal(devicePollCount, 3)
+
+  // Both accessToken and refreshToken must be registered for secret redaction
+  const secretsList = app.dao.connectors.allSecretValues()
+  assert.ok(secretsList.includes(firstAccess))
+  assert.ok(secretsList.includes(firstRefresh))
+
+  // GET /api/connectors exposes authMode + installUrl without leaking secrets
+  const listRes = await app.inject({ method: 'GET', url: '/api/connectors', headers: authHeaders() })
+  assert.equal(listRes.statusCode, 200)
+  const listJson = listRes.json() as { connectors: Array<{ id: string; authMode?: string; installUrl?: string }> }
+  assert.ok(!JSON.stringify(listJson).includes(firstAccess))
+  assert.ok(!JSON.stringify(listJson).includes(firstRefresh))
+  const ghConn = listJson.connectors.find(c => c.id === 'github')
+  assert.equal(ghConn?.authMode, 'github_app')
+  assert.equal(ghConn?.installUrl, 'https://github.com/apps/dao-agents/installations/new')
+
+  // 3) Automatic refresh_token renewal triggers because expires_in=60s < 1h renewal window
+  const renewed = await app.dao.githubAuth.refreshGitHubAppToken('github')
+  assert.equal(renewed, rotatedAccess)
+  assert.equal(refreshCallCount, 1)
+  assert.equal(seenRefreshForms.length, 1)
+  assert.equal(app.dao.connectors.getSecret('github'), rotatedAccess)
+  const rotatedSecrets = app.dao.connectors.allSecretValues()
+  assert.ok(rotatedSecrets.includes(rotatedAccess))
+  assert.ok(rotatedSecrets.includes(rotatedRefresh))
+
+  // Calling refresh again now that expires_in=28800s (8h) does NOT hit GitHub again
+  const cached = await app.dao.githubAuth.refreshGitHubAppToken('github')
+  assert.equal(cached, rotatedAccess)
+  assert.equal(refreshCallCount, 1)
+
+  // 4) POST /api/connectors/github/test verifies using the rotated token and returns installedReposCount
+  const testRes = await app.inject({
+    method: 'POST',
+    url: '/api/connectors/github/test',
+    headers: authHeaders(),
+    payload: {},
+  })
+  assert.equal(testRes.statusCode, 200)
+  const tested = testRes.json() as {
+    ok: boolean
+    connector?: { accountLogin?: string; installedReposCount?: number | null }
+  }
+  assert.equal(tested.ok, true)
+  assert.equal(tested.connector?.accountLogin, 'joey')
+  assert.equal(tested.connector?.installedReposCount, 2)
+
+  // 5) Cancel an in-flight Device Flow cleanly
+  alwaysPending = true
+  const start2 = await app.inject({
+    method: 'POST',
+    url: '/api/connectors/github/device/start',
+    headers: authHeaders(),
+    payload: { appSlug: 'dao-agents', appClientId: clientId, oauthBaseUrl: baseUrl, apiBaseUrl: baseUrl },
+  })
+  assert.equal(start2.statusCode, 200)
+  const flowId2 = (start2.json() as { flow: { flowId: string } }).flow.flowId
+  const cancelRes = await app.inject({
+    method: 'POST',
+    url: `/api/connectors/github/device/${flowId2}/cancel`,
+    headers: authHeaders(),
+    payload: {},
+  })
+  assert.equal(cancelRes.statusCode, 200)
+  const afterCancel = await app.inject({
+    method: 'GET',
+    url: `/api/connectors/github/device/${flowId2}`,
+    headers: authHeaders(),
+  })
+  assert.equal((afterCancel.json() as { flow: { status: string } }).flow.status, 'cancelled')
+})

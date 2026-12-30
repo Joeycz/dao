@@ -22,6 +22,7 @@ import { createCdpBrowserManager } from './browser/cdp.ts'
 import { createBrowserInteractions } from './browser/interactions.ts'
 import { createBrowserTools } from './browser/tools.ts'
 import { createGitHubToolsFactory, verifyGitHubConnector } from './connectors/github.ts'
+import { createGitHubDeviceAuthManager, fetchInstalledReposCount, getDefaultGitHubApp } from './connectors/github-auth.ts'
 import { createConnectorStore } from './connectors/store.ts'
 import { createConnectorTriggerEngine } from './connectors/triggers.ts'
 import { createComputerTools } from './computer-tools.ts'
@@ -82,6 +83,7 @@ export interface CreateAppOptions {
   notify?: NotificationSink
   localCaller?: LocalCallerInspector
   allowPrivateWebFetch?: boolean
+  githubDevicePollDelayMs?: number
   sessionCheckIntervalMs?: number
   rateLimit?: {
     rateWindowMs?: number
@@ -112,6 +114,8 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/mcp\/[^/]+\/(delete|reconnect)$/,
   /^\/api\/connectors$/,
   /^\/api\/connectors\/[^/]+\/(test|toggle|delete)$/,
+  /^\/api\/connectors\/github\/device\/start$/,
+  /^\/api\/connectors\/github\/device\/[^/]+\/cancel$/,
   /^\/api\/triggers$/,
   /^\/api\/triggers\/[^/]+\/(toggle|poll|delete)$/,
   /^\/api\/schedules$/,
@@ -290,9 +294,17 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   const connectors = createConnectorStore(db, auth.sessionSecret, {
     allowPrivateHttp: options.allowPrivateWebFetch,
   })
+  const githubAuth = createGitHubDeviceAuthManager({
+    db,
+    store: connectors,
+    allowPrivateHttp: options.allowPrivateWebFetch,
+    pollMinDelayMs: options.githubDevicePollDelayMs,
+  })
+  const resolveGitHubToken = (id: string) => githubAuth.refreshGitHubAppToken(id)
   const githubToolsFactory = createGitHubToolsFactory({
     db,
     store: connectors,
+    resolveToken: resolveGitHubToken,
     allowPrivateHttp: options.allowPrivateWebFetch,
   })
   const mcpHost = createMcpHost(db, secrets, {
@@ -616,6 +628,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     store: connectors,
     timeline,
     notify,
+    resolveToken: resolveGitHubToken,
     allowPrivateHttp: options.allowPrivateWebFetch,
   })
 
@@ -1257,7 +1270,42 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     api.get('/connectors', async () => ({
       connectors: connectors.list(),
       triggers: connectors.listTriggers(),
+      defaultGitHubApp: getDefaultGitHubApp(),
     }))
+
+    api.post('/connectors/github/device/start', async req => {
+      const session = reqSessions.get(req)!
+      const body = z.object({
+        connectorId: z.string().trim().min(1).max(64).optional(),
+        appSlug: z.string().trim().max(64).optional(),
+        appClientId: z.string().trim().max(64).optional(),
+        readLevel: z.enum(['auto', 'ask', 'never']).optional(),
+        writeLevel: z.enum(['auto', 'ask', 'never']).optional(),
+        allowedRepos: z.array(z.string().max(200)).max(100).optional(),
+        apiBaseUrl: z.string().max(256).optional(),
+        gitBaseUrl: z.string().max(256).optional(),
+        oauthBaseUrl: z.string().max(256).optional(),
+      }).parse(req.body ?? {})
+      try {
+        const flow = await githubAuth.startDeviceLogin(body, session.deviceName)
+        return { ok: true, flow }
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : '启动 GitHub 设备登录失败')
+      }
+    })
+
+    api.get('/connectors/github/device/:flowId', async req => {
+      const { flowId } = z.object({ flowId: z.string().trim().min(1).max(80) }).parse(req.params)
+      const flow = githubAuth.getFlow(flowId)
+      if (!flow) throw new RequestError(404, '登录会话不存在或已过期')
+      return { ok: true, flow }
+    })
+
+    api.post('/connectors/github/device/:flowId/cancel', async req => {
+      const { flowId } = z.object({ flowId: z.string().trim().min(1).max(80) }).parse(req.params)
+      githubAuth.cancelFlow(flowId)
+      return ok
+    })
 
     api.post('/connectors', async req => {
       const session = reqSessions.get(req)!
@@ -1273,6 +1321,9 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         config: z.object({
           apiBaseUrl: z.string().max(256).optional(),
           gitBaseUrl: z.string().max(256).optional(),
+          oauthBaseUrl: z.string().max(256).optional(),
+          appSlug: z.string().max(64).optional(),
+          appClientId: z.string().max(64).optional(),
           allowedRepos: z.array(z.string().max(200)).max(100).optional(),
           defaultOwner: z.string().max(100).optional(),
         }).optional(),
@@ -1289,7 +1340,10 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
           config: body.config,
         }, session.deviceName)
         if (body.verify !== false && (body.token?.trim() || entry.lastStatus !== 'ok')) {
-          entry = await verifyGitHubConnector(connectors, entry.id, { allowPrivateHttp: options.allowPrivateWebFetch })
+          entry = await verifyGitHubConnector(connectors, entry.id, {
+            allowPrivateHttp: options.allowPrivateWebFetch,
+            resolveToken: resolveGitHubToken,
+          })
         }
         return { ok: true, connector: entry }
       } catch (err) {
@@ -1301,8 +1355,20 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
       const existing = connectors.get(id)
       if (!existing) throw new RequestError(404, '连接器不存在')
-      const entry = await verifyGitHubConnector(connectors, id, { allowPrivateHttp: options.allowPrivateWebFetch })
-      return { ok: entry.lastStatus === 'ok', connector: entry, error: entry.lastError }
+      const entry = await verifyGitHubConnector(connectors, id, {
+        allowPrivateHttp: options.allowPrivateWebFetch,
+        resolveToken: resolveGitHubToken,
+      })
+      let installedReposCount: number | null = null
+      if (entry.lastStatus === 'ok' && entry.authMode === 'github_app') {
+        const tok = await resolveGitHubToken(id)
+        if (tok) {
+          installedReposCount = await fetchInstalledReposCount(tok, entry.config.apiBaseUrl || 'https://api.github.com', {
+            allowPrivateHttp: options.allowPrivateWebFetch,
+          })
+        }
+      }
+      return { ok: entry.lastStatus === 'ok', connector: { ...entry, installedReposCount }, error: entry.lastError }
     })
 
     api.post('/connectors/:id/toggle', async req => {
@@ -2148,6 +2214,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     await refreshSandboxHealth(true)
     void mcpHost.syncAll().catch(() => {})
     scheduler.start()
+    githubAuth.start()
     triggerEngine.start()
     timeline.start()
     retentionStartupTimer = setTimeout(() => {
@@ -2171,6 +2238,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       retentionIntervalTimer = null
     }
     scheduler.stop()
+    githubAuth.stop()
     triggerEngine.stop()
     for (const client of Array.from(clients)) closeClient(client)
     for (const bs of Array.from(browserStreams)) bs.close()
@@ -2185,5 +2253,5 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     db.close()
   })
 
-  return Object.assign(app, { dao: { auth, browser, browserInteractions, connectors, db, deviceChannel, llmProxy, mcpHost, memory, oauth, provider, runRetentionSweep, scheduler, secrets, timeline, triggerEngine, uploads } })
+  return Object.assign(app, { dao: { auth, browser, browserInteractions, connectors, db, deviceChannel, githubAuth, llmProxy, mcpHost, memory, oauth, provider, runRetentionSweep, scheduler, secrets, timeline, triggerEngine, uploads } })
 }

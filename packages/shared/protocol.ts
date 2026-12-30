@@ -125,10 +125,14 @@ export type McpServerEntry = {
 }
 
 export type ConnectorKind = 'github'
+export type ConnectorAuthMode = 'github_app' | 'pat'
 
 export type GitHubConnectorConfig = {
   apiBaseUrl?: string
   gitBaseUrl?: string
+  oauthBaseUrl?: string
+  appSlug?: string
+  appClientId?: string
   allowedRepos?: string[]
   defaultOwner?: string
 }
@@ -138,6 +142,7 @@ export type ConnectorEntry = {
   kind: ConnectorKind
   name: string
   enabled: boolean
+  authMode: ConnectorAuthMode
   readLevel: AccessLevel
   writeLevel: AccessLevel
   hasSecret: boolean
@@ -145,11 +150,31 @@ export type ConnectorEntry = {
   accountLogin: string | null
   accountName: string | null
   scopes: string[]
+  tokenExpiresAt?: number | null
+  installUrl?: string | null
+  manageInstallationsUrl?: string | null
+  installedReposCount?: number | null
   config: GitHubConnectorConfig
   lastCheckedAt: number | null
   lastStatus: 'ok' | 'error' | null
   lastError: string | null
   updatedAt: number
+}
+
+export type GitHubDeviceFlowState = {
+  flowId: string
+  connectorId: string
+  status: 'starting' | 'waiting_auth' | 'completed' | 'failed' | 'cancelled'
+  userCode?: string | null
+  verificationUri?: string | null
+  installUrl?: string | null
+  installedReposCount?: number | null
+  appSlug?: string | null
+  accountLogin?: string | null
+  progressMessage?: string | null
+  error?: string | null
+  connector?: ConnectorEntry | null
+  expiresAt: number
 }
 
 export type GitHubTriggerEventKind = 'issue_opened' | 'issue_labeled' | 'pr_opened' | 'workflow_failed'

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Check, Copy, Cpu, Globe, Laptop, Layers, LogOut, Monitor, Plug, Plus, Settings2, ShieldCheck, Star, Trash2, UserCheck,
 } from 'lucide-react'
-import type { ConnectorEntry, ConnectorTriggerEntry, LiveGrant, McpServerEntry, ProviderApi, ProviderEntry, ProviderLocality, ProviderRole, ProviderStatus, SecretEntry, SessionInfo } from '../shared/protocol.ts'
+import type { ConnectorEntry, ConnectorTriggerEntry, GitHubDeviceFlowState, LiveGrant, McpServerEntry, ProviderApi, ProviderEntry, ProviderLocality, ProviderRole, ProviderStatus, SecretEntry, SessionInfo } from '../shared/protocol.ts'
 import type { ClientState, DiscoverModels, GetOAuthFlow, ListOAuthProviders, Post } from './client.ts'
 import { ModelPicker, OAuthLoginPanel } from './ProviderTools.tsx'
 import { ConnectorsView } from './WorkspaceViews.tsx'
@@ -40,6 +40,7 @@ export function SettingsPage({
   getOAuthFlow,
   listSessions,
   listVaultAndMcp,
+  getGitHubDeviceFlow,
   applyProvider,
   onEditPrimaryModel,
   onOpenBrowser,
@@ -56,9 +57,11 @@ export function SettingsPage({
     servers: McpServerEntry[]
     connectors?: ConnectorEntry[]
     triggers?: ConnectorTriggerEntry[]
+    defaultGitHubApp?: { slug: string; clientId: string; isDefault: boolean } | null
     browserStatus: { configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } | null
     computerDevices: Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>
   }>
+  getGitHubDeviceFlow?: (flowId: string) => Promise<GitHubDeviceFlowState | null>
   applyProvider: (p: ProviderStatus) => void
   onEditPrimaryModel: () => void
   onOpenBrowser: () => void
@@ -517,7 +520,7 @@ export function SettingsPage({
         </section>}
 
         {section === 'extensions' && (
-          <ConnectorsView post={post} listVaultAndMcp={listVaultAndMcp} embedded />
+          <ConnectorsView post={post} listVaultAndMcp={listVaultAndMcp} getGitHubDeviceFlow={getGitHubDeviceFlow} embedded />
         )}
 
         {section === 'runtime' && <>

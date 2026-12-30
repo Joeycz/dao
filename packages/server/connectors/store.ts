@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } f
 import type { DatabaseSync } from 'node:sqlite'
 import type {
   AccessLevel,
+  ConnectorAuthMode,
   ConnectorEntry,
   ConnectorKind,
   ConnectorTriggerEntry,
@@ -59,6 +60,42 @@ export interface ConnectorTriggerRow {
 export interface TriggerCursor {
   seeded?: boolean
   seenIds?: string[]
+}
+
+export interface GitHubAppTokenPayload {
+  type: 'github_app'
+  clientId: string
+  accessToken: string
+  expiresAt: number | null
+  refreshToken: string | null
+  refreshExpiresAt: number | null
+}
+
+export type ParsedConnectorSecret =
+  | { kind: 'github_app'; payload: GitHubAppTokenPayload }
+  | { kind: 'pat'; token: string }
+
+function parseDecryptedSecret(raw: string): ParsedConnectorSecret | null {
+  if (!raw) return null
+  if (raw.startsWith('{')) {
+    try {
+      const obj = JSON.parse(raw) as Partial<GitHubAppTokenPayload>
+      if (obj && obj.type === 'github_app' && typeof obj.accessToken === 'string' && obj.accessToken) {
+        return {
+          kind: 'github_app',
+          payload: {
+            type: 'github_app',
+            clientId: typeof obj.clientId === 'string' ? obj.clientId : '',
+            accessToken: obj.accessToken,
+            expiresAt: typeof obj.expiresAt === 'number' ? obj.expiresAt : null,
+            refreshToken: typeof obj.refreshToken === 'string' && obj.refreshToken ? obj.refreshToken : null,
+            refreshExpiresAt: typeof obj.refreshExpiresAt === 'number' ? obj.refreshExpiresAt : null,
+          },
+        }
+      }
+    } catch { /* fall back to raw PAT */ }
+  }
+  return { kind: 'pat', token: raw }
 }
 
 function maskToken(raw: string): string {
@@ -153,11 +190,24 @@ export function createConnectorStore(
   function rowToEntry(row: ConnectorRow): ConnectorEntry {
     const config = parseJsonSafe<GitHubConnectorConfig>(row.config_json, {})
     const scopes = parseJsonSafe<string[]>(row.scopes_json, [])
+    let authMode: ConnectorAuthMode = 'pat'
+    let tokenExpiresAt: number | null = null
+    if (row.secret_enc) {
+      try {
+        const parsed = parseDecryptedSecret(decrypt(row.secret_enc))
+        if (parsed?.kind === 'github_app') {
+          authMode = 'github_app'
+          tokenExpiresAt = parsed.payload.expiresAt
+        }
+      } catch { /* ignore */ }
+    }
+    const installUrl = config.appSlug ? `https://github.com/apps/${encodeURIComponent(config.appSlug)}/installations/new` : null
     return {
       id: row.id,
       kind: row.kind,
       name: row.name,
       enabled: row.enabled === 1,
+      authMode,
       readLevel: row.read_level,
       writeLevel: row.write_level,
       hasSecret: !!row.secret_enc,
@@ -165,6 +215,9 @@ export function createConnectorStore(
       accountLogin: row.account_login,
       accountName: row.account_name,
       scopes,
+      tokenExpiresAt,
+      installUrl,
+      manageInstallationsUrl: authMode === 'github_app' ? 'https://github.com/settings/installations' : null,
       config,
       lastCheckedAt: row.last_checked_at,
       lastStatus: row.last_status,
@@ -209,14 +262,20 @@ export function createConnectorStore(
     return row ? rowToEntry(row) : null
   }
 
-  function getSecret(id: string): string | null {
+  function getParsedSecret(id: string): ParsedConnectorSecret | null {
     const row = db.prepare('SELECT secret_enc FROM connectors WHERE id = ?').get(id) as { secret_enc: string } | undefined
     if (!row || !row.secret_enc) return null
     try {
-      return decrypt(row.secret_enc)
+      return parseDecryptedSecret(decrypt(row.secret_enc))
     } catch {
       return null
     }
+  }
+
+  function getSecret(id: string): string | null {
+    const parsed = getParsedSecret(id)
+    if (!parsed) return null
+    return parsed.kind === 'github_app' ? parsed.payload.accessToken : parsed.token
   }
 
   function allSecretValues(): string[] {
@@ -224,8 +283,14 @@ export function createConnectorStore(
     const values: string[] = []
     for (const r of rows) {
       try {
-        const val = decrypt(r.secret_enc)
-        if (val.length >= 6) values.push(val)
+        const parsed = parseDecryptedSecret(decrypt(r.secret_enc))
+        if (!parsed) continue
+        if (parsed.kind === 'github_app') {
+          if (parsed.payload.accessToken.length >= 6) values.push(parsed.payload.accessToken)
+          if (parsed.payload.refreshToken && parsed.payload.refreshToken.length >= 6) values.push(parsed.payload.refreshToken)
+        } else if (parsed.token.length >= 6) {
+          values.push(parsed.token)
+        }
       } catch { /* ignore corrupted row */ }
     }
     return values
@@ -246,6 +311,24 @@ export function createConnectorStore(
         const parsed = await assertSafeOutboundUrl(trimmed, { allowPrivate: allowPrivateHttp })
         out.gitBaseUrl = parsed.href.replace(/\/+$/, '')
       }
+    }
+    if (raw?.oauthBaseUrl && raw.oauthBaseUrl.trim()) {
+      const parsed = await assertSafeOutboundUrl(raw.oauthBaseUrl.trim(), { allowPrivate: allowPrivateHttp })
+      out.oauthBaseUrl = parsed.href.replace(/\/+$/, '')
+    }
+    if (raw?.appSlug && raw.appSlug.trim()) {
+      const slug = raw.appSlug.trim().toLowerCase()
+      if (!/^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,33}$/.test(slug)) {
+        throw new Error('GitHub App slug 格式不合法（仅允许小写字母、数字和单个连字符）')
+      }
+      out.appSlug = slug
+    }
+    if (raw?.appClientId && raw.appClientId.trim()) {
+      const cid = raw.appClientId.trim()
+      if (!/^(?:Iv1\.[0-9a-f]{16}|Iv23[A-Za-z0-9]{16})$/.test(cid)) {
+        throw new Error('GitHub App Client ID 格式不合法（应以 Iv23 或 Iv1. 开头，共 20 位）')
+      }
+      out.appClientId = cid
     }
     if (raw?.allowedRepos && raw.allowedRepos.length > 0) {
       out.allowedRepos = parseAllowedRepos(raw.allowedRepos)
@@ -337,6 +420,75 @@ export function createConnectorStore(
       allowedReposCount: mergedConfig.allowedRepos?.length ?? 0,
     })
     return get(id)!
+  }
+
+  async function upsertGitHubApp(input: {
+    id?: string
+    name?: string
+    enabled?: boolean
+    readLevel?: AccessLevel
+    writeLevel?: AccessLevel
+    tokenPayload: GitHubAppTokenPayload
+    accountLogin: string
+    accountName: string
+    scopes?: string[]
+    config?: GitHubConnectorConfig
+  }, actor = 'owner'): Promise<ConnectorEntry> {
+    const id = (input.id?.trim().toLowerCase() || 'github').trim()
+    if (!CONNECTOR_ID_RE.test(id)) {
+      throw new Error('连接器 ID 仅允许小写字母、数字、连字符与下划线')
+    }
+    const existing = db.prepare('SELECT * FROM connectors WHERE id = ?').get(id) as unknown as ConnectorRow | undefined
+    const prevConfig = existing ? parseJsonSafe<GitHubConnectorConfig>(existing.config_json, {}) : {}
+    const mergedConfig = await normalizeConfig('github', { ...prevConfig, ...(input.config ?? {}) })
+    const secretEnc = encrypt(JSON.stringify(input.tokenPayload))
+    const keyHint = `App · ${maskToken(input.tokenPayload.accessToken)}`
+    const now = Date.now()
+    db.prepare(`
+      INSERT INTO connectors (
+        id, kind, name, enabled, read_level, write_level, config_json,
+        secret_enc, key_hint, account_login, account_name, scopes_json,
+        last_checked_at, last_status, last_error, updated_at
+      ) VALUES (?, 'github', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ok', NULL, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        enabled = excluded.enabled,
+        read_level = excluded.read_level,
+        write_level = excluded.write_level,
+        config_json = excluded.config_json,
+        secret_enc = excluded.secret_enc,
+        key_hint = excluded.key_hint,
+        account_login = excluded.account_login,
+        account_name = excluded.account_name,
+        scopes_json = excluded.scopes_json,
+        last_checked_at = excluded.last_checked_at,
+        last_status = 'ok',
+        last_error = NULL,
+        updated_at = excluded.updated_at
+    `).run(
+      id,
+      (input.name?.trim() || existing?.name || 'GitHub').slice(0, 64),
+      input.enabled !== false ? 1 : 0,
+      input.readLevel ?? existing?.read_level ?? 'auto',
+      input.writeLevel ?? existing?.write_level ?? 'ask',
+      JSON.stringify(mergedConfig),
+      secretEnc,
+      keyHint,
+      input.accountLogin,
+      input.accountName,
+      JSON.stringify(input.scopes ?? []),
+      now,
+      now,
+    )
+    recordAudit(db, actor, 'connector.github_app_connected', { id, accountLogin: input.accountLogin, appSlug: mergedConfig.appSlug ?? null })
+    return get(id)!
+  }
+
+  function saveGitHubAppToken(id: string, payload: GitHubAppTokenPayload): void {
+    const secretEnc = encrypt(JSON.stringify(payload))
+    const keyHint = `App · ${maskToken(payload.accessToken)}`
+    db.prepare('UPDATE connectors SET secret_enc = ?, key_hint = ?, updated_at = ? WHERE id = ?')
+      .run(secretEnc, keyHint, Date.now(), id)
   }
 
   function updateCheckStatus(id: string, info: {
@@ -547,9 +699,12 @@ export function createConnectorStore(
     list,
     get,
     getEnabledByKind,
+    getParsedSecret,
     getSecret,
     allSecretValues,
     upsert,
+    upsertGitHubApp,
+    saveGitHubAppToken,
     updateCheckStatus,
     setEnabled,
     remove,

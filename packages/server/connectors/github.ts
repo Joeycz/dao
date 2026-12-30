@@ -105,13 +105,13 @@ export async function githubApiRequest<T = unknown>(input: {
 export async function verifyGitHubConnector(
   store: ConnectorStore,
   id: string,
-  options: { allowPrivateHttp?: boolean } = {},
+  options: { allowPrivateHttp?: boolean; resolveToken?: (connectorId: string) => Promise<string | null> } = {},
 ): Promise<ConnectorEntry> {
   const conn = store.get(id)
   if (!conn) throw new Error('连接器不存在')
-  const token = store.getSecret(id)
+  const token = options.resolveToken ? await options.resolveToken(id) : store.getSecret(id)
   if (!token) {
-    return store.updateCheckStatus(id, { status: 'error', error: '缺少访问令牌' })!
+    return store.updateCheckStatus(id, { status: 'error', error: '缺少访问令牌或登录已过期，请重新连接 GitHub' })!
   }
   try {
     const res = await githubApiRequest<{ login?: string; name?: string }>({
@@ -238,17 +238,23 @@ function runControlPlaneGit(input: {
 export function createGitHubToolsFactory(options: {
   db: DatabaseSync
   store: ConnectorStore
+  resolveToken?: (connectorId: string) => Promise<string | null>
   allowPrivateHttp?: boolean
 }): (ctx: PiExtraToolContext) => ToolDefinition[] {
-  const { db, store, allowPrivateHttp } = options
+  const { db, store, resolveToken, allowPrivateHttp } = options
 
   return ctx => {
     const conn = store.getEnabledByKind('github')
     if (!conn || !conn.hasSecret) return []
-    const token = store.getSecret(conn.id)
-    if (!token) return []
+    const initialToken = store.getSecret(conn.id)
+    if (!initialToken) return []
 
-    const scrub = (text: string) => scrubSecrets(text, [...ctx.getSecrets(), token, ...store.allSecretValues()])
+    const getLiveToken = async (): Promise<string> => {
+      const fresh = resolveToken ? await resolveToken(conn.id) : store.getSecret(conn.id)
+      if (!fresh) throw new Error('GitHub 登录已过期，请前往「设置 → 扩展」重新登录 GitHub')
+      return fresh
+    }
+    const scrub = (text: string) => scrubSecrets(text, [...ctx.getSecrets(), initialToken, ...store.allSecretValues()])
     const apiBaseUrl = conn.config.apiBaseUrl || DEFAULT_GITHUB_API_BASE
     const gitBaseUrl = conn.config.gitBaseUrl || DEFAULT_GITHUB_GIT_BASE
 
@@ -319,6 +325,7 @@ export function createGitHubToolsFactory(options: {
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
+        const token = await getLiveToken()
         await checkAccess(conn.readLevel, false, {
           title: `GitHub 只读查询 · ${params.action}`,
           target: `github:${params.action}:${params.repo || 'account'}`,
@@ -574,6 +581,7 @@ export function createGitHubToolsFactory(options: {
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
+        const token = await getLiveToken()
         const repo = resolveRepo(params.repo)
         const isHighRisk = params.action === 'merge_pr'
         const actionLabels: Record<string, string> = {
@@ -723,6 +731,7 @@ export function createGitHubToolsFactory(options: {
       }),
       async execute(_id, params) {
         ctx.hooks.onActivity()
+        const token = await getLiveToken()
         const repo = resolveRepo(params.repo)
         const { hostDir, logicalDir } = resolveWorkspaceRepoDir(ctx.workspaceRoot, repo)
         const remoteUrl = `${gitBaseUrl.replace(/\/+$/, '')}/${repo}.git`

@@ -13,6 +13,7 @@ import type {
   DeployProfile,
   DiscoveredModel,
   ExecutionMode,
+  GitHubDeviceFlowState,
   IsolationLevel,
   Job,
   JobAttachment,
@@ -698,6 +699,7 @@ export function useServer() {
     servers: McpServerEntry[]
     connectors: ConnectorEntry[]
     triggers: ConnectorTriggerEntry[]
+    defaultGitHubApp: { slug: string; clientId: string; isDefault: boolean } | null
     browserStatus: { configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } | null
     computerDevices: Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>
   }> => {
@@ -711,7 +713,9 @@ export function useServer() {
       ])
       const sData = sRes.ok ? await sRes.json() as { secrets: SecretEntry[]; grants: LiveGrant[] } : { secrets: [], grants: [] }
       const mData = mRes.ok ? await mRes.json() as { servers: McpServerEntry[] } : { servers: [] }
-      const connData = connRes.ok ? await connRes.json() as { connectors: ConnectorEntry[]; triggers: ConnectorTriggerEntry[] } : { connectors: [], triggers: [] }
+      const connData = connRes.ok
+        ? await connRes.json() as { connectors: ConnectorEntry[]; triggers: ConnectorTriggerEntry[]; defaultGitHubApp?: { slug: string; clientId: string; isDefault: boolean } | null }
+        : { connectors: [], triggers: [], defaultGitHubApp: null }
       const bData = bRes.ok ? await bRes.json() as { configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } : null
       const cData = cRes.ok ? await cRes.json() as { devices: Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }> } : { devices: [] }
       return {
@@ -720,11 +724,27 @@ export function useServer() {
         servers: mData.servers,
         connectors: connData.connectors,
         triggers: connData.triggers,
+        defaultGitHubApp: connData.defaultGitHubApp ?? null,
         browserStatus: bData,
         computerDevices: cData.devices,
       }
     } catch {
-      return { secrets: [], grants: [], servers: [], connectors: [], triggers: [], browserStatus: null, computerDevices: [] }
+      return { secrets: [], grants: [], servers: [], connectors: [], triggers: [], defaultGitHubApp: null, browserStatus: null, computerDevices: [] }
+    }
+  }, [])
+
+  const getGitHubDeviceFlow = useCallback(async (flowId: string): Promise<GitHubDeviceFlowState | null> => {
+    try {
+      const response = await fetch(`/api/connectors/github/device/${encodeURIComponent(flowId)}`, {
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok) return null
+      const data = await response.json() as { flow?: GitHubDeviceFlowState }
+      return data.flow ?? null
+    } catch {
+      return null
     }
   }, [])
 
@@ -950,7 +970,7 @@ export function useServer() {
     state, phase, error, setError, post, loadMore, loadingMore, getArtifact,
     detachedHistory, getTimelineIndex, jumpToJob, reloadLatest,
     uploadFile, discoverModels, listOAuthProviders, getOAuthFlow,
-    listSessions, listMemories, listVaultAndMcp, listSchedules, listAudit, applyProvider,
+    listSessions, listMemories, listVaultAndMcp, getGitHubDeviceFlow, listSchedules, listAudit, applyProvider,
   }
 }
 

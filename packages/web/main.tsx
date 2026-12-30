@@ -772,7 +772,7 @@ function App() {
     state, phase, post, error, setError, loadMore, loadingMore, getArtifact,
     detachedHistory, getTimelineIndex, jumpToJob, reloadLatest,
     uploadFile, discoverModels, listOAuthProviders, getOAuthFlow,
-    listSessions, listMemories, listVaultAndMcp, listSchedules, listAudit, applyProvider,
+    listSessions, listMemories, listVaultAndMcp, getGitHubDeviceFlow, listSchedules, listAudit, applyProvider,
   } = useServer()
 
   const [activeView, setActiveView] = useState<ActiveView>('chat')
@@ -1133,6 +1133,7 @@ function App() {
               getOAuthFlow={getOAuthFlow}
               listSessions={listSessions}
               listVaultAndMcp={listVaultAndMcp}
+              getGitHubDeviceFlow={getGitHubDeviceFlow}
               applyProvider={applyProvider}
               onEditPrimaryModel={() => setEditingModel(true)}
               onOpenBrowser={() => openDrawer('browser')}
