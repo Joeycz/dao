@@ -2,9 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createRoot } from 'react-dom/client'
 import {
   ArrowRight, ArrowUp, Brain, Check, Clock, CornerDownRight, Eye, EyeOff,
-  FilePenLine, FileText, Globe, KeyRound, Laptop, ListChecks, Loader2, MessageSquare, PanelLeft, PanelRight, Paperclip, Settings, ShieldCheck, UserCheck, WifiOff, X,
+  FilePenLine, FileText, Globe, KeyRound, Laptop, ListChecks, Loader2, MessageSquare, PanelLeft, PanelRight, Paperclip, Settings, ShieldCheck, ShieldQuestion, UserCheck, WifiOff, X,
 } from 'lucide-react'
 import type { JobAttachment, ProviderApi, ProviderStatus } from '../shared/protocol.ts'
+import { GlobalApprovalModal } from './ApprovalModal.tsx'
 import { BlindInputModal, RemoteBrowserModal, useLiveBrowserStream, type LiveBrowserFrame } from './BrowserModals.tsx'
 import {
   requestId,
@@ -782,6 +783,7 @@ function App() {
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('approvals')
   const [browserModalOpen, setBrowserModalOpen] = useState(false)
   const [editingModel, setEditingModel] = useState(false)
+  const [minimizedApprovalIds, setMinimizedApprovalIds] = useState<string[]>([])
   const [doneBurstAt, setDoneBurstAt] = useState<number | null>(null)
   const handledTakeoverIdRef = useRef<string | null>(null)
   const prevActiveJobIdsRef = useRef<Set<string>>(new Set())
@@ -820,10 +822,26 @@ function App() {
     }
   }, [activeJobs, state?.jobs])
 
+  const pendingApprovals = state?.pendingApprovals ?? []
+  const unminimizedApprovals = useMemo(
+    () => pendingApprovals.filter(a => !minimizedApprovalIds.includes(a.id)),
+    [pendingApprovals, minimizedApprovalIds],
+  )
+
+  // Drop resolved approval IDs from minimized list so state stays tidy.
+  useEffect(() => {
+    if (minimizedApprovalIds.length === 0) return
+    const liveIds = new Set(pendingApprovals.map(a => a.id))
+    const pruned = minimizedApprovalIds.filter(id => liveIds.has(id))
+    if (pruned.length !== minimizedApprovalIds.length) {
+      setMinimizedApprovalIds(pruned)
+    }
+  }, [pendingApprovals, minimizedApprovalIds])
+
   const inkMood: InkMood = deriveInkMood({
     online: !offline,
     activeStatus,
-    hasPendingAction: Boolean(state?.pendingTakeover || state?.pendingBlindInput),
+    hasPendingAction: Boolean(state?.pendingTakeover || state?.pendingBlindInput || pendingApprovals.length > 0),
     lastCompletedAt: doneBurstAt,
   })
   const activeBrowserJobIds = useMemo(() => {
@@ -1017,10 +1035,11 @@ function App() {
             type="button"
             className={`rail-btn ${drawerOpen && drawerTab === 'approvals' ? 'active' : ''}`}
             onClick={() => toggleDrawerTab('approvals')}
-            title="操作记录"
+            title={pendingApprovals.length > 0 ? `操作记录（${pendingApprovals.length} 条待审核）` : '操作记录'}
             aria-label="操作记录"
           >
             <ShieldCheck size={19} />
+            {pendingApprovals.length > 0 && <span className="rail-dot warn" aria-hidden="true" />}
           </button>
           <button
             type="button"
@@ -1051,6 +1070,17 @@ function App() {
             <strong>{editingModel ? 'AI 服务设置' : VIEW_TITLES[activeView]}</strong>
           </div>
           <div className="stage-actions">
+            {pendingApprovals.length > 0 && (
+              <button
+                type="button"
+                className="pending-approval-pill"
+                onClick={() => setMinimizedApprovalIds([])}
+                title="点击打开待审核确认弹窗"
+              >
+                <ShieldQuestion size={14} />
+                {pendingApprovals.length} 条待审核
+              </button>
+            )}
             {offline && (
               <button
                 type="button"
@@ -1166,6 +1196,20 @@ function App() {
     {error && <div className="toast" role="alert">{error}<button type="button" aria-label="关闭提示" onClick={() => setError('')}><X size={17} /></button></div>}
     {state.pendingBlindInput && (
       <BlindInputModal key={state.pendingBlindInput.id} request={state.pendingBlindInput} post={post} />
+    )}
+    {!state.pendingBlindInput && !browserModalOpen && unminimizedApprovals.length > 0 && (
+      <GlobalApprovalModal
+        items={unminimizedApprovals}
+        post={post}
+        getArtifact={getArtifact}
+        onMinimize={ids => setMinimizedApprovalIds(prev => Array.from(new Set([...prev, ...ids])))}
+        onJumpToJob={(seq, jobId, approvalId) => {
+          setMinimizedApprovalIds(prev => Array.from(new Set([...prev, approvalId])))
+          setEditingModel(false)
+          setActiveView('chat')
+          handleSelectDirectoryJob(seq, jobId)
+        }}
+      />
     )}
     {browserModalOpen && (
       <RemoteBrowserModal

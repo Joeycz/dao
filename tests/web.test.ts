@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -149,9 +150,20 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
     const page = await (await request('/api/jobs?limit=30')).json()
     job = page.jobs[0]
     assert.equal(job?.approvals.length, 1)
+    assert.equal(page.pendingApprovals?.length, 1)
+    assert.equal(page.pendingApprovals[0].jobPrompt, '本周计划')
   })
   events!.dispatchEvent(new window.MessageEvent('job.created', { data: JSON.stringify(job!) }))
   await t.waitFor(() => assert.match(get('.permission .summary-line')?.textContent ?? '', /简短摘要/))
+  // Global approval modal pops up automatically + header pill reflects 1 pending approval.
+  await t.waitFor(() => assert.ok(get('.approval-modal')))
+  assert.match(get('.pending-approval-pill')?.textContent ?? '', /1 条待审核/)
+  // Minimize global modal without denying, verify pill persists and reopens modal cleanly.
+  get('.approval-modal [aria-label="暂时收起"]').click()
+  await t.waitFor(() => assert.ok(!get('.approval-modal')))
+  assert.ok(get('.pending-approval-pill'))
+  get('.pending-approval-pill').click()
+  await t.waitFor(() => assert.ok(get('.approval-modal')))
   // Full preview is NOT rendered until user explicitly clicks lazy-load toggle!
   assert.equal(get('.permission pre'), null)
   assert.equal(get('.artifact-md'), null)
@@ -164,11 +176,12 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
   get('.artifact-mode').click()
   await t.waitFor(() => assert.match(get('.permission pre')?.textContent ?? '', /# 详细内容：本周计划/))
 
-  // Approve using actionHash and stream incremental delta + status completion.
-  get('.choices .primary').click()
+  // Approve via the global modal primary button and stream incremental delta + status completion.
+  get('.approval-modal-decisions .primary').click()
   await t.waitFor(async () => {
     const page = await (await request('/api/jobs?limit=30')).json()
     assert.equal(page.jobs[0].status, 'completed')
+    assert.equal(page.pendingApprovals?.length, 0)
   })
   const finalPage = await (await request('/api/jobs?limit=30')).json()
   const finished = finalPage.jobs[0]
@@ -180,6 +193,8 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
       decidedAt: finished.approvals[0].decidedAt,
     }),
   }))
+  await t.waitFor(() => assert.ok(!get('.approval-modal')))
+  assert.ok(!get('.pending-approval-pill'))
   events!.dispatchEvent(new window.MessageEvent('job.delta', {
     data: JSON.stringify({ jobId: finished.id, delta: finished.output, updatedAt: finished.updatedAt }),
   }))
@@ -230,4 +245,93 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
   get('.logout').click()
   await t.waitFor(() => assert.ok(get('#token')))
   assert.equal((await request('/api/jobs')).status, 401)
+})
+
+test('GET /api/jobs surfaces off-page pendingApprovals even when newer jobs push the waiting job off the first page', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dao-pending-offpage-'))
+  const config = configuration({ DAO_HOME: home, DEEPSEEK_API_KEY: 'test' })
+  const app = createApp(config, {
+    executor: {
+      id: 'pi',
+      displayName: 'Pi',
+      async run(input, hooks) {
+        if (input.prompt.includes('需要审批')) {
+          await hooks.approve({
+            kind: 'browser.action',
+            title: '确认删除旧微博',
+            target: '删除旧微博',
+            summary: '即将在 weibo.com 删除旧微博',
+            actionHash: computeActionHash({ kind: 'browser.action', target: '删除旧微博', content: '' }),
+          })
+        }
+        hooks.onText('done')
+      },
+    },
+  })
+  t.after(async () => {
+    await app.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  const pairRes = await app.inject({
+    method: 'POST',
+    url: '/api/pair',
+    headers: { host: config.origin.host, origin: config.origin.origin, 'x-dao-client': 'web', 'idempotency-key': randomUUID() },
+    payload: { token: app.dao.auth.bootstrapCode!, deviceName: 'dev', mode: 'bearer' },
+  })
+  assert.equal(pairRes.statusCode, 200)
+  const { accessToken } = pairRes.json() as { accessToken: string }
+  const auth = {
+    host: config.origin.host,
+    origin: config.origin.origin,
+    authorization: `Bearer ${accessToken}`,
+    'x-dao-client': 'web',
+  }
+
+  // Enqueue job 1 (waits for approval), then job 2 (completes immediately as a newer job).
+  const j1 = (await app.inject({
+    method: 'POST',
+    url: '/api/jobs',
+    headers: { ...auth, 'idempotency-key': randomUUID() },
+    payload: { prompt: '需要审批的旧任务' },
+  })).json() as { id: string }
+
+  await t.waitFor(async () => {
+    const res = await app.inject({ method: 'GET', url: '/api/jobs?limit=1', headers: auth })
+    const body = res.json() as { pendingApprovals?: Array<{ jobId: string }> }
+    assert.equal(body.pendingApprovals?.length, 1)
+    assert.equal(body.pendingApprovals?.[0]?.jobId, j1.id)
+  })
+
+  // Create two newer completed jobs so a historical page (`before=3&limit=1`) contains ONLY j2 (excluding j1).
+  const j2 = (await app.inject({
+    method: 'POST',
+    url: '/api/jobs',
+    headers: { ...auth, 'idempotency-key': randomUUID() },
+    payload: { prompt: '直接完成的新任务 A' },
+  })).json() as { id: string }
+  const j3 = (await app.inject({
+    method: 'POST',
+    url: '/api/jobs',
+    headers: { ...auth, 'idempotency-key': randomUUID() },
+    payload: { prompt: '直接完成的新任务 B' },
+  })).json() as { id: string }
+
+  await t.waitFor(async () => {
+    const res = await app.inject({ method: 'GET', url: '/api/jobs?before=3&limit=1', headers: auth })
+    const body = res.json() as {
+      jobs: Array<{ id: string; status: string }>
+      pendingApprovals?: Array<{ id: string; jobId: string; jobSeq?: number; jobPrompt?: string; title: string }>
+    }
+    assert.equal(body.jobs.length, 1)
+    assert.equal(body.jobs[0]?.id, j2.id)
+    assert.equal(body.jobs[0]?.status, 'completed')
+    assert.ok(j3.id)
+    // Even though j1 is NOT in body.jobs (detached historical page), its pending approval MUST still be returned!
+    assert.equal(body.pendingApprovals?.length, 1)
+    assert.equal(body.pendingApprovals?.[0]?.jobId, j1.id)
+    assert.equal(body.pendingApprovals?.[0]?.jobSeq, 1)
+    assert.equal(body.pendingApprovals?.[0]?.jobPrompt, '需要审批的旧任务')
+    assert.equal(body.pendingApprovals?.[0]?.title, '确认删除旧微博')
+  })
 })

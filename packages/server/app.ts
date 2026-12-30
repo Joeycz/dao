@@ -1846,6 +1846,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         browserConfigured: browser.configured(),
         pendingTakeover: browserInteractions.getPendingTakeover(),
         pendingBlindInput: browserInteractions.getPendingBlindInput(),
+        pendingApprovals: timeline.listPendingApprovals(),
         lastEventId: timeline.lastEventId(),
         bootId: timeline.bootId,
         hasMore: paged.hasMore,

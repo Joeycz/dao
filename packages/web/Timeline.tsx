@@ -76,7 +76,7 @@ function normalizeMarkdownTables(md: string): string {
   return lines.join('\n')
 }
 
-const Reply = memo(function Reply({ text }: { text: string }) {
+export const Reply = memo(function Reply({ text }: { text: string }) {
   const normalized = normalizeMarkdownTables(text)
   return <div className="reply">
     <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{

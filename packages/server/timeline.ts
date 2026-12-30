@@ -14,6 +14,7 @@ import type {
   JobSource,
   JobStatus,
   JobUsage,
+  PendingApprovalItem,
   StreamEventPayload,
   WaitingReason,
 } from '../shared/protocol.ts'
@@ -180,6 +181,13 @@ export function createTimeline(options: {
   const updateJobState = db.prepare('UPDATE jobs SET status = ?, output = ?, thinking = ?, error = ?, updated_at = ? WHERE id = ?')
   const updateJobOutput = db.prepare('UPDATE jobs SET output = ?, thinking = ?, updated_at = ? WHERE id = ?')
   const selectApprovalsByJob = db.prepare('SELECT * FROM approvals WHERE job_id = ? ORDER BY created_at ASC')
+  const selectPendingApprovals = db.prepare(`
+    SELECT a.*, j.seq AS job_seq, j.prompt AS job_prompt, j.source AS job_source, j.schedule_name AS schedule_name
+    FROM approvals a
+    JOIN jobs j ON j.id = a.job_id
+    WHERE a.decision IS NULL AND j.status = 'waiting'
+    ORDER BY a.created_at ASC
+  `)
   const selectImageArtifactsByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, meta_json, created_at FROM artifacts WHERE job_id = ? AND mime_type LIKE 'image/%' AND kind != 'deliverable' ORDER BY created_at ASC")
   const selectDeliverablesByJob = db.prepare("SELECT id, mime_type, filename, title, byte_size, kind, meta_json, created_at FROM artifacts WHERE job_id = ? AND kind = 'deliverable' ORDER BY created_at ASC")
   const selectUsageByJob = db.prepare('SELECT provider_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, request_count, compaction_count, duration_ms FROM job_usage WHERE job_id = ?')
@@ -498,7 +506,14 @@ export function createTimeline(options: {
       timer.unref?.()
 
       pending.set(approvalId, { approval, resolve, timer })
-      emit({ type: 'approval.created', data: approval })
+      const pendingEvent: PendingApprovalItem = {
+        ...approval,
+        jobSeq: job.seq,
+        jobPrompt: job.source === 'schedule' ? '' : job.prompt.slice(0, 140),
+        jobSource: job.source,
+        scheduleName: job.scheduleName ?? null,
+      }
+      emit({ type: 'approval.created', data: pendingEvent })
       transition(job, 'waiting', null, 'approval')
       void Promise.resolve(notify.onApprovalCreated(approval)).catch(() => {})
     })
@@ -1144,11 +1159,31 @@ export function createTimeline(options: {
     ])
   }
 
+  function listPendingApprovals(): PendingApprovalItem[] {
+    const rows = selectPendingApprovals.all() as unknown as Array<ApprovalRow & {
+      job_seq: number
+      job_prompt: string
+      job_source: string | null
+      schedule_name: string | null
+    }>
+    return rows.map(row => {
+      const source: JobSource = row.job_source === 'schedule' ? 'schedule' : 'user'
+      return {
+        ...rowToApproval(row),
+        jobSeq: row.job_seq,
+        jobPrompt: source === 'schedule' ? '' : (row.job_prompt ?? '').slice(0, 140),
+        jobSource: source,
+        scheduleName: row.schedule_name ?? null,
+      }
+    })
+  }
+
   return {
     bootId,
     start,
     page,
     dailyIndex,
+    listPendingApprovals,
     getArtifact,
     saveMediaArtifact: (
       jobId: string,

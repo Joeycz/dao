@@ -275,6 +275,13 @@ export type Approval = {
   expiresAt: number
 }
 
+export type PendingApprovalItem = Approval & {
+  jobSeq?: number
+  jobPrompt?: string
+  jobSource?: JobSource
+  scheduleName?: string | null
+}
+
 export type JobStatus = 'queued' | 'running' | 'waiting' | 'completed' | 'cancelled' | 'failed'
 export type WaitingReason = 'approval' | 'takeover' | 'blind_input' | 'device'
 
@@ -442,6 +449,7 @@ export type JobsPage = {
   browserConfigured: boolean
   pendingTakeover: BrowserTakeoverRequest | null
   pendingBlindInput: BlindInputRequest | null
+  pendingApprovals?: PendingApprovalItem[]
   lastEventId: number
   bootId?: string
   hasMore: boolean
@@ -654,7 +662,7 @@ export type StreamEventPayload =
   | { type: 'job.usage'; data: { jobId: string; usage: JobUsage } }
   | { type: 'job.artifact'; data: { jobId: string; artifact: JobMediaArtifact } }
   | { type: 'job.status'; data: { jobId: string; status: JobStatus; waitingReason?: WaitingReason | null; error: string | null; updatedAt: number } }
-  | { type: 'approval.created'; data: Approval }
+  | { type: 'approval.created'; data: PendingApprovalItem }
   | { type: 'approval.decided'; data: { jobId: string; approvalId: string; decision: ApprovalDecision; decidedAt: number } }
   | { type: 'compaction.created'; data: CompactionRecord }
   | { type: 'grants.updated'; data: { count: number } }

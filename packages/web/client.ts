@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
-  Approval,
   ApprovalDecision,
   ArtifactPayload,
   AuditEvent,
@@ -28,6 +27,7 @@ import type {
   OAuthFlowState,
   OAuthProviderId,
   OAuthProviderSummary,
+  PendingApprovalItem,
   ProviderApi,
   ProviderEntry,
   ProviderStatus,
@@ -95,6 +95,7 @@ export interface ClientState {
   browserConfigured: boolean
   pendingTakeover: BrowserTakeoverRequest | null
   pendingBlindInput: BlindInputRequest | null
+  pendingApprovals: PendingApprovalItem[]
   hasMore: boolean
   nextBefore: number | null
   jobs: Job[]
@@ -110,6 +111,37 @@ export type PostResult<T = unknown> =
 function upsertJob(list: Job[], job: Job): Job[] {
   const index = list.findIndex(item => item.id === job.id)
   return index < 0 ? [...list, job] : list.with(index, job)
+}
+
+function enrichPendingApproval(approval: PendingApprovalItem, job?: Job): PendingApprovalItem {
+  if (!job) return approval
+  return {
+    ...approval,
+    jobSeq: approval.jobSeq ?? job.seq,
+    jobPrompt: approval.jobPrompt !== undefined
+      ? approval.jobPrompt
+      : (job.source === 'schedule' ? '' : job.prompt.slice(0, 140)),
+    jobSource: approval.jobSource ?? job.source,
+    scheduleName: approval.scheduleName !== undefined ? approval.scheduleName : (job.scheduleName ?? null),
+  }
+}
+
+function upsertPendingApproval(list: PendingApprovalItem[], item: PendingApprovalItem): PendingApprovalItem[] {
+  if (item.decision !== null) return list.filter(a => a.id !== item.id)
+  const index = list.findIndex(a => a.id === item.id)
+  return index < 0 ? [...list, item] : list.with(index, { ...list[index]!, ...item })
+}
+
+function derivePendingApprovalsFromJobs(jobs: Job[]): PendingApprovalItem[] {
+  const result: PendingApprovalItem[] = []
+  for (const job of jobs) {
+    if (job.status !== 'waiting') continue
+    for (const approval of job.approvals) {
+      if (approval.decision !== null) continue
+      result.push(enrichPendingApproval(approval, job))
+    }
+  }
+  return result
 }
 
 export function useServer() {
@@ -214,6 +246,7 @@ export function useServer() {
         browserConfigured: !!page.browserConfigured,
         pendingTakeover: page.pendingTakeover ?? null,
         pendingBlindInput: page.pendingBlindInput ?? null,
+        pendingApprovals: page.pendingApprovals ?? derivePendingApprovalsFromJobs(page.jobs),
         hasMore: page.hasMore,
         nextBefore: page.nextBefore,
         jobs: page.jobs,
@@ -260,7 +293,22 @@ export function useServer() {
       events.addEventListener('job.created', event => {
         alive(event)
         const job = JSON.parse((event as MessageEvent).data) as Job
-        setState(current => current ? { ...current, jobs: upsertJob(current.jobs, job) } : current)
+        setState(current => {
+          if (!current) return current
+          let nextPending = current.pendingApprovals
+          if (job.status === 'waiting') {
+            for (const approval of job.approvals) {
+              if (approval.decision === null) {
+                nextPending = upsertPendingApproval(nextPending, enrichPendingApproval(approval, job))
+              }
+            }
+          }
+          return {
+            ...current,
+            jobs: upsertJob(current.jobs, job),
+            pendingApprovals: nextPending,
+          }
+        })
       })
 
       let unknownResyncPending = false
@@ -487,11 +535,17 @@ export function useServer() {
         }
         setState(current => {
           if (!current) return current
+          const nextPending = status === 'waiting'
+            ? current.pendingApprovals
+            : current.pendingApprovals.filter(a => a.jobId !== jobId)
           const index = current.jobs.findIndex(item => item.id === jobId)
-          if (index < 0) return current
+          if (index < 0) {
+            return nextPending === current.pendingApprovals ? current : { ...current, pendingApprovals: nextPending }
+          }
           const target = current.jobs[index]!
           return {
             ...current,
+            pendingApprovals: nextPending,
             jobs: current.jobs.with(index, {
               ...target,
               status,
@@ -505,15 +559,22 @@ export function useServer() {
 
       events.addEventListener('approval.created', event => {
         alive(event)
-        const approval = JSON.parse((event as MessageEvent).data) as Approval
+        const approval = JSON.parse((event as MessageEvent).data) as PendingApprovalItem
         setState(current => {
           if (!current) return current
           const index = current.jobs.findIndex(item => item.id === approval.jobId)
-          if (index < 0) return current
-          const target = current.jobs[index]!
-          if (target.approvals.some(a => a.id === approval.id)) return current
+          const target = index >= 0 ? current.jobs[index]! : undefined
+          const enriched = enrichPendingApproval(approval, target)
+          const nextPending = upsertPendingApproval(current.pendingApprovals, enriched)
+          if (!target) {
+            return { ...current, pendingApprovals: nextPending }
+          }
+          if (target.approvals.some(a => a.id === approval.id)) {
+            return { ...current, pendingApprovals: nextPending }
+          }
           return {
             ...current,
+            pendingApprovals: nextPending,
             jobs: current.jobs.with(index, { ...target, approvals: [...target.approvals, approval] }),
           }
         })
@@ -526,13 +587,20 @@ export function useServer() {
         }
         setState(current => {
           if (!current) return current
+          const nextPending = current.pendingApprovals.filter(a => a.id !== approvalId)
           const index = current.jobs.findIndex(item => item.id === jobId)
-          if (index < 0) return current
+          if (index < 0) {
+            return { ...current, pendingApprovals: nextPending }
+          }
           const target = current.jobs[index]!
           const approvals = target.approvals.map(a =>
             a.id === approvalId ? { ...a, decision, decidedAt } : a,
           )
-          return { ...current, jobs: current.jobs.with(index, { ...target, approvals }) }
+          return {
+            ...current,
+            pendingApprovals: nextPending,
+            jobs: current.jobs.with(index, { ...target, approvals }),
+          }
         })
       })
 
@@ -959,6 +1027,7 @@ export function useServer() {
       setDetachedHistory(false)
       setState(current => current ? {
         ...current,
+        pendingApprovals: latest.pendingApprovals ?? derivePendingApprovalsFromJobs(latest.jobs),
         hasMore: latest.hasMore,
         nextBefore: latest.nextBefore,
         jobs: latest.jobs,
