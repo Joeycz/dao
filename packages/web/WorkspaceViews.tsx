@@ -494,10 +494,10 @@ export function SchedulesView({ post, listSchedules }: {
                 <button
                   type="button"
                   className="mini"
-                  onClick={async () => { await post(`/schedules/${encodeURIComponent(sc.id)}/run`, {}); await load() }}
-                  title="立即运行一次"
+                  onClick={async () => { await post(`/schedules/${encodeURIComponent(sc.id)}/run`, { bypassGate: Boolean(sc.pausedReason || sc.lastStatus === 'failed') }); await load() }}
+                  title={sc.pausedReason || sc.lastStatus === 'failed' ? '立即重试一次' : '立即运行一次'}
                 >
-                  运行
+                  {sc.pausedReason || sc.lastStatus === 'failed' ? '重试' : '运行'}
                 </button>
                 <button
                   type="button"

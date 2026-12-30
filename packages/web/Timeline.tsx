@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowDown, Check, CircleStop, Clock, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, ShieldQuestion, X,
+  ArrowDown, Check, CircleStop, Clock, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, RotateCcw, ShieldQuestion, X,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -468,13 +468,28 @@ const Turn = memo(function Turn({ job, annotation, highlighted, activities, stee
   multiActiveBrowsers?: boolean
 }) {
   const [busy, setBusy] = useState(false)
+  const [retrying, setRetrying] = useState(false)
+  const [retried, setRetried] = useState(false)
   const cancelKeyRef = useRef<string | null>(null)
+  const retryKeyRef = useRef<string | null>(null)
   const active = isJobActive(job.status)
+  const retryable = job.status === 'failed' || job.status === 'cancelled'
   const cancel = async () => {
     setBusy(true)
     cancelKeyRef.current ??= requestId()
     await post('/jobs/' + job.id + '/cancel', {}, cancelKeyRef.current)
     setBusy(false)
+  }
+  const retry = async () => {
+    if (retrying || retried) return
+    setRetrying(true)
+    retryKeyRef.current ??= requestId()
+    const res = await post('/jobs/' + job.id + '/retry', {}, retryKeyRef.current)
+    setRetrying(false)
+    if (res.status === 'ok') {
+      retryKeyRef.current = null
+      setRetried(true)
+    }
   }
 
   const statusText = job.status === 'running'
@@ -517,6 +532,11 @@ const Turn = memo(function Turn({ job, annotation, highlighted, activities, stee
         <strong>Dao</strong>
         <span className={job.status}>{statusText}</span>
         {active && <button disabled={busy} onClick={cancel}><CircleStop size={15} />停止</button>}
+        {retryable && !job.error && (
+          <button type="button" className="retry-btn" disabled={retrying || retried} onClick={() => void retry()}>
+            <RotateCcw size={14} />{retried ? '已重试' : (retrying ? '重试中…' : '重试')}
+          </button>
+        )}
       </div>
       {browserPlan.mode === 'card' && (
         <AggregatedBrowserCardView
@@ -538,7 +558,16 @@ const Turn = memo(function Turn({ job, annotation, highlighted, activities, stee
       {job.approvals.map(item =>
         <Permission key={item.id} item={item} waiting={job.status === 'waiting'} post={post} getArtifact={getArtifact} />,
       )}
-      {job.error && <p role="alert">{job.error}</p>}
+      {job.error && (
+        <div className="turn-error-row" role="alert">
+          <p>{job.error}</p>
+          {retryable && (
+            <button type="button" className="retry-btn" disabled={retrying || retried} onClick={() => void retry()}>
+              <RotateCcw size={14} />{retried ? '已重试' : (retrying ? '重试中…' : '重试')}
+            </button>
+          )}
+        </div>
+      )}
     </article>
   </>
 })

@@ -552,20 +552,42 @@ const BROWSER_INSPECT_TOOLS = new Set([
   'browser_screenshot',
 ])
 
-export function createConvergenceGuard() {
+export function createConvergenceGuard(options: { maxToolRounds?: number } = {}) {
+  const maxToolRounds = typeof options.maxToolRounds === 'number' && options.maxToolRounds > 0
+    ? Math.floor(options.maxToolRounds)
+    : undefined
+  const hardCapWarnRound = maxToolRounds && maxToolRounds >= 2
+    ? Math.max(1, Math.min(maxToolRounds - 1, Math.floor(maxToolRounds * 0.8)))
+    : undefined
   let toolRounds = 0
   let lastSig = ''
   let sameCallStreak = 0
   let callsSinceLoopNudge = 99
   let nudgedAt30 = false
+  let nudgedAtHardWarn = false
   let nudgedAt55 = false
   let nudgedAt80 = false
   let recentLowProgressCount = 0
+  let hardCapBlockedAttempts = 0
   const recentTools: string[] = []
 
   return {
     noteAssistantToolRound() {
       toolRounds += 1
+    },
+    getToolRounds() {
+      return toolRounds
+    },
+    isHardCapReached() {
+      return maxToolRounds !== undefined && toolRounds >= maxToolRounds
+    },
+    consumeHardCapBlock(): { abort: boolean; reason: string } {
+      hardCapBlockedAttempts += 1
+      const cap = maxToolRounds ?? 60
+      return {
+        abort: hardCapBlockedAttempts >= 3,
+        reason: `本轮定时任务已达到安全步数上限（${cap} 轮），请立即停止继续调用工具，直接基于已完成的工作与遇到的问题，用自然简洁的中文向用户总结汇报结果。`,
+      }
     },
     inspectToolResult(toolName: string, args: unknown, resultText: string): string | null {
       if (CONVERGENCE_SKIP_TOOLS.has(toolName)) return null
@@ -591,6 +613,11 @@ export function createConvergenceGuard() {
         }
       }
 
+      if (hardCapWarnRound !== undefined && toolRounds >= hardCapWarnRound && !nudgedAtHardWarn) {
+        nudgedAtHardWarn = true
+        callsSinceLoopNudge = 0
+        return `\n\n[系统提醒：本定时任务已执行 ${toolRounds}/${maxToolRounds} 轮，即将达到安全步数上限。请立即停止额外探索与重复试错，完成必要收尾并直接总结结果。]`
+      }
       if (sameCallStreak >= 3 && callsSinceLoopNudge >= 6) {
         callsSinceLoopNudge = 0
         return '\n\n[系统提醒：最近连续 3 次相同调用未获得新增信息。请结合已有结果更换方法或直接推进下一步，避免无效重复查询。]'
@@ -649,6 +676,7 @@ export interface PiAdapterConfig {
   extraTools?: (ctx: PiExtraToolContext) => ToolDefinition[] | Promise<ToolDefinition[]>
   compactThresholdBytes?: number
   maxSessionFileBytes?: number
+  maxScheduledToolRounds?: number
   silenceTimeoutMs?: number
   retryDelaysMs?: number[]
   orgPolicy?: OrgPolicy
@@ -827,6 +855,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
   const maxSessionFileBytes = typeof config.maxSessionFileBytes === 'number' && config.maxSessionFileBytes > 0
     ? config.maxSessionFileBytes
     : DEFAULT_MAX_SESSION_FILE_BYTES
+  const maxScheduledToolRounds = typeof config.maxScheduledToolRounds === 'number' && config.maxScheduledToolRounds > 0
+    ? Math.floor(config.maxScheduledToolRounds)
+    : 60
   let checkedLegacyUsage = false
   const logError = config.logError ?? (entry => {
     process.stderr.write(`[dao:pi] ${JSON.stringify(entry)}\n`)
@@ -1164,7 +1195,10 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         const getSecrets = () => collectSecrets([candidate.apiKey, candidate.oauthCredential?.access, candidate.oauthCredential?.refresh])
         const activeTz = input.timeZone ?? config.getTimeZone?.() ?? undefined
         const readDedup = createReadDedupCache()
-        const convergenceGuard = createConvergenceGuard()
+        const convergenceGuard = createConvergenceGuard({
+          maxToolRounds: isScheduled ? maxScheduledToolRounds : undefined,
+        })
+        let hardCapAborted = false
         let subRunUsage = emptyIncrementalUsage()
         const rawTools: ToolDefinition[] = [
           ...createWorkspaceTools({
@@ -1278,6 +1312,14 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         hooks.onActivity()
         if (!tools.includes(toolCall.name)) {
           return { block: true, reason: '工具未注册，禁止调用' }
+        }
+        if (isScheduled && convergenceGuard.isHardCapReached()) {
+          const capAction = convergenceGuard.consumeHardCapBlock()
+          if (capAction.abort) {
+            hardCapAborted = true
+            void session.abort()
+          }
+          return { block: true, reason: capAction.reason }
         }
         if (toolCall.name === 'bash') {
           const cmd = args && typeof args === 'object' && 'command' in args ? args.command : null
@@ -1525,6 +1567,9 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         const totalUsage = mergeIncrementalUsage(sessionUsage, subRunUsage)
         outAttemptUsage.value = totalUsage
         const { assistant: lastAttemptAssistant, wasOmitted: lastAttemptOmitted } = findLatestAttemptAssistant(attemptEntries)
+        if (hardCapAborted) {
+          throw new Error('定时任务步骤过多未能收敛，已自动停止，可点击重试或简化任务要求')
+        }
         if (!lastAttemptAssistant || lastAttemptOmitted || lastAttemptAssistant.stopReason !== 'stop') {
           const detail = lastAttemptAssistant?.errorMessage
             || (lastAttemptAssistant?.stopReason === 'length' ? '模型回复因长度限制被截断，未能完成' : '模型未正常结束回复')

@@ -169,6 +169,7 @@ export function createBrowserTools(options: {
     if (!options.browser.configured()) return []
     const jobTabs = new Set<string>()
     let jobDefaultTabId: string | undefined
+    let consecutiveErrorPages = 0
     const rememberTab = (tabId?: string | null) => {
       if (!tabId) return
       jobTabs.add(tabId)
@@ -287,10 +288,22 @@ export function createBrowserTools(options: {
             }
           }
         }
+        const isErrorPage = /^(chrome-error|about:neterror):/i.test(result.url || '')
+          || /\b(418|429)\b|访问过于频繁|请求过于频繁|操作过于频繁/i.test(result.title || '')
+        if (isErrorPage) {
+          consecutiveErrorPages += 1
+        } else {
+          consecutiveErrorPages = 0
+        }
+        const rateLimitNote = isErrorPage
+          ? (consecutiveErrorPages >= 2
+              ? '\n[风控熔断提示：已连续多次遇到站点加载失败或限流拦截，严禁继续重试、轮询或尝试接口绕过，请立即停止对该站点的操作并如实向用户汇报现状。]'
+              : '\n[站点访问受限提示：当前页面未能正常加载（可能触发站点限流、反爬拦截或网络异常）。如再次受限请立即停手并如实汇报，避免加重风控或浪费步骤。]')
+          : ''
         return {
           content: [{
             type: 'text',
-            text: `已打开页面：${safeTitle}\nTab ID: ${result.tabId}（${tabNote}，当前共 ${result.tabs.length} 个标签页）\nURL: ${safeUrl}${result.sensitive ? '\n[提示：当前为高敏站点，如需账号密码请使用 browser_request_secret_input，如需扫码/验证码请使用 browser_request_takeover]' : ''}${snapshotSection}`,
+            text: `已打开页面：${safeTitle}\nTab ID: ${result.tabId}（${tabNote}，当前共 ${result.tabs.length} 个标签页）\nURL: ${safeUrl}${result.sensitive ? '\n[提示：当前为高敏站点，如需账号密码请使用 browser_request_secret_input，如需扫码/验证码请使用 browser_request_takeover]' : ''}${rateLimitNote}${snapshotSection}`,
           }],
           details: undefined,
         }

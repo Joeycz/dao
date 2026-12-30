@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { mkdirSync } from 'node:fs'
 import type { ServerResponse } from 'node:http'
@@ -367,6 +368,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     ],
     compactThresholdBytes: config.compactThresholdBytes,
     maxSessionFileBytes: config.maxSessionFileBytes,
+    maxScheduledToolRounds: config.maxScheduledToolRounds,
     silenceTimeoutMs: config.silenceTimeoutMs,
     retryDelaysMs: config.retryDelaysMs,
     orgPolicy: config.orgPolicy,
@@ -542,9 +544,9 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
           try {
             const info = tid ? browser.getTabInfo(tid) : null
             if (tid && !info) continue
-            if (info && (!info.url || info.url === 'about:blank')) continue
+            if (info && (!info.url || info.url === 'about:blank' || /^(chrome|chrome-error|devtools|edge):\/\//i.test(info.url))) continue
             const shot = await browser.screenshot(tid)
-            if (!shot.url || shot.url === 'about:blank') continue
+            if (!shot.url || shot.url === 'about:blank' || /^(chrome|chrome-error|devtools|edge):\/\//i.test(shot.url)) continue
             const compressedShot = await compressImageBufferForModel(Buffer.from(shot.base64Png, 'base64'), 'image/png', {
               maxWidth: 1280,
               maxHeight: 960,
@@ -1888,6 +1890,69 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       const result = timeline.runIdempotent(`jobs:cancel:${id}`, key, { id }, () => {
         timeline.cancel(id, session.deviceName)
         return ok
+      })
+      return result.body
+    })
+
+    api.post('/jobs/:id/retry', async req => {
+      const session = reqSessions.get(req)!
+      const key = req.headers['idempotency-key'] as string
+      const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
+      const result = await timeline.runIdempotentAsync(`jobs:retry:${id}`, key, { id }, async () => {
+        const row = db.prepare(`
+          SELECT id, prompt, attachments_json, source, schedule_id, schedule_name, status,
+                 requested_provider_id, allow_failover, time_zone
+          FROM jobs
+          WHERE id = ?
+        `).get(id) as {
+          id: string
+          prompt: string
+          attachments_json: string | null
+          source: 'user' | 'schedule' | null
+          schedule_id: string | null
+          schedule_name: string | null
+          status: string
+          requested_provider_id: string | null
+          allow_failover: number
+          time_zone: string | null
+        } | undefined
+        if (!row) throw new RequestError(404, '任务不存在')
+        if (row.status === 'queued' || row.status === 'running' || row.status === 'waiting') {
+          throw new RequestError(409, '任务仍在执行中，无需重试')
+        }
+
+        if (row.source === 'schedule' && row.schedule_id) {
+          const schedExists = db.prepare('SELECT id FROM schedules WHERE id = ?').get(row.schedule_id) as { id: string } | undefined
+          if (schedExists) {
+            try {
+              const outcome = await scheduler.runSchedule(row.schedule_id, session.deviceName, { bypassGate: true })
+              recordAudit(db, session.deviceName, 'job.retried', { fromJobId: id, newJobId: outcome.jobId, source: 'schedule', scheduleId: row.schedule_id }, { jobId: outcome.jobId ?? id })
+              return { ok: true, id: outcome.jobId, retriedFromJobId: id }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : '定时任务重试失败'
+              throw new RequestError(409, msg)
+            }
+          }
+        }
+
+        let attachments: JobAttachment[] | undefined
+        if (row.attachments_json) {
+          try {
+            const parsed = JSON.parse(row.attachments_json)
+            if (Array.isArray(parsed) && parsed.length > 0) attachments = parsed as JobAttachment[]
+          } catch { /* ignore malformed historical attachment metadata */ }
+        }
+
+        const retriedJob = timeline.enqueue(randomUUID(), row.prompt, row.requested_provider_id ?? undefined, {
+          allowFailover: row.allow_failover !== 0,
+          attachments,
+          timeZone: row.time_zone ?? undefined,
+          source: row.source === 'schedule' ? 'schedule' : 'user',
+          scheduleId: row.schedule_id ?? null,
+          scheduleName: row.schedule_name ?? null,
+        })
+        recordAudit(db, session.deviceName, 'job.retried', { fromJobId: id, newJobId: retriedJob.id, source: row.source ?? 'user' }, { jobId: retriedJob.id })
+        return { ok: true, id: retriedJob.id, retriedFromJobId: id }
       })
       return result.body
     })

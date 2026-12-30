@@ -32,6 +32,9 @@ export function classifyError(err: unknown): {
   if (/timeout|timed out/i.test(msg)) {
     return { category: 'timeout', retryable: true, failoverEligible: true, userMessage: 'AI 服务响应超时，请稍后再试' }
   }
+  if (/定时任务步骤过多未能收敛/.test(msg)) {
+    return { category: 'unknown', retryable: false, failoverEligible: false, userMessage: msg }
+  }
   return { category: 'unknown', retryable: false, failoverEligible: false, userMessage: '处理这次请求时遇到异常，请检查 AI 服务设置或稍后再试' }
 }
 

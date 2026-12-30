@@ -144,6 +144,7 @@ export function configuration(env: NodeJS.ProcessEnv, argv: string[] = []) {
     // Physical safety cap for append-only main.jsonl: trims pre-compaction dead entries and older
     // base64 image payloads once exceeded, preserving active context & Prompt Cache continuity.
     maxSessionFileBytes: positiveInt(env.DAO_MAX_SESSION_FILE_BYTES, 8 * 1024 * 1024, 'DAO_MAX_SESSION_FILE_BYTES'),
+    maxScheduledToolRounds: positiveInt(env.DAO_MAX_SCHEDULED_TOOL_ROUNDS, 60, 'DAO_MAX_SCHEDULED_TOOL_ROUNDS'),
     maxUploadBytes: positiveInt(env.DAO_MAX_UPLOAD_BYTES, 25 * 1024 * 1024, 'DAO_MAX_UPLOAD_BYTES'),
     storageRetention: {
       mediaRetentionDays: positiveInt(env.DAO_MEDIA_RETENTION_DAYS, 14, 'DAO_MEDIA_RETENTION_DAYS'),

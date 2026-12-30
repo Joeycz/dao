@@ -1130,6 +1130,45 @@ time { display: block; font-size: 11.5px; color: var(--muted); text-align: cente
 .running { color: var(--accent) }
 .running::after { content: '…' }
 .waiting, .failed, [role="alert"] { color: var(--warning) }
+.turn-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--warning) 7%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--warning) 24%, var(--line));
+}
+.turn-error-row p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--warning);
+}
+.retry-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--line));
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.retry-btn:enabled:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.retry-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
 .reply > * { margin: .7em 0 }
 .reply ul, .reply ol { padding-left: 1.5em }
 .reply a { color: var(--accent) }
