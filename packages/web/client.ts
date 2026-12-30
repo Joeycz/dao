@@ -7,6 +7,8 @@ import type {
   BlindInputRequest,
   BrowserTakeoverRequest,
   CompactionRecord,
+  ConnectorEntry,
+  ConnectorTriggerEntry,
   DailyTimelineIndex,
   DeployProfile,
   DiscoveredModel,
@@ -694,23 +696,35 @@ export function useServer() {
     secrets: SecretEntry[]
     grants: LiveGrant[]
     servers: McpServerEntry[]
+    connectors: ConnectorEntry[]
+    triggers: ConnectorTriggerEntry[]
     browserStatus: { configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } | null
     computerDevices: Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>
   }> => {
     try {
-      const [sRes, mRes, bRes, cRes] = await Promise.all([
+      const [sRes, mRes, connRes, bRes, cRes] = await Promise.all([
         fetch('/api/secrets', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
         fetch('/api/mcp', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
+        fetch('/api/connectors', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
         fetch('/api/browser/status', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
         fetch('/api/devices/computer', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
       ])
       const sData = sRes.ok ? await sRes.json() as { secrets: SecretEntry[]; grants: LiveGrant[] } : { secrets: [], grants: [] }
       const mData = mRes.ok ? await mRes.json() as { servers: McpServerEntry[] } : { servers: [] }
+      const connData = connRes.ok ? await connRes.json() as { connectors: ConnectorEntry[]; triggers: ConnectorTriggerEntry[] } : { connectors: [], triggers: [] }
       const bData = bRes.ok ? await bRes.json() as { configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } : null
       const cData = cRes.ok ? await cRes.json() as { devices: Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }> } : { devices: [] }
-      return { secrets: sData.secrets, grants: sData.grants, servers: mData.servers, browserStatus: bData, computerDevices: cData.devices }
+      return {
+        secrets: sData.secrets,
+        grants: sData.grants,
+        servers: mData.servers,
+        connectors: connData.connectors,
+        triggers: connData.triggers,
+        browserStatus: bData,
+        computerDevices: cData.devices,
+      }
     } catch {
-      return { secrets: [], grants: [], servers: [], browserStatus: null, computerDevices: [] }
+      return { secrets: [], grants: [], servers: [], connectors: [], triggers: [], browserStatus: null, computerDevices: [] }
     }
   }, [])
 

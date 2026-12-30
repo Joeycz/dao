@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 13
+export const SCHEMA_VERSION = 14
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -527,6 +527,50 @@ function migrateToV13(db: DatabaseSync) {
   db.exec('CREATE INDEX IF NOT EXISTS idx_memory_entries_locality ON memory_entries(deleted_at, locality, category, updated_at);')
 }
 
+function migrateToV14(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS connectors (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      name TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      read_level TEXT NOT NULL CHECK (read_level IN ('auto', 'ask', 'never')) DEFAULT 'auto',
+      write_level TEXT NOT NULL CHECK (write_level IN ('auto', 'ask', 'never')) DEFAULT 'ask',
+      config_json TEXT NOT NULL DEFAULT '{}',
+      secret_enc TEXT NOT NULL DEFAULT '',
+      key_hint TEXT NOT NULL DEFAULT '',
+      account_login TEXT,
+      account_name TEXT,
+      scopes_json TEXT NOT NULL DEFAULT '[]',
+      last_checked_at INTEGER,
+      last_status TEXT,
+      last_error TEXT,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS connector_triggers (
+      id TEXT PRIMARY KEY,
+      connector_id TEXT NOT NULL REFERENCES connectors(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      event_kind TEXT NOT NULL,
+      repo TEXT NOT NULL,
+      filter_json TEXT NOT NULL DEFAULT '{}',
+      prompt TEXT NOT NULL,
+      poll_interval_sec INTEGER NOT NULL DEFAULT 300,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      etag TEXT,
+      cursor_json TEXT NOT NULL DEFAULT '{}',
+      last_polled_at INTEGER,
+      last_triggered_at INTEGER,
+      last_error TEXT,
+      consecutive_errors INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_connector_triggers_conn ON connector_triggers(connector_id, enabled);
+  `)
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -558,6 +602,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 11) migrateToV11(db)
       if (currentVersion < 12) migrateToV12(db)
       if (currentVersion < 13) migrateToV13(db)
+      if (currentVersion < 14) migrateToV14(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

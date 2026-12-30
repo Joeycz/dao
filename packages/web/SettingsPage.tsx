@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Check, Copy, Cpu, Globe, Laptop, Layers, LogOut, Monitor, Plug, Plus, Settings2, ShieldCheck, Star, Trash2, UserCheck,
 } from 'lucide-react'
-import type { LiveGrant, McpServerEntry, ProviderApi, ProviderEntry, ProviderLocality, ProviderRole, ProviderStatus, SecretEntry, SessionInfo } from '../shared/protocol.ts'
+import type { ConnectorEntry, ConnectorTriggerEntry, LiveGrant, McpServerEntry, ProviderApi, ProviderEntry, ProviderLocality, ProviderRole, ProviderStatus, SecretEntry, SessionInfo } from '../shared/protocol.ts'
 import type { ClientState, DiscoverModels, GetOAuthFlow, ListOAuthProviders, Post } from './client.ts'
 import { ModelPicker, OAuthLoginPanel } from './ProviderTools.tsx'
 import { ConnectorsView } from './WorkspaceViews.tsx'
@@ -54,6 +54,8 @@ export function SettingsPage({
     secrets: SecretEntry[]
     grants: LiveGrant[]
     servers: McpServerEntry[]
+    connectors?: ConnectorEntry[]
+    triggers?: ConnectorTriggerEntry[]
     browserStatus: { configured: boolean; connected: boolean; currentUrl: string | null; sensitiveOriginsCount: number } | null
     computerDevices: Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>
   }>

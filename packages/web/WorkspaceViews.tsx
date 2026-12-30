@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import {
-  Archive, Brain, Clock, Pause, Play, Plug, Plus, RefreshCw, ShieldAlert, Trash2,
+  Archive, Brain, Clock, GitBranch, Pause, Play, Plug, Plus, RefreshCw, ShieldAlert, Trash2, Zap,
 } from 'lucide-react'
 import type {
-  AccessLevel, CompactionRecord, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ScheduleEntry, ScheduleKind, ScheduleMisfirePolicy, SecretEntry,
+  AccessLevel, CompactionRecord, ConnectorEntry, ConnectorTriggerEntry, GitHubTriggerEventKind, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ScheduleEntry, ScheduleKind, ScheduleMisfirePolicy, SecretEntry,
 } from '../shared/protocol.ts'
 import type { Post } from './client.ts'
 
@@ -25,6 +25,13 @@ const GRANT_KIND_LABELS: Record<LiveGrant['kind'], string> = {
   secret: '密码本',
   mcp: '外部扩展',
   computer: '电脑操作',
+}
+
+const GITHUB_TRIGGER_LABELS: Record<GitHubTriggerEventKind, string> = {
+  issue_labeled: 'Issue 打标签',
+  issue_opened: '新 Issue',
+  pr_opened: '新 Pull Request',
+  workflow_failed: 'CI 运行失败',
 }
 
 const WEEKDAY_NAMES: Record<string, string> = {
@@ -184,12 +191,37 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
     secrets: SecretEntry[]
     grants: LiveGrant[]
     servers: McpServerEntry[]
+    connectors?: ConnectorEntry[]
+    triggers?: ConnectorTriggerEntry[]
   }>
   embedded?: boolean
 }) {
   const [secretsList, setSecretsList] = useState<SecretEntry[]>([])
   const [grants, setGrants] = useState<LiveGrant[]>([])
   const [servers, setServers] = useState<McpServerEntry[]>([])
+  const [connectorsList, setConnectorsList] = useState<ConnectorEntry[]>([])
+  const [triggersList, setTriggersList] = useState<ConnectorTriggerEntry[]>([])
+
+  // GitHub connector form state
+  const [ghToken, setGhToken] = useState('')
+  const [ghReadLevel, setGhReadLevel] = useState<AccessLevel>('auto')
+  const [ghWriteLevel, setGhWriteLevel] = useState<AccessLevel>('ask')
+  const [ghAllowedRepos, setGhAllowedRepos] = useState('')
+  const [ghBusy, setGhBusy] = useState(false)
+  const [ghNotice, setGhNotice] = useState('')
+
+  // GitHub event trigger form state
+  const [trName, setTrName] = useState('')
+  const [trRepo, setTrRepo] = useState('')
+  const [trKind, setTrKind] = useState<GitHubTriggerEventKind>('issue_labeled')
+  const [trLabel, setTrLabel] = useState('dao-fix')
+  const [trBranch, setTrBranch] = useState('')
+  const [trWorkflow, setTrWorkflow] = useState('')
+  const [trIntervalSec, setTrIntervalSec] = useState(300)
+  const [trPrompt, setTrPrompt] = useState('')
+  const [trBusy, setTrBusy] = useState(false)
+  const [trNotices, setTrNotices] = useState<Record<string, string>>({})
+
   const [sName, setSName] = useState('')
   const [sLevel, setSLevel] = useState<AccessLevel>('ask')
   const [sValue, setSValue] = useState('')
@@ -200,14 +232,104 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
   const [mcpArgs, setMcpArgs] = useState('')
   const [mcpLevel, setMcpLevel] = useState<AccessLevel>('ask')
 
+  const ghConnector = connectorsList.find(c => c.kind === 'github') ?? null
+
   async function load() {
     const data = await listVaultAndMcp()
     setSecretsList(data.secrets)
     setGrants(data.grants)
     setServers(data.servers)
+    const nextConns = data.connectors ?? []
+    setConnectorsList(nextConns)
+    setTriggersList(data.triggers ?? [])
+    const gh = nextConns.find(c => c.kind === 'github')
+    if (gh) {
+      setGhReadLevel(gh.readLevel)
+      setGhWriteLevel(gh.writeLevel)
+      setGhAllowedRepos((gh.config.allowedRepos ?? []).join(', '))
+    }
   }
 
   useEffect(() => { void load() }, [])
+
+  async function handleSaveGitHub(e: React.FormEvent) {
+    e.preventDefault()
+    if (!ghConnector && !ghToken.trim()) return
+    setGhBusy(true)
+    setGhNotice('')
+    const allowedRepos = ghAllowedRepos.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean)
+    const res = await post<{ ok: boolean; connector?: ConnectorEntry }>('/connectors', {
+      id: ghConnector?.id || 'github',
+      kind: 'github',
+      name: 'GitHub',
+      readLevel: ghReadLevel,
+      writeLevel: ghWriteLevel,
+      ...(ghToken.trim() ? { token: ghToken.trim() } : {}),
+      config: { allowedRepos },
+      verify: true,
+    })
+    setGhBusy(false)
+    if (res.status === 'ok') {
+      setGhToken('')
+      const c = res.data.connector
+      setGhNotice(c?.lastStatus === 'ok'
+        ? `已连接 GitHub 账号 @${c.accountLogin || 'ok'}`
+        : `已保存，但验证失败：${c?.lastError || '请检查 Token 权限'}`)
+      await load()
+    } else if (res.status === 'failed') {
+      setGhNotice('保存失败，请检查令牌格式或仓库名称')
+    }
+  }
+
+  async function handleTestGitHub() {
+    if (!ghConnector || ghBusy) return
+    setGhBusy(true)
+    setGhNotice('')
+    const res = await post<{ ok: boolean; connector?: ConnectorEntry; error?: string | null }>(`/connectors/${encodeURIComponent(ghConnector.id)}/test`)
+    setGhBusy(false)
+    if (res.status === 'ok') {
+      setGhNotice(res.data.ok
+        ? `连接正常（@${res.data.connector?.accountLogin || 'ok'}）`
+        : `验证失败：${res.data.error || 'Token 无效'}`)
+      await load()
+    }
+  }
+
+  async function handleAddTrigger(e: React.FormEvent) {
+    e.preventDefault()
+    if (!ghConnector || !trName.trim() || !trRepo.trim() || !trPrompt.trim()) return
+    setTrBusy(true)
+    const filter: Record<string, string> = {}
+    if ((trKind === 'issue_labeled' || trKind === 'issue_opened') && trLabel.trim()) filter.label = trLabel.trim()
+    if ((trKind === 'pr_opened' || trKind === 'workflow_failed') && trBranch.trim()) filter.branch = trBranch.trim()
+    if (trKind === 'workflow_failed' && trWorkflow.trim()) filter.workflowName = trWorkflow.trim()
+    const res = await post('/triggers', {
+      connectorId: ghConnector.id,
+      name: trName.trim(),
+      eventKind: trKind,
+      repo: trRepo.trim(),
+      filter,
+      pollIntervalSec: trIntervalSec,
+      prompt: trPrompt.trim(),
+    })
+    setTrBusy(false)
+    if (res.status === 'ok') {
+      setTrName('')
+      setTrPrompt('')
+      await load()
+    }
+  }
+
+  async function handlePollTrigger(id: string) {
+    setTrNotices(prev => ({ ...prev, [id]: '检测中…' }))
+    const res = await post<{ ok: boolean; outcome?: { message: string } }>(`/triggers/${encodeURIComponent(id)}/poll`)
+    if (res.status === 'ok') {
+      setTrNotices(prev => ({ ...prev, [id]: res.data.outcome?.message || '检测完成' }))
+      await load()
+    } else if (res.status === 'failed') {
+      setTrNotices(prev => ({ ...prev, [id]: '检测失败' }))
+    }
+  }
 
   async function handleAddSecret(e: React.FormEvent) {
     e.preventDefault()
@@ -237,6 +359,208 @@ export function ConnectorsView({ post, listVaultAndMcp, embedded }: {
   }
 
   const content = <>
+    <section className="card" style={{ marginBottom: embedded ? 0 : 14 }}>
+      <div className="card-head">
+        <div>
+          <h3><GitBranch size={15} style={{ verticalAlign: -2, marginRight: 6 }} />GitHub 连接器</h3>
+          <p className="tab-hint">
+            {ghConnector
+              ? `${ghConnector.enabled ? (ghConnector.lastStatus === 'ok' ? `已连接 @${ghConnector.accountLogin || 'GitHub'}` : '连接异常') : '已停用'} · ${ghConnector.keyHint}${ghConnector.config.allowedRepos?.length ? ` · 仅限 ${ghConnector.config.allowedRepos.length} 个仓库` : ' · 不限仓库'}`
+              : '接入 GitHub Fine-grained PAT 后，Dao 可直接读写 Issue / PR / CI，并安全拉取代码、跑测试、推分支提 PR（凭据绝不进入沙箱或 .git/config）。'}
+          </p>
+          {ghConnector?.lastError && (
+            <p className="tab-hint" style={{ color: 'var(--danger, #b54708)', marginTop: 4 }}>{ghConnector.lastError}</p>
+          )}
+        </div>
+        {ghConnector && (
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            <button type="button" className="mini" disabled={ghBusy} onClick={() => void handleTestGitHub()}>
+              <RefreshCw size={12} />测试
+            </button>
+            <button
+              type="button"
+              className="mini"
+              disabled={ghBusy}
+              onClick={async () => { await post(`/connectors/${encodeURIComponent(ghConnector.id)}/toggle`, { enabled: !ghConnector.enabled }); await load() }}
+            >
+              {ghConnector.enabled ? '停用' : '启用'}
+            </button>
+            <button
+              type="button"
+              className="mini danger"
+              disabled={ghBusy}
+              onClick={async () => { await post(`/connectors/${encodeURIComponent(ghConnector.id)}/delete`); setGhNotice(''); await load() }}
+              title="移除 GitHub 连接器"
+            >
+              <Trash2 size={12} />
+            </button>
+          </div>
+        )}
+      </div>
+
+      <form className="inline-form" style={{ marginTop: 10 }} onSubmit={e => void handleSaveGitHub(e)}>
+        <input
+          type="password"
+          required={!ghConnector}
+          placeholder={ghConnector ? '更新 Fine-grained PAT（留空保持原令牌不变）' : '粘贴 GitHub Fine-grained PAT（github_pat_... 或 ghp_...）'}
+          value={ghToken}
+          onChange={e => setGhToken(e.target.value)}
+        />
+        <div className="inline-grid">
+          <label className="connector-field">
+            <span>只读权限（查询 / 克隆）</span>
+            <select value={ghReadLevel} onChange={e => setGhReadLevel(e.target.value as AccessLevel)}>
+              <option value="auto">允许自动（推荐）</option>
+              <option value="ask">每次问我</option>
+              <option value="never">禁止</option>
+            </select>
+          </label>
+          <label className="connector-field">
+            <span>写入权限（PR / 评论 / 推送）</span>
+            <select value={ghWriteLevel} onChange={e => setGhWriteLevel(e.target.value as AccessLevel)}>
+              <option value="ask">每次确认（推荐）</option>
+              <option value="auto">允许自动（合并/主干仍需确认）</option>
+              <option value="never">禁止写入</option>
+            </select>
+          </label>
+        </div>
+        <input
+          placeholder="允许操作的仓库白名单（可选，逗号分隔，如 Joeycz/dao, Joeycz/zhi；留空按 Token 权限）"
+          value={ghAllowedRepos}
+          onChange={e => setGhAllowedRepos(e.target.value)}
+        />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <button type="submit" className="primary" disabled={ghBusy}>
+            {ghBusy ? '验证中…' : (ghConnector ? '保存并验证' : '连接 GitHub')}
+          </button>
+          {ghNotice && <small className="tab-hint" role="status">{ghNotice}</small>}
+        </div>
+      </form>
+    </section>
+
+    {ghConnector && (
+      <section className="card" style={{ marginBottom: embedded ? 0 : 14 }}>
+        <div className="card-head">
+          <div>
+            <h3><Zap size={15} style={{ verticalAlign: -2, marginRight: 6 }} />GitHub 事件触发器 ({triggersList.length})</h3>
+            <p className="tab-hint">后台按 ETag 条件轮询（无变化 0 Token、不耗 GitHub 额度），捕获新事件时自动在后台唤醒 Dao 执行。</p>
+          </div>
+          <button type="button" className="mini" onClick={() => void load()} title="刷新"><RefreshCw size={12} />刷新</button>
+        </div>
+        <ul className="device-list" style={{ maxHeight: 280, marginTop: 8 }}>
+          {triggersList.length === 0 && <li><small>暂无事件触发器，可在下方添加（例如监控 `dao-fix` 标签或 CI 失败）。</small></li>}
+          {triggersList.map(tr => {
+            const filterParts = [
+              tr.filter.label ? `标签: ${tr.filter.label}` : '',
+              tr.filter.branch ? `分支: ${tr.filter.branch}` : '',
+              tr.filter.workflowName ? `工作流: ${tr.filter.workflowName}` : '',
+            ].filter(Boolean).join(' · ')
+            return <li key={tr.id} style={{ alignItems: 'flex-start' }}>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <strong>
+                  {tr.name} · <span style={{ fontWeight: 500 }}>{tr.repo}</span>
+                </strong>
+                <small style={{ display: 'block', marginTop: 2 }}>
+                  {GITHUB_TRIGGER_LABELS[tr.eventKind] ?? tr.eventKind}
+                  {filterParts ? `（${filterParts}）` : ''}
+                  {' · '}每 {Math.max(1, Math.round(tr.pollIntervalSec / 60))} 分钟检测
+                  {' · '}{tr.enabled ? '监听中' : '已暂停'}
+                  {tr.lastPolledAt ? ` · 上次检测 ${formatShortLocal(tr.lastPolledAt)}` : ' · 待建立基线'}
+                  {tr.lastTriggeredAt ? ` · 上次触发 ${formatShortLocal(tr.lastTriggeredAt)}` : ''}
+                </small>
+                {tr.lastError && (
+                  <small style={{ display: 'block', marginTop: 2, color: 'var(--danger, #b54708)' }}>{tr.lastError}</small>
+                )}
+                {trNotices[tr.id] && (
+                  <small style={{ display: 'block', marginTop: 2, color: 'var(--accent)' }}>{trNotices[tr.id]}</small>
+                )}
+                <small style={{ display: 'block', marginTop: 2, opacity: 0.8 }}>
+                  {tr.prompt.slice(0, 120)}{tr.prompt.length > 120 ? '…' : ''}
+                </small>
+              </div>
+              <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="mini"
+                  onClick={async () => { await post(`/triggers/${encodeURIComponent(tr.id)}/toggle`, { enabled: !tr.enabled }); await load() }}
+                  title={tr.enabled ? '暂停监听' : '恢复监听'}
+                >
+                  {tr.enabled ? <Pause size={12} /> : <Play size={12} />}
+                </button>
+                <button
+                  type="button"
+                  className="mini"
+                  onClick={() => void handlePollTrigger(tr.id)}
+                  title="立即检测一次"
+                >
+                  检测
+                </button>
+                <button
+                  type="button"
+                  className="mini danger"
+                  onClick={async () => { await post(`/triggers/${encodeURIComponent(tr.id)}/delete`); await load() }}
+                  title="删除"
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            </li>
+          })}
+        </ul>
+        <form className="inline-form" style={{ marginTop: 10 }} onSubmit={e => void handleAddTrigger(e)}>
+          <div className="inline-grid">
+            <input required placeholder="触发器名称（如 自动排查 dao-fix）" value={trName} onChange={e => setTrName(e.target.value)} />
+            <input
+              required
+              placeholder={ghConnector.accountLogin ? `目标仓库（如 ${ghConnector.accountLogin}/dao）` : '目标仓库（owner/repo）'}
+              value={trRepo}
+              onChange={e => setTrRepo(e.target.value)}
+            />
+          </div>
+          <div className="inline-grid">
+            <select value={trKind} onChange={e => setTrKind(e.target.value as GitHubTriggerEventKind)}>
+              <option value="issue_labeled">Issue 打上指定标签</option>
+              <option value="issue_opened">新建 Issue</option>
+              <option value="pr_opened">新建 Pull Request</option>
+              <option value="workflow_failed">GitHub Actions CI 失败</option>
+            </select>
+            <select value={trIntervalSec} onChange={e => setTrIntervalSec(Number(e.target.value))}>
+              <option value={120}>每 2 分钟检测</option>
+              <option value={300}>每 5 分钟检测（推荐）</option>
+              <option value={900}>每 15 分钟检测</option>
+              <option value={1800}>每 30 分钟检测</option>
+            </select>
+          </div>
+          {(trKind === 'issue_labeled' || trKind === 'issue_opened') && (
+            <input
+              required={trKind === 'issue_labeled'}
+              placeholder={trKind === 'issue_labeled' ? '必填标签名（如 dao-fix）' : '可选标签过滤（留空监听全部新 Issue）'}
+              value={trLabel}
+              onChange={e => setTrLabel(e.target.value)}
+            />
+          )}
+          {(trKind === 'pr_opened' || trKind === 'workflow_failed') && (
+            <div className="inline-grid">
+              <input placeholder="分支过滤（可选，如 main）" value={trBranch} onChange={e => setTrBranch(e.target.value)} />
+              {trKind === 'workflow_failed'
+                ? <input placeholder="Workflow 名称包含（可选，如 CI）" value={trWorkflow} onChange={e => setTrWorkflow(e.target.value)} />
+                : <span style={{ fontSize: 12, color: 'var(--muted)', alignSelf: 'center' }}>留空监听所有目标分支</span>}
+            </div>
+          )}
+          <textarea
+            rows={2}
+            required
+            placeholder="事件触发后让 Dao 做什么（例如：阅读 Issue 详情，克隆仓库开新分支修复并跑通测试，推分支提 PR 并汇报链接）"
+            value={trPrompt}
+            onChange={e => setTrPrompt(e.target.value)}
+          />
+          <button type="submit" className="secondary full-btn" disabled={trBusy}>
+            <Plus size={14} />{trBusy ? '保存中…' : '添加事件触发器'}
+          </button>
+        </form>
+      </section>
+    )}
+
     <section className="card" style={{ marginBottom: embedded ? 0 : 14 }}>
       <div className="card-head">
         <h3><ShieldAlert size={15} style={{ verticalAlign: -2, marginRight: 6 }} />当前临时授权 ({grants.length})</h3>

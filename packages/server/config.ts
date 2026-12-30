@@ -6,7 +6,7 @@ import type { ActionKind, DeployProfile, ExecutionMode } from '../shared/protoco
 const orgPolicySchema = z.object({
   maxFileBytes: z.number().int().positive().max(2 * 1024 * 1024).optional(),
   blockedPathPrefixes: z.array(z.string().min(1)).optional(),
-  denyActionKinds: z.array(z.enum(['file.write', 'file.edit', 'shell.exec', 'http.request', 'mcp.call', 'browser.action', 'computer.action'])).optional(),
+  denyActionKinds: z.array(z.enum(['file.write', 'file.edit', 'shell.exec', 'http.request', 'mcp.call', 'connector.action', 'browser.action', 'computer.action'])).optional(),
   requireWriteApproval: z.boolean().optional(),
 }).strict()
 

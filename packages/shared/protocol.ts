@@ -4,6 +4,7 @@ export type ActionKind =
   | 'shell.exec'
   | 'http.request'
   | 'mcp.call'
+  | 'connector.action'
   | 'browser.action'
   | 'computer.action'
 
@@ -120,6 +121,61 @@ export type McpServerEntry = {
   connected: boolean
   tools: McpToolSummary[]
   lastError: string | null
+  updatedAt: number
+}
+
+export type ConnectorKind = 'github'
+
+export type GitHubConnectorConfig = {
+  apiBaseUrl?: string
+  gitBaseUrl?: string
+  allowedRepos?: string[]
+  defaultOwner?: string
+}
+
+export type ConnectorEntry = {
+  id: string
+  kind: ConnectorKind
+  name: string
+  enabled: boolean
+  readLevel: AccessLevel
+  writeLevel: AccessLevel
+  hasSecret: boolean
+  keyHint: string
+  accountLogin: string | null
+  accountName: string | null
+  scopes: string[]
+  config: GitHubConnectorConfig
+  lastCheckedAt: number | null
+  lastStatus: 'ok' | 'error' | null
+  lastError: string | null
+  updatedAt: number
+}
+
+export type GitHubTriggerEventKind = 'issue_opened' | 'issue_labeled' | 'pr_opened' | 'workflow_failed'
+
+export type ConnectorTriggerFilter = {
+  label?: string
+  branch?: string
+  workflowName?: string
+  author?: string
+  titleContains?: string
+}
+
+export type ConnectorTriggerEntry = {
+  id: string
+  connectorId: string
+  name: string
+  eventKind: GitHubTriggerEventKind
+  repo: string
+  filter: ConnectorTriggerFilter
+  prompt: string
+  pollIntervalSec: number
+  enabled: boolean
+  lastPolledAt: number | null
+  lastTriggeredAt: number | null
+  lastError: string | null
+  consecutiveErrors: number
   updatedAt: number
 }
 

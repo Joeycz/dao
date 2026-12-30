@@ -11,8 +11,12 @@ RUN npm run build && npm prune --omit=dev --no-audit --no-fund --ignore-scripts
 FROM ${NODE_IMAGE}
 WORKDIR /app
 ENV NODE_ENV=production DAO_HOME=/data DAO_CONTAINER=1
-# Fixed shared group (GID 1001) lets gateway reach 0660 Unix socket without CAP_DAC_OVERRIDE.
-RUN groupadd -g 1001 dao-sock \
+# Install minimal git for authenticated control-plane repository sync (credentials never enter sandbox),
+# and fixed shared group (GID 1001) lets gateway reach 0660 Unix socket without CAP_DAC_OVERRIDE.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd -g 1001 dao-sock \
  && usermod -aG dao-sock node \
  && mkdir -p /data/run /data/workspace /run/sandbox /etc/dao \
  && chown node:node /data /data/workspace \

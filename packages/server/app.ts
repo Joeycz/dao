@@ -21,6 +21,9 @@ import { compressImageBufferForModel } from './executors/workspace-tools.ts'
 import { createCdpBrowserManager } from './browser/cdp.ts'
 import { createBrowserInteractions } from './browser/interactions.ts'
 import { createBrowserTools } from './browser/tools.ts'
+import { createGitHubToolsFactory, verifyGitHubConnector } from './connectors/github.ts'
+import { createConnectorStore } from './connectors/store.ts'
+import { createConnectorTriggerEngine } from './connectors/triggers.ts'
 import { createComputerTools } from './computer-tools.ts'
 import { createDeviceChannel } from './device-channel.ts'
 import { createLlmProxy } from './llm-proxy.ts'
@@ -107,6 +110,10 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/grants\/revoke-all$/,
   /^\/api\/mcp$/,
   /^\/api\/mcp\/[^/]+\/(delete|reconnect)$/,
+  /^\/api\/connectors$/,
+  /^\/api\/connectors\/[^/]+\/(test|toggle|delete)$/,
+  /^\/api\/triggers$/,
+  /^\/api\/triggers\/[^/]+\/(toggle|poll|delete)$/,
   /^\/api\/schedules$/,
   /^\/api\/schedules\/[^/]+\/(delete|run|toggle)$/,
   /^\/api\/settings\/time-zone$/,
@@ -280,6 +287,14 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   let broadcastGrants: ((count: number) => void) | undefined
   let emitStreamEvent: ((ev: import('../shared/protocol.ts').StreamEventPayload) => void) | undefined
   const secrets = createSecretsVault(db, auth.sessionSecret, count => broadcastGrants?.(count))
+  const connectors = createConnectorStore(db, auth.sessionSecret, {
+    allowPrivateHttp: options.allowPrivateWebFetch,
+  })
+  const githubToolsFactory = createGitHubToolsFactory({
+    db,
+    store: connectors,
+    allowPrivateHttp: options.allowPrivateWebFetch,
+  })
   const mcpHost = createMcpHost(db, secrets, {
     allowStdio: config.allowControlPlaneStdioMcp,
     allowPrivateHttp: options.allowPrivateWebFetch,
@@ -297,6 +312,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
   const allSecrets = () => [
     ...provider.allSecrets(),
     ...secrets.allSecretValues(),
+    ...connectors.allSecretValues(),
     ...browser.getEphemeralSecrets(),
   ]
 
@@ -362,6 +378,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     extraTools: ctx => [
       ...(config.orgPolicy.denyActionKinds.includes('http.request') ? [] : webToolsFactory(ctx)),
       ...(config.orgPolicy.denyActionKinds.includes('mcp.call') ? [] : mcpHost.buildAgentTools(ctx)),
+      ...(config.orgPolicy.denyActionKinds.includes('connector.action') ? [] : githubToolsFactory(ctx)),
       ...(config.orgPolicy.denyActionKinds.includes('browser.action') ? [] : browserToolsFactory(ctx)),
       ...(config.orgPolicy.denyActionKinds.includes('computer.action') ? [] : computerToolsFactory(ctx)),
       ...scheduleToolsFactory(ctx),
@@ -593,6 +610,14 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     isSandboxHealthy: () => (config.sandboxSocket ? sandboxHealthy : false),
   })
   schedulerRef = scheduler
+
+  const triggerEngine = createConnectorTriggerEngine({
+    db,
+    store: connectors,
+    timeline,
+    notify,
+    allowPrivateHttp: options.allowPrivateWebFetch,
+  })
 
   const uploads = createUploadStore(db, dataDir, { maxUploadBytes: config.maxUploadBytes })
   const oauth = createOAuthManager({
@@ -1225,6 +1250,130 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
       const removed = await mcpHost.remove(id, session.deviceName)
       if (!removed) throw new RequestError(404, 'MCP 连接器不存在')
+      return ok
+    })
+
+    // --- Native Connectors & 0-Token Event Triggers ---
+    api.get('/connectors', async () => ({
+      connectors: connectors.list(),
+      triggers: connectors.listTriggers(),
+    }))
+
+    api.post('/connectors', async req => {
+      const session = reqSessions.get(req)!
+      const body = z.object({
+        id: z.string().trim().min(1).max(64).optional(),
+        kind: z.enum(['github']),
+        name: z.string().trim().min(1).max(64).optional(),
+        enabled: z.boolean().optional(),
+        readLevel: z.enum(['auto', 'ask', 'never']).optional(),
+        writeLevel: z.enum(['auto', 'ask', 'never']).optional(),
+        token: z.string().max(512).optional(),
+        verify: z.boolean().optional(),
+        config: z.object({
+          apiBaseUrl: z.string().max(256).optional(),
+          gitBaseUrl: z.string().max(256).optional(),
+          allowedRepos: z.array(z.string().max(200)).max(100).optional(),
+          defaultOwner: z.string().max(100).optional(),
+        }).optional(),
+      }).parse(req.body)
+      try {
+        let entry = await connectors.upsert({
+          id: body.id,
+          kind: body.kind,
+          name: body.name,
+          enabled: body.enabled,
+          readLevel: body.readLevel,
+          writeLevel: body.writeLevel,
+          token: body.token,
+          config: body.config,
+        }, session.deviceName)
+        if (body.verify !== false && (body.token?.trim() || entry.lastStatus !== 'ok')) {
+          entry = await verifyGitHubConnector(connectors, entry.id, { allowPrivateHttp: options.allowPrivateWebFetch })
+        }
+        return { ok: true, connector: entry }
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : '连接器保存失败')
+      }
+    })
+
+    api.post('/connectors/:id/test', async req => {
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      const existing = connectors.get(id)
+      if (!existing) throw new RequestError(404, '连接器不存在')
+      const entry = await verifyGitHubConnector(connectors, id, { allowPrivateHttp: options.allowPrivateWebFetch })
+      return { ok: entry.lastStatus === 'ok', connector: entry, error: entry.lastError }
+    })
+
+    api.post('/connectors/:id/toggle', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      const body = z.object({ enabled: z.boolean() }).parse(req.body)
+      const entry = connectors.setEnabled(id, body.enabled, session.deviceName)
+      if (!entry) throw new RequestError(404, '连接器不存在')
+      return { ok: true, connector: entry }
+    })
+
+    api.post('/connectors/:id/delete', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      if (!connectors.remove(id, session.deviceName)) throw new RequestError(404, '连接器不存在')
+      return ok
+    })
+
+    api.get('/triggers', async () => ({ triggers: connectors.listTriggers() }))
+
+    api.post('/triggers', async req => {
+      const session = reqSessions.get(req)!
+      const body = z.object({
+        id: z.string().trim().min(1).max(64).optional(),
+        connectorId: z.string().trim().min(1).max(64).default('github'),
+        name: z.string().trim().min(1).max(80),
+        eventKind: z.enum(['issue_opened', 'issue_labeled', 'pr_opened', 'workflow_failed']),
+        repo: z.string().trim().min(3).max(200),
+        filter: z.object({
+          label: z.string().max(80).optional(),
+          branch: z.string().max(120).optional(),
+          workflowName: z.string().max(120).optional(),
+          author: z.string().max(80).optional(),
+          titleContains: z.string().max(120).optional(),
+        }).optional(),
+        prompt: z.string().trim().min(1).max(4000),
+        pollIntervalSec: z.number().int().min(1).max(86400).optional(),
+        enabled: z.boolean().optional(),
+      }).parse(req.body)
+      try {
+        const trigger = connectors.upsertTrigger(body, session.deviceName)
+        return { ok: true, trigger }
+      } catch (err) {
+        throw new RequestError(400, err instanceof Error ? err.message : '触发器保存失败')
+      }
+    })
+
+    api.post('/triggers/:id/toggle', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      const body = z.object({ enabled: z.boolean() }).parse(req.body)
+      const trigger = connectors.setTriggerEnabled(id, body.enabled, session.deviceName)
+      if (!trigger) throw new RequestError(404, '触发器不存在')
+      return { ok: true, trigger }
+    })
+
+    api.post('/triggers/:id/poll', async req => {
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      try {
+        const outcome = await triggerEngine.pollTriggerNow(id)
+        return { ok: outcome.status !== 'error', outcome, trigger: connectors.getTrigger(id) }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '立即检测失败'
+        throw new RequestError(msg.includes('不存在') ? 404 : 400, msg)
+      }
+    })
+
+    api.post('/triggers/:id/delete', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      if (!connectors.removeTrigger(id, session.deviceName)) throw new RequestError(404, '触发器不存在')
       return ok
     })
 
@@ -1999,6 +2148,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     await refreshSandboxHealth(true)
     void mcpHost.syncAll().catch(() => {})
     scheduler.start()
+    triggerEngine.start()
     timeline.start()
     retentionStartupTimer = setTimeout(() => {
       retentionStartupTimer = null
@@ -2021,6 +2171,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       retentionIntervalTimer = null
     }
     scheduler.stop()
+    triggerEngine.stop()
     for (const client of Array.from(clients)) closeClient(client)
     for (const bs of Array.from(browserStreams)) bs.close()
     await timeline.stop()
@@ -2034,5 +2185,5 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     db.close()
   })
 
-  return Object.assign(app, { dao: { auth, browser, browserInteractions, db, deviceChannel, llmProxy, mcpHost, memory, oauth, provider, runRetentionSweep, scheduler, secrets, timeline, uploads } })
+  return Object.assign(app, { dao: { auth, browser, browserInteractions, connectors, db, deviceChannel, llmProxy, mcpHost, memory, oauth, provider, runRetentionSweep, scheduler, secrets, timeline, triggerEngine, uploads } })
 }

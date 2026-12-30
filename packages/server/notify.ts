@@ -73,6 +73,7 @@ export function createAuditNotificationSink(db: DatabaseSync, options: Notificat
     'browser.action': '有一项重要网页操作正在等待你的确认',
     'http.request': '有一项外部请求正在等待你的确认',
     'mcp.call': '有一项外部扩展操作正在等待你的确认',
+    'connector.action': '有一项连接器外部写入操作正在等待你的确认',
     'secret.use': '有一项密码本使用请求正在等待你的确认',
     'computer.action': '有一项电脑操作正在等待你的确认',
   }

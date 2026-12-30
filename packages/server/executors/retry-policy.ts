@@ -44,7 +44,7 @@ export const HIGH_RISK_SHELL_PATTERNS: { pattern: RegExp; reason: string }[] = [
   { pattern: /\b(mkfs|fdisk|parted|shutdown|reboot|halt|poweroff)\b/i, reason: '涉及系统破坏性操作' },
   { pattern: /\bdd\s+if=/i, reason: '涉及底层块设备读写' },
   { pattern: /(\/\.ssh\b|~\/\.ssh\b|\/\.aws\b|~\/\.aws\b|\/etc\/shadow\b|\/var\/run\/docker\.sock|docker\.sock|LaunchAgents|crontab)/i, reason: '涉及宿主机敏感凭证、容器引擎或持久化目录' },
-  { pattern: /(dao\.db|pairing-code|pairing-key|\/api\/approvals|\/api\/pair|\/api\/provider|\/api\/providers|\/api\/sessions|\/api\/secrets)/i, reason: '涉及 Dao 控制面数据或管理接口' },
+  { pattern: /(dao\.db|pairing-code|pairing-key|\/api\/approvals|\/api\/pair|\/api\/provider|\/api\/providers|\/api\/sessions|\/api\/secrets|\/api\/connectors|\/api\/triggers)/i, reason: '涉及 Dao 控制面数据或管理接口' },
   { pattern: /(Network\.clearBrowserCookies|Storage\.clearDataForOrigin|Network\.deleteCookies|clearBrowserCookies|deleteAllCookies)/i, reason: '涉及清空浏览器登录态与 Cookie' },
 ]
 
@@ -87,6 +87,12 @@ export function formatToolSummary(toolName: string, args: unknown): string {
   if (toolName.startsWith('memory_')) {
     if (typeof obj.query === 'string') return obj.query.slice(0, 60)
     if (typeof obj.slug === 'string') return obj.slug.slice(0, 60)
+  }
+  if (toolName === 'github_read' || toolName === 'github_write' || toolName === 'github_git') {
+    const act = typeof obj.action === 'string' ? obj.action : ''
+    const repo = typeof obj.repo === 'string' ? obj.repo : ''
+    const ref = typeof obj.number === 'number' ? ` #${obj.number}` : (typeof obj.branch === 'string' ? ` (${obj.branch})` : '')
+    return [act, repo].filter(Boolean).join(' ') + ref || toolName
   }
   if (typeof obj.path === 'string') return obj.path
   if (typeof obj.url === 'string') return obj.url.slice(0, 80)
