@@ -9,6 +9,26 @@ mkdir -p /workspace/downloads /tmp/.X11-unix
 chmod 1777 /tmp/.X11-unix 2>/dev/null || true
 rm -f /profile/SingletonLock /profile/SingletonSocket /profile/SingletonCookie
 
+# Trim overgrown Chromium HTTP/code/shader caches on startup while strictly preserving
+# Cookies, Login Data, Local Storage, IndexedDB, Preferences, and active sessions.
+DAO_BROWSER_DISK_CACHE_BYTES=${DAO_BROWSER_DISK_CACHE_BYTES:-104857600}
+DAO_BROWSER_MEDIA_CACHE_BYTES=${DAO_BROWSER_MEDIA_CACHE_BYTES:-52428800}
+DAO_BROWSER_CACHE_TRIM_KB=${DAO_BROWSER_CACHE_TRIM_KB:-153600}
+for cache_dir in \
+  /profile/Default/Cache \
+  "/profile/Default/Code Cache" \
+  /profile/Default/GPUCache \
+  /profile/GrShaderCache \
+  /profile/ShaderCache \
+  /profile/GraphiteDawnCache; do
+  if [ -d "$cache_dir" ] && [ ! -L "$cache_dir" ]; then
+    size_kb=$(du -sk "$cache_dir" 2>/dev/null | awk '{print $1}' || echo 0)
+    if [ "${size_kb:-0}" -gt "$DAO_BROWSER_CACHE_TRIM_KB" ]; then
+      rm -rf "$cache_dir" 2>/dev/null || true
+    fi
+  fi
+done
+
 VER=$(chromium --version 2>/dev/null | sed -n 's/.*Chromium \([0-9]*\)\..*/\1/p' || true)
 VER=${VER:-136}
 UA=${DAO_BROWSER_UA:-"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${VER}.0.0.0 Safari/537.36"}
@@ -61,6 +81,8 @@ COMMON_ARGS=(
   --use-angle=swiftshader
   --enable-unsafe-swiftshader
   --window-size=1280,800
+  --disk-cache-size="$DAO_BROWSER_DISK_CACHE_BYTES"
+  --media-cache-size="$DAO_BROWSER_MEDIA_CACHE_BYTES"
   --user-data-dir=/profile
   --remote-debugging-port=9223
   --remote-allow-origins=*

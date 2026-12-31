@@ -569,6 +569,7 @@ export function createConvergenceGuard(options: { maxToolRounds?: number } = {})
   let nudgedAt80 = false
   let recentLowProgressCount = 0
   let hardCapBlockedAttempts = 0
+  let stallReason: string | null = null
   const recentTools: string[] = []
 
   return {
@@ -579,14 +580,16 @@ export function createConvergenceGuard(options: { maxToolRounds?: number } = {})
       return toolRounds
     },
     isHardCapReached() {
-      return maxToolRounds !== undefined && toolRounds >= maxToolRounds
+      return (maxToolRounds !== undefined && toolRounds >= maxToolRounds) || stallReason !== null
     },
     consumeHardCapBlock(): { abort: boolean; reason: string } {
       hardCapBlockedAttempts += 1
-      const cap = maxToolRounds ?? 60
+      const cap = maxToolRounds ?? 100
+      const reason = stallReason
+        ?? `本轮定时任务已达到安全步数上限（${cap} 轮），请立即停止继续调用工具，直接基于已完成的工作与遇到的问题，用自然简洁的中文向用户总结汇报结果。`
       return {
         abort: hardCapBlockedAttempts >= 3,
-        reason: `本轮定时任务已达到安全步数上限（${cap} 轮），请立即停止继续调用工具，直接基于已完成的工作与遇到的问题，用自然简洁的中文向用户总结汇报结果。`,
+        reason,
       }
     },
     inspectToolResult(toolName: string, args: unknown, resultText: string): string | null {
@@ -613,6 +616,14 @@ export function createConvergenceGuard(options: { maxToolRounds?: number } = {})
         }
       }
 
+      if (maxToolRounds !== undefined && stallReason === null) {
+        if (sameCallStreak >= 6) {
+          stallReason = '本轮定时任务连续多次重复完全相同的操作且无新增进展，已自动止损收敛。请立即停止继续调用工具，直接基于已完成的工作与遇到的卡点向用户简洁汇报。'
+        } else if (recentLowProgressCount >= 10) {
+          stallReason = '本轮定时任务连续多步未获得有效新进展，已自动止损收敛。请立即停止继续调用工具，直接基于已完成的工作与遇到的问题向用户简洁汇报。'
+        }
+      }
+
       if (hardCapWarnRound !== undefined && toolRounds >= hardCapWarnRound && !nudgedAtHardWarn) {
         nudgedAtHardWarn = true
         callsSinceLoopNudge = 0
@@ -622,7 +633,7 @@ export function createConvergenceGuard(options: { maxToolRounds?: number } = {})
         callsSinceLoopNudge = 0
         return '\n\n[系统提醒：最近连续 3 次相同调用未获得新增信息。请结合已有结果更换方法或直接推进下一步，避免无效重复查询。]'
       }
-      if (toolRounds >= 55 && !nudgedAt55) {
+      if (toolRounds >= 55 && !nudgedAt55 && (maxToolRounds === undefined || maxToolRounds <= 65)) {
         nudgedAt55 = true
         callsSinceLoopNudge = 0
         return '\n\n[系统提醒：本任务已执行 55 轮工具调用。请立即收束，避免重复验证已有结论或在同一阻断点反复试错；完成必要收尾后直接向用户汇报结果。]'
@@ -861,7 +872,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     : DEFAULT_MAX_SESSION_FILE_BYTES
   const maxScheduledToolRounds = typeof config.maxScheduledToolRounds === 'number' && config.maxScheduledToolRounds > 0
     ? Math.floor(config.maxScheduledToolRounds)
-    : 60
+    : 100
   let checkedLegacyUsage = false
   const logError = config.logError ?? (entry => {
     process.stderr.write(`[dao:pi] ${JSON.stringify(entry)}\n`)

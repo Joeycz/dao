@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { listAuditEvents, openDatabase } from '../packages/server/db.ts'
 import { runStorageRetention } from '../packages/server/retention.ts'
+import { pruneSandboxCaches } from '../packages/server/sandbox-worker.ts'
 
 test('storage retention prunes expired/excess media, old archives, and stale temp dirs while preserving deliverables, active jobs, user files, and blocking symlink escapes', t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'dao-retention-'))
@@ -188,4 +189,75 @@ test('storage retention prunes expired/excess media, old archives, and stale tem
   })
   assert.equal(noopReport.totalReclaimedBytes, 0)
   assert.equal(listAuditEvents(db, 10).filter(e => e.eventType === 'storage.retention_pruned').length, 1)
+})
+
+test('pruneSandboxCaches cleans stale cdp/chromium tmp dirs & oversized npm cache without touching fresh dirs or symlinks', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dao-sandbox-prune-'))
+  const fakeTmp = join(root, 'tmp')
+  const fakeHome = join(root, 'home')
+  const outside = mkdtempSync(join(tmpdir(), 'dao-sandbox-outside-'))
+  mkdirSync(fakeTmp, { recursive: true })
+  mkdirSync(join(fakeHome, '.npm', '_cacache', 'content-v2'), { recursive: true })
+  mkdirSync(join(fakeHome, '.npm', '_logs'), { recursive: true })
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true })
+    rmSync(outside, { recursive: true, force: true })
+  })
+
+  const now = Date.UTC(2026, 11, 31, 13, 0, 0)
+  const hour = 60 * 60 * 1000
+  const day = 24 * hour
+
+  const staleCdp = join(fakeTmp, 'cdp_offline5')
+  const staleChrom = join(fakeTmp, 'org.chromium.Chromium.abc999')
+  const freshCdp = join(fakeTmp, 'cdp_active1')
+  const userDir = join(fakeTmp, 'my-unrelated-dir')
+  for (const d of [staleCdp, staleChrom, freshCdp, userDir]) {
+    mkdirSync(d, { recursive: true })
+    writeFileSync(join(d, 'data.bin'), 'x'.repeat(4096))
+  }
+  utimesSync(staleCdp, new Date(now - 5 * hour), new Date(now - 5 * hour))
+  utimesSync(staleChrom, new Date(now - 3 * hour), new Date(now - 3 * hour))
+  utimesSync(freshCdp, new Date(now - 15 * 60 * 1000), new Date(now - 15 * 60 * 1000))
+  utimesSync(userDir, new Date(now - 48 * hour), new Date(now - 48 * hour))
+
+  const outsideKeep = join(outside, 'keep.txt')
+  writeFileSync(outsideKeep, 'do-not-delete')
+  symlinkSync(outside, join(fakeTmp, 'cdp_symlink_escape'))
+
+  // Oversized npm cache (> 1 MiB threshold in test) + 1 old / 1 fresh npm log
+  writeFileSync(join(fakeHome, '.npm', '_cacache', 'content-v2', 'blob.bin'), Buffer.alloc(1_500_000, 65))
+  const oldNpmLog = join(fakeHome, '.npm', '_logs', 'old-debug.log')
+  const freshNpmLog = join(fakeHome, '.npm', '_logs', 'fresh-debug.log')
+  writeFileSync(oldNpmLog, 'old')
+  writeFileSync(freshNpmLog, 'fresh')
+  utimesSync(oldNpmLog, new Date(now - 10 * day), new Date(now - 10 * day))
+  utimesSync(freshNpmLog, new Date(now - 1 * day), new Date(now - 1 * day))
+
+  const report = pruneSandboxCaches({
+    tmpDir: fakeTmp,
+    homeDir: fakeHome,
+    now,
+    tmpMaxAgeMs: 2 * hour,
+    npmCacheMaxBytes: 1024 * 1024,
+  })
+
+  assert.equal(report.deletedTmpDirs, 2)
+  assert.equal(existsSync(staleCdp), false)
+  assert.equal(existsSync(staleChrom), false)
+  assert.equal(existsSync(freshCdp), true)
+  assert.equal(existsSync(userDir), true)
+  assert.equal(existsSync(outsideKeep), true)
+  assert.equal(report.prunedNpmCache, true)
+  assert.equal(existsSync(join(fakeHome, '.npm', '_cacache')), false)
+  assert.equal(report.deletedNpmLogs, 1)
+  assert.equal(existsSync(oldNpmLog), false)
+  assert.equal(existsSync(freshNpmLog), true)
+
+  // Verify worker-entrypoint.sh enforces Chromium disk & media cache bounds while preserving Cookies
+  const entrypoint = readFileSync(join(import.meta.dirname, '../deploy/worker-entrypoint.sh'), 'utf8')
+  assert.match(entrypoint, /--disk-cache-size=/)
+  assert.match(entrypoint, /--media-cache-size=/)
+  assert.match(entrypoint, /Default\/Cache/)
+  assert.doesNotMatch(entrypoint, /rm -rf.*Cookies/)
 })

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
-import { chmodSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, unlinkSync } from 'node:fs'
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
-import { dirname, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { BashOperations } from '@earendil-works/pi-coding-agent'
 import { scrubSecrets } from './scrub.ts'
@@ -265,12 +265,132 @@ export function probeSandboxHealth(socketPath: string, timeoutMs = 1500): Promis
   })
 }
 
+const SANDBOX_STALE_TMP_DIR_RE = /^(?:cdp_[A-Za-z0-9_.-]+|org\.chromium\.Chromium\.[A-Za-z0-9_.-]+)$/
+const DEFAULT_SANDBOX_TMP_MAX_AGE_MS = 2 * 60 * 60 * 1000
+const DEFAULT_NPM_CACHE_MAX_BYTES = 150 * 1024 * 1024
+const DEFAULT_NPM_LOG_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+const SANDBOX_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000
+
+function measureTreeBytesNoFollow(targetPath: string, depth = 0): number {
+  if (depth > 8) return 0
+  const st = lstatSync(targetPath, { throwIfNoEntry: false })
+  if (!st || st.isSymbolicLink()) return 0
+  if (st.isFile()) return st.size
+  if (!st.isDirectory()) return 0
+  let sum = 0
+  try {
+    for (const name of readdirSync(targetPath)) {
+      sum += measureTreeBytesNoFollow(join(targetPath, name), depth + 1)
+    }
+  } catch { /* ignore transient entry races */ }
+  return sum
+}
+
+export interface SandboxCachePruneReport {
+  deletedTmpDirs: number
+  reclaimedTmpBytes: number
+  prunedNpmCache: boolean
+  reclaimedNpmCacheBytes: number
+  deletedNpmLogs: number
+  totalReclaimedBytes: number
+}
+
+/**
+ * Safely prune stale temporary Chromium/CDP profile dirs under `/tmp` and oversized
+ * npm cache under sandbox `$HOME` strictly when idle. Never follows symlinks.
+ */
+export function pruneSandboxCaches(options: {
+  tmpDir?: string
+  homeDir?: string
+  now?: number
+  tmpMaxAgeMs?: number
+  npmCacheMaxBytes?: number
+} = {}): SandboxCachePruneReport {
+  const now = options.now ?? Date.now()
+  const tmpMaxAgeMs = Math.max(60_000, options.tmpMaxAgeMs ?? DEFAULT_SANDBOX_TMP_MAX_AGE_MS)
+  const npmCacheMaxBytes = Math.max(1024 * 1024, options.npmCacheMaxBytes ?? DEFAULT_NPM_CACHE_MAX_BYTES)
+  const report: SandboxCachePruneReport = {
+    deletedTmpDirs: 0,
+    reclaimedTmpBytes: 0,
+    prunedNpmCache: false,
+    reclaimedNpmCacheBytes: 0,
+    deletedNpmLogs: 0,
+    totalReclaimedBytes: 0,
+  }
+
+  const tmpRoot = options.tmpDir ?? '/tmp'
+  const tmpStat = lstatSync(tmpRoot, { throwIfNoEntry: false })
+  if (tmpStat && !tmpStat.isSymbolicLink() && tmpStat.isDirectory()) {
+    try {
+      const realTmp = realpathSync(tmpRoot)
+      const cutoff = now - tmpMaxAgeMs
+      for (const name of readdirSync(realTmp)) {
+        if (!SANDBOX_STALE_TMP_DIR_RE.test(name)) continue
+        const full = join(realTmp, name)
+        const st = lstatSync(full, { throwIfNoEntry: false })
+        if (!st || st.isSymbolicLink() || !st.isDirectory()) continue
+        if (st.mtimeMs >= cutoff) continue
+        try {
+          if (dirname(realpathSync(full)) !== realTmp) continue
+          const bytes = measureTreeBytesNoFollow(full)
+          rmSync(full, { recursive: true, force: true })
+          report.deletedTmpDirs += 1
+          report.reclaimedTmpBytes += bytes
+        } catch { /* ignore individual dir race */ }
+      }
+    } catch { /* ignore unreadable tmpDir */ }
+  }
+
+  const homeRoot = options.homeDir ?? process.env.DAO_SANDBOX_HOME ?? process.env.HOME ?? '/home/node'
+  const homeStat = lstatSync(homeRoot, { throwIfNoEntry: false })
+  if (homeStat && !homeStat.isSymbolicLink() && homeStat.isDirectory()) {
+    try {
+      const realHome = realpathSync(homeRoot)
+      const npmDir = join(realHome, '.npm')
+      const npmStat = lstatSync(npmDir, { throwIfNoEntry: false })
+      if (npmStat && !npmStat.isSymbolicLink() && npmStat.isDirectory() && dirname(realpathSync(npmDir)) === realHome) {
+        const realNpm = realpathSync(npmDir)
+        const cacacheDir = join(realNpm, '_cacache')
+        const cacacheStat = lstatSync(cacacheDir, { throwIfNoEntry: false })
+        if (cacacheStat && !cacacheStat.isSymbolicLink() && cacacheStat.isDirectory() && dirname(realpathSync(cacacheDir)) === realNpm) {
+          const bytes = measureTreeBytesNoFollow(cacacheDir)
+          if (bytes > npmCacheMaxBytes) {
+            rmSync(cacacheDir, { recursive: true, force: true })
+            report.prunedNpmCache = true
+            report.reclaimedNpmCacheBytes = bytes
+          }
+        }
+        const logsDir = join(realNpm, '_logs')
+        const logsStat = lstatSync(logsDir, { throwIfNoEntry: false })
+        if (logsStat && !logsStat.isSymbolicLink() && logsStat.isDirectory() && dirname(realpathSync(logsDir)) === realNpm) {
+          const realLogs = realpathSync(logsDir)
+          const logCutoff = now - DEFAULT_NPM_LOG_MAX_AGE_MS
+          for (const name of readdirSync(realLogs)) {
+            const full = join(realLogs, name)
+            const st = lstatSync(full, { throwIfNoEntry: false })
+            if (!st || st.isSymbolicLink() || !st.isFile() || st.mtimeMs >= logCutoff) continue
+            try {
+              if (dirname(realpathSync(full)) !== realLogs) continue
+              unlinkSync(full)
+              report.deletedNpmLogs += 1
+            } catch { /* ignore */ }
+          }
+        }
+      }
+    } catch { /* ignore unreadable homeDir */ }
+  }
+
+  report.totalReclaimedBytes = report.reclaimedTmpBytes + report.reclaimedNpmCacheBytes
+  return report
+}
+
 export async function startSandboxWorker(options: {
   socketPath: string
   workspaceRoot: string
   socketMode?: number
+  enablePeriodicCleanup?: boolean
 }): Promise<{ server: Server; close: () => Promise<void> }> {
-  const { socketPath, workspaceRoot, socketMode = 0o660 } = options
+  const { socketPath, workspaceRoot, socketMode = 0o660, enablePeriodicCleanup = false } = options
   mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 })
   mkdirSync(dirname(socketPath), { recursive: true, mode: 0o750 })
   if (lstatSync(socketPath, { throwIfNoEntry: false })?.isSocket()) unlinkSync(socketPath)
@@ -343,9 +463,38 @@ export async function startSandboxWorker(options: {
   })
   chmodSync(socketPath, socketMode)
 
+  let cleanupStartupTimer: NodeJS.Timeout | null = null
+  let cleanupIntervalTimer: NodeJS.Timeout | null = null
+  if (enablePeriodicCleanup) {
+    const runIdleCleanup = () => {
+      if (activeConnections.size > 0) return
+      try {
+        const res = pruneSandboxCaches()
+        if (res.totalReclaimedBytes > 0 || res.deletedTmpDirs > 0 || res.deletedNpmLogs > 0) {
+          console.log(`[dao-sandbox] pruned caches: tmpDirs=${res.deletedTmpDirs} npmCache=${res.prunedNpmCache} reclaimed=${Math.round(res.totalReclaimedBytes / 1024 / 1024)}MB`)
+        }
+      } catch { /* non-fatal periodic cleanup */ }
+    }
+    cleanupStartupTimer = setTimeout(() => {
+      cleanupStartupTimer = null
+      runIdleCleanup()
+    }, 60_000)
+    cleanupStartupTimer.unref?.()
+    cleanupIntervalTimer = setInterval(runIdleCleanup, SANDBOX_CLEANUP_INTERVAL_MS)
+    cleanupIntervalTimer.unref?.()
+  }
+
   return {
     server,
     async close() {
+      if (cleanupStartupTimer) {
+        clearTimeout(cleanupStartupTimer)
+        cleanupStartupTimer = null
+      }
+      if (cleanupIntervalTimer) {
+        clearInterval(cleanupIntervalTimer)
+        cleanupIntervalTimer = null
+      }
       for (const [sock, ctrl] of Array.from(activeConnections.entries())) {
         ctrl.abort(new Error('sandbox-worker-shutdown'))
         sock.end()
@@ -377,7 +526,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   process.umask(0o007)
   const socketPath = process.env.DAO_SANDBOX_SOCKET || '/run/sandbox/exec.sock'
   const workspaceRoot = resolve(process.env.DAO_WORKSPACE || '/workspace')
-  const worker = await startSandboxWorker({ socketPath, workspaceRoot })
+  const worker = await startSandboxWorker({ socketPath, workspaceRoot, enablePeriodicCleanup: true })
   console.log(`dao-sandbox listening on ${socketPath} (workspace=${workspaceRoot})`)
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.once(sig, () => {

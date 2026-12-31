@@ -297,3 +297,34 @@ test('POST /api/jobs/:id/retry retries failed user jobs and auto-paused schedule
   })
   assert.equal(notFoundRes.statusCode, 404)
 })
+
+test('scheduled tasks default to 100-round ceiling for complex work while stall circuit breaker stops zero-progress loops early', () => {
+  const cfg = configuration({ DAO_HOME: '/tmp/dao-cfg-check' })
+  assert.equal(cfg.maxScheduledToolRounds, 100)
+
+  // Legitimate complex workflow making distinct forward progress runs cleanly past 60 rounds up to 99
+  const complexGuard = createConvergenceGuard({ maxToolRounds: 100 })
+  for (let i = 1; i <= 75; i++) {
+    complexGuard.noteAssistantToolRound()
+    const nudge = complexGuard.inspectToolResult('bash', { step: i }, `unique-output-${i}`)
+    if (i === 55) assert.equal(nudge, null, '100-round scheduled guard should not fire premature 55-round hard stop nudge')
+    assert.equal(complexGuard.isHardCapReached(), false)
+  }
+  for (let i = 76; i <= 80; i++) {
+    complexGuard.noteAssistantToolRound()
+    const nudge = complexGuard.inspectToolResult('bash', { step: i }, `unique-output-${i}`)
+    if (i === 80) assert.match(nudge ?? '', /80\/100 轮/)
+  }
+  assert.equal(complexGuard.isHardCapReached(), false)
+
+  // Genuine zero-progress spin loop trips stall breaker at streak 6 well before round 100
+  const spinGuard = createConvergenceGuard({ maxToolRounds: 100 })
+  for (let i = 1; i <= 6; i++) {
+    spinGuard.noteAssistantToolRound()
+    spinGuard.inspectToolResult('browser_snapshot', { tabId: 't1' }, 'identical-stuck-dom')
+  }
+  assert.equal(spinGuard.isHardCapReached(), true)
+  const block = spinGuard.consumeHardCapBlock()
+  assert.equal(block.abort, false)
+  assert.match(block.reason, /连续多次重复完全相同的操作/)
+})

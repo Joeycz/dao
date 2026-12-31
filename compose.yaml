@@ -21,6 +21,8 @@ services:
       - /tmp:size=512m,noexec
     environment:
       - DAO_BROWSER_HEADED=${DAO_BROWSER_HEADED:-1}
+      - DAO_BROWSER_DISK_CACHE_BYTES=${DAO_BROWSER_DISK_CACHE_BYTES:-104857600}
+      - DAO_BROWSER_MEDIA_CACHE_BYTES=${DAO_BROWSER_MEDIA_CACHE_BYTES:-52428800}
     # Isolated on worker-net (never joins host-net; control plane dao:5370 actively blocks internal peer IPs).
     networks:
       - worker-net
@@ -66,6 +68,7 @@ services:
       - DAO_SHUTDOWN_GRACE_MS
       - DAO_MAX_SSE_PER_SESSION
       - DAO_COMPACT_THRESHOLD_BYTES
+      - DAO_MAX_SCHEDULED_TOOL_ROUNDS
       - DAO_LOCAL_CALLERS
       - DAO_ALLOW_STDIO_MCP
       - DAO_DEPLOY_PROFILE=${DAO_DEPLOY_PROFILE:-docker-local}
