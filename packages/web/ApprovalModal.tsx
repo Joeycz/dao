@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Check, ChevronLeft, ChevronRight, Clock, Code2, ExternalLink, Eye, FileText, ShieldQuestion, X,
+  Check, ChevronLeft, ChevronRight, Clock, Code2, ExternalLink, Eye, FileText, ShieldCheck, ShieldQuestion, X,
 } from 'lucide-react'
 import type { ActionKind, PendingApprovalItem } from '../shared/protocol.ts'
 import { requestId, type GetArtifact, type Post } from './client.ts'
@@ -48,7 +48,7 @@ export function GlobalApprovalModal({
   const [content, setContent] = useState<string | null>(null)
   const [mimeType, setMimeType] = useState('')
   const [loadingArtifact, setLoadingArtifact] = useState(false)
-  const decisionKeyRef = useRef<{ id: string; decision: 'allow' | 'deny'; key: string } | null>(null)
+  const decisionKeyRef = useRef<{ id: string; decision: 'allow' | 'deny'; alwaysAllow: boolean; key: string } | null>(null)
 
   // Reset preview state when switching between queued approvals.
   useEffect(() => {
@@ -75,19 +75,20 @@ export function GlobalApprovalModal({
 
   if (!item) return null
 
-  const decide = async (decision: 'allow' | 'deny') => {
+  const decide = async (decision: 'allow' | 'deny', alwaysAllow = false) => {
     if (busy) return
     setBusy(true)
     if (
       !decisionKeyRef.current
       || decisionKeyRef.current.id !== item.id
       || decisionKeyRef.current.decision !== decision
+      || decisionKeyRef.current.alwaysAllow !== alwaysAllow
     ) {
-      decisionKeyRef.current = { id: item.id, decision, key: requestId() }
+      decisionKeyRef.current = { id: item.id, decision, alwaysAllow, key: requestId() }
     }
     await post(
       '/approvals/' + item.id,
-      { decision, actionHash: item.actionHash },
+      { decision, actionHash: item.actionHash, ...(alwaysAllow ? { alwaysAllow: true } : {}) },
       decisionKeyRef.current.key,
     )
     setBusy(false)
@@ -97,6 +98,7 @@ export function GlobalApprovalModal({
     || item.target.startsWith('credential://')
     || item.summary.includes('15 分钟')
   const allowLabel = isTimedGrant ? '允许 15 分钟' : '仅允许本次'
+  const canAlwaysAllow = Boolean(item.alwaysAllowScope && item.alwaysAllowLabel)
 
   const sourceLabel = item.jobSource === 'schedule'
     ? `定时任务 · ${item.scheduleName || '后台执行'}`
@@ -196,6 +198,24 @@ export function GlobalApprovalModal({
                     ? <div className="artifact-md"><Reply text={content ?? ''} /></div>
                     : <pre dir="ltr">{content}</pre>
             )}
+          </div>
+        )}
+
+        {canAlwaysAllow && (
+          <div className="approval-always-row">
+            <button
+              type="button"
+              className="secondary approval-always-btn"
+              disabled={busy}
+              onClick={() => void decide('allow', true)}
+            >
+              <ShieldCheck size={15} />{item.alwaysAllowLabel}
+            </button>
+            <small className="approval-always-hint">
+              {item.alwaysAllowSchedules
+                ? '可在「设置 → 扩展 → 永久信任规则」随时收回。'
+                : '仅对你发起的对话生效，后台定时任务不会继承，可在「设置 → 扩展」随时收回。'}
+            </small>
           </div>
         )}
 

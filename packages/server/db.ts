@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 14
+export const SCHEMA_VERSION = 15
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -571,6 +571,35 @@ function migrateToV14(db: DatabaseSync) {
   `)
 }
 
+function migrateToV15(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS approval_rules (
+      id TEXT PRIMARY KEY,
+      scope_key TEXT NOT NULL UNIQUE,
+      kind TEXT NOT NULL,
+      label TEXT NOT NULL,
+      allow_in_schedules INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_approval_rules_created ON approval_rules(created_at DESC);
+  `)
+
+  const appCols = new Set(
+    (db.prepare('PRAGMA table_info(approvals)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!appCols.has('always_allow_scope')) {
+    db.exec('ALTER TABLE approvals ADD COLUMN always_allow_scope TEXT;')
+  }
+  if (!appCols.has('always_allow_label')) {
+    db.exec('ALTER TABLE approvals ADD COLUMN always_allow_label TEXT;')
+  }
+  if (!appCols.has('always_allow_schedules')) {
+    db.exec('ALTER TABLE approvals ADD COLUMN always_allow_schedules INTEGER NOT NULL DEFAULT 0;')
+  }
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -603,6 +632,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 12) migrateToV12(db)
       if (currentVersion < 13) migrateToV13(db)
       if (currentVersion < 14) migrateToV14(db)
+      if (currentVersion < 15) migrateToV15(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

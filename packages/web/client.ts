@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
   ApprovalDecision,
+  ApprovalRule,
   ArtifactPayload,
   AuditEvent,
   BlindInputRequest,
@@ -764,6 +765,7 @@ export function useServer() {
   const listVaultAndMcp = useCallback(async (): Promise<{
     secrets: SecretEntry[]
     grants: LiveGrant[]
+    approvalRules: ApprovalRule[]
     servers: McpServerEntry[]
     connectors: ConnectorEntry[]
     triggers: ConnectorTriggerEntry[]
@@ -772,14 +774,16 @@ export function useServer() {
     computerDevices: Array<{ id: string; deviceName: string; platform: string; granted: boolean; expiresAt: number | null }>
   }> => {
     try {
-      const [sRes, mRes, connRes, bRes, cRes] = await Promise.all([
+      const [sRes, rRes, mRes, connRes, bRes, cRes] = await Promise.all([
         fetch('/api/secrets', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
+        fetch('/api/approval-rules', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
         fetch('/api/mcp', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
         fetch('/api/connectors', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
         fetch('/api/browser/status', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
         fetch('/api/devices/computer', { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) }),
       ])
       const sData = sRes.ok ? await sRes.json() as { secrets: SecretEntry[]; grants: LiveGrant[] } : { secrets: [], grants: [] }
+      const rData = rRes.ok ? await rRes.json() as { rules: ApprovalRule[] } : { rules: [] }
       const mData = mRes.ok ? await mRes.json() as { servers: McpServerEntry[] } : { servers: [] }
       const connData = connRes.ok
         ? await connRes.json() as { connectors: ConnectorEntry[]; triggers: ConnectorTriggerEntry[]; defaultGitHubApp?: { slug: string; clientId: string; isDefault: boolean } | null }
@@ -789,6 +793,7 @@ export function useServer() {
       return {
         secrets: sData.secrets,
         grants: sData.grants,
+        approvalRules: rData.rules ?? [],
         servers: mData.servers,
         connectors: connData.connectors,
         triggers: connData.triggers,
@@ -797,7 +802,7 @@ export function useServer() {
         computerDevices: cData.devices,
       }
     } catch {
-      return { secrets: [], grants: [], servers: [], connectors: [], triggers: [], defaultGitHubApp: null, browserStatus: null, computerDevices: [] }
+      return { secrets: [], grants: [], approvalRules: [], servers: [], connectors: [], triggers: [], defaultGitHubApp: null, browserStatus: null, computerDevices: [] }
     }
   }, [])
 

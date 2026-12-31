@@ -22,8 +22,24 @@ function describeAuditEvent(ev: AuditEvent): { title: string; detail: string } |
   switch (ev.eventType) {
     case 'approval.decided':
       return {
-        title: `${d.decision === 'allow' ? '已允许一次' : '已拒绝'} · ${String(d.target || '操作')}`,
+        title: `${d.decision === 'allow' ? (d.alwaysAllowScope ? '已始终允许' : '已允许一次') : '已拒绝'} · ${String(d.target || '操作')}`,
         detail: `由 ${ev.actor} 确认`,
+      }
+    case 'approval.rule_created':
+      return {
+        title: `已新增永久信任规则 · ${String(d.label || d.scopeKey || '')}`,
+        detail: d.allowInSchedules ? `由 ${ev.actor} 授权` : `由 ${ev.actor} 授权（仅交互对话生效）`,
+      }
+    case 'approval.auto_allowed_by_rule':
+      return {
+        title: `按信任规则自动放行 · ${String(d.label || d.target || '')}`,
+        detail: `作用域：${String(d.scopeKey || '')}`,
+      }
+    case 'approval.rule_revoked':
+    case 'approval.rules_revoked_all':
+      return {
+        title: '永久信任规则已收回',
+        detail: `操作者：${ev.actor}`,
       }
     case 'browser.blind_input_filled':
       return {

@@ -255,6 +255,13 @@ export function createSecretsVault(
         target: `credential://${name}`,
         summary: `用途：${opts.purpose.slice(0, 200)}${scopeHint}。同意后 15 分钟内可复用，随时可在「设置 → 密码本与扩展」中一键收回。`,
         actionHash: computeActionHash({ kind, target: grantTarget, content: opts.purpose }),
+        alwaysAllow: {
+          scopeKey: `secret:${name}:${cleanScope || '*'}`,
+          label: cleanScope
+            ? `始终允许向 ${cleanScope.slice(0, 42)} 使用「${name}」`
+            : `始终允许使用密钥「${name}」`,
+          allowInSchedules: true,
+        },
       })
       if (!approved) {
         recordAudit(db, 'owner', 'secret.denied', { name, scope: cleanScope, purpose: opts.purpose })

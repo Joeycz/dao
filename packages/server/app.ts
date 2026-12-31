@@ -104,6 +104,8 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/oauth\/flows\/[^/]+\/(input|cancel)$/,
   /^\/api\/execution-mode$/,
   /^\/api\/approvals\/[^/]+$/,
+  /^\/api\/approval-rules\/[^/]+\/delete$/,
+  /^\/api\/approval-rules\/revoke-all$/,
   /^\/api\/memories$/,
   /^\/api\/memories\/[^/]+\/forget$/,
   /^\/api\/secrets$/,
@@ -1223,6 +1225,25 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       return { ok: true, revoked }
     })
 
+    api.get('/approval-rules', async () => ({
+      rules: timeline.listApprovalRules(),
+    }))
+
+    api.post('/approval-rules/:id/delete', async req => {
+      const session = reqSessions.get(req)!
+      const { id } = z.object({ id: z.string().trim().min(1).max(64) }).parse(req.params)
+      if (!timeline.deleteApprovalRule(id, session.deviceName)) {
+        throw new RequestError(404, '信任规则不存在')
+      }
+      return ok
+    })
+
+    api.post('/approval-rules/revoke-all', async req => {
+      const session = reqSessions.get(req)!
+      const revoked = timeline.revokeAllApprovalRules(session.deviceName)
+      return { ok: true, revoked }
+    })
+
     // --- Standard MCP Host ---
     api.get('/mcp', async () => ({ servers: mcpHost.list() }))
 
@@ -2185,9 +2206,10 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       const body = z.object({
         decision: z.enum(['allow', 'deny']),
         actionHash: z.string().regex(/^[a-f0-9]{64}$/),
+        alwaysAllow: z.boolean().optional(),
       }).parse(req.body)
       const result = timeline.runIdempotent(`approvals:decide:${id}`, key, { id, ...body }, () => {
-        timeline.decide(id, body.decision, body.actionHash, session.deviceName)
+        timeline.decide(id, body.decision, body.actionHash, session.deviceName, body.alwaysAllow === true)
         return ok
       })
       return result.body

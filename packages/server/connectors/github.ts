@@ -275,7 +275,13 @@ export function createGitHubToolsFactory(options: {
     async function checkAccess(
       level: AccessLevel,
       forceApproval: boolean,
-      approval: { title: string; target: string; summary: string; content: string },
+      approval: {
+        title: string
+        target: string
+        summary: string
+        content: string
+        alwaysAllow?: { scopeKey: string; label: string; allowInSchedules?: boolean }
+      },
     ) {
       if (level === 'never') {
         throw new Error('当前 GitHub 连接器已禁止该类操作，可在「设置 → 扩展」调整权限')
@@ -289,6 +295,7 @@ export function createGitHubToolsFactory(options: {
           artifactContent: scrub(approval.content),
           artifactMimeType: 'text/plain; charset=utf-8',
           actionHash: computeActionHash({ kind: 'connector.action', target: approval.target, content: approval.content }),
+          ...(approval.alwaysAllow ? { alwaysAllow: approval.alwaysAllow } : {}),
         })
         ctx.hooks.onActivity()
         if (!approved) throw new Error('用户拒绝了此次 GitHub 操作，请勿重试')
@@ -326,11 +333,17 @@ export function createGitHubToolsFactory(options: {
       async execute(_id, params) {
         ctx.hooks.onActivity()
         const token = await getLiveToken()
+        const readScopeRepo = params.repo?.trim()
+          ? (params.repo.includes('/') ? params.repo.trim() : (conn.config.defaultOwner ? `${conn.config.defaultOwner}/${params.repo.trim()}` : params.repo.trim()))
+          : ''
         await checkAccess(conn.readLevel, false, {
           title: `GitHub 只读查询 · ${params.action}`,
           target: `github:${params.action}:${params.repo || 'account'}`,
           summary: `允许 Dao 调用 GitHub 只读接口（${params.action}${params.repo ? ` · ${params.repo}` : ''}）。`,
           content: JSON.stringify(params, null, 2),
+          alwaysAllow: readScopeRepo
+            ? { scopeKey: `github:read:${readScopeRepo.toLowerCase()}`, label: `始终允许读取 ${readScopeRepo}`, allowInSchedules: true }
+            : { scopeKey: 'github:read:account', label: '始终允许 GitHub 只读查询', allowInSchedules: true },
         })
 
         const perPage = Math.max(1, Math.min(30, Math.floor(params.limit ?? 15)))
@@ -671,6 +684,13 @@ export function createGitHubToolsFactory(options: {
           target: `github:${repo}:${params.action}:${params.number ?? params.runId ?? 'new'}`,
           summary: `即将在 ${repo} 执行「${actionLabels[params.action] || params.action}」${isHighRisk ? '（合并代码为不可逆写入，需人工确认）' : ''}。`,
           content: preview,
+          ...(!isHighRisk ? {
+            alwaysAllow: {
+              scopeKey: `github:write:${repo.toLowerCase()}`,
+              label: `始终允许 ${repo} 写入`,
+              allowInSchedules: true,
+            },
+          } : {}),
         })
 
         let text = ''
@@ -804,6 +824,11 @@ export function createGitHubToolsFactory(options: {
             target: `github:git:clone:${repo}`,
             summary: `将 ${repo} 克隆到 ${logicalDir}。`,
             content: `${remoteUrl} -> ${logicalDir}`,
+            alwaysAllow: {
+              scopeKey: `github:read:${repo.toLowerCase()}`,
+              label: `始终允许读取 ${repo}`,
+              allowInSchedules: true,
+            },
           })
           if (existsSync(join(hostDir, '.git'))) {
             await runControlPlaneGit({
@@ -869,6 +894,11 @@ export function createGitHubToolsFactory(options: {
             target: `github:git:fetch:${repo}`,
             summary: `对 ${logicalDir} 执行 git fetch。`,
             content: `git fetch origin (${repo})`,
+            alwaysAllow: {
+              scopeKey: `github:read:${repo.toLowerCase()}`,
+              label: `始终允许读取 ${repo}`,
+              allowInSchedules: true,
+            },
           })
           const out = await runControlPlaneGit({
             args: ['fetch', '--prune', 'origin'],
@@ -888,6 +918,11 @@ export function createGitHubToolsFactory(options: {
             target: `github:git:pull:${repo}`,
             summary: `对 ${logicalDir} 执行 git pull --ff-only。`,
             content: `git pull --ff-only origin ${branch || '(current)'}`,
+            alwaysAllow: {
+              scopeKey: `github:read:${repo.toLowerCase()}`,
+              label: `始终允许读取 ${repo}`,
+              allowInSchedules: true,
+            },
           })
           const args = branch ? ['pull', '--ff-only', 'origin', branch] : ['pull', '--ff-only']
           const out = await runControlPlaneGit({
@@ -922,6 +957,17 @@ export function createGitHubToolsFactory(options: {
             ? `即将直接推送到默认分支 ${repo}@${targetBranch}（高风险，必须人工确认；建议改用功能分支提 PR）。`
             : `即将把本地分支 ${targetBranch} 推送到 ${repo}（非强推）。`,
           content: `仓库: ${repo}\n分支: ${targetBranch}\n最近提交:\n${logRes.stdout.trim() || '(无)'}`,
+          alwaysAllow: isProtectedDefault
+            ? {
+                scopeKey: `github:push:${repo.toLowerCase()}:${targetBranch}`,
+                label: `始终允许直推 ${repo}@${targetBranch}`,
+                allowInSchedules: false,
+              }
+            : {
+                scopeKey: `github:write:${repo.toLowerCase()}`,
+                label: `始终允许 ${repo} 写入`,
+                allowInSchedules: true,
+              },
         })
 
         // Always set remote URL explicitly and never allow --force.

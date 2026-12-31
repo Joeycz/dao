@@ -612,6 +612,7 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
       liveBrowserFrame={liveBrowserFrame}
       browserStreaming={browserStreaming}
       activeBrowserJobIds={activeBrowserJobIds}
+      interactionBrowserJobId={state.pendingTakeover?.jobId ?? state.pendingBlindInput?.jobId ?? null}
       focusTarget={focusTarget}
       detachedHistory={detachedHistory}
       onBackToLatest={onBackToLatest}

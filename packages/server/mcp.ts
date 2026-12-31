@@ -277,6 +277,11 @@ export function createMcpHost(
                 artifactContent: serializedArgs,
                 artifactMimeType: 'application/json; charset=utf-8',
                 actionHash: computeActionHash({ kind: 'mcp.call', target: `${row.id}:${tool.name}`, content: serializedArgs }),
+                alwaysAllow: {
+                  scopeKey: `mcp:${row.id}:${tool.name}`,
+                  label: `始终允许调用「${row.name} / ${tool.name}」`,
+                  allowInSchedules: true,
+                },
               })
               ctx.hooks.onActivity()
               if (!approved) {

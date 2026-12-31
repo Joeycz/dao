@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Check, Copy, Cpu, Globe, Laptop, Layers, LogOut, Monitor, Plug, Plus, Settings2, ShieldCheck, Star, Trash2, UserCheck,
 } from 'lucide-react'
-import type { ConnectorEntry, ConnectorTriggerEntry, GitHubDeviceFlowState, LiveGrant, McpServerEntry, ProviderApi, ProviderEntry, ProviderLocality, ProviderRole, ProviderStatus, SecretEntry, SessionInfo } from '../shared/protocol.ts'
+import type { ApprovalRule, ConnectorEntry, ConnectorTriggerEntry, GitHubDeviceFlowState, LiveGrant, McpServerEntry, ProviderApi, ProviderEntry, ProviderLocality, ProviderRole, ProviderStatus, SecretEntry, SessionInfo } from '../shared/protocol.ts'
 import type { ClientState, DiscoverModels, GetOAuthFlow, ListOAuthProviders, Post } from './client.ts'
 import { ModelPicker, OAuthLoginPanel } from './ProviderTools.tsx'
 import { ConnectorsView } from './WorkspaceViews.tsx'
@@ -54,6 +54,7 @@ export function SettingsPage({
   listVaultAndMcp: () => Promise<{
     secrets: SecretEntry[]
     grants: LiveGrant[]
+    approvalRules?: ApprovalRule[]
     servers: McpServerEntry[]
     connectors?: ConnectorEntry[]
     triggers?: ConnectorTriggerEntry[]

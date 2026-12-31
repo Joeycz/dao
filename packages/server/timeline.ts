@@ -4,6 +4,7 @@ import type {
   ActionKind,
   Approval,
   ApprovalDecision,
+  ApprovalRule,
   ArtifactKind,
   ArtifactPayload,
   DailyTimelineIndex,
@@ -78,9 +79,22 @@ interface ApprovalRow {
   action_hash: string
   artifact_id: string | null
   decision: ApprovalDecision | null
+  always_allow_scope?: string | null
+  always_allow_label?: string | null
+  always_allow_schedules?: number | null
   created_at: number
   decided_at: number | null
   expires_at: number
+}
+
+interface ApprovalRuleRow {
+  id: string
+  scope_key: string
+  kind: ActionKind
+  label: string
+  allow_in_schedules: number
+  created_by: string
+  created_at: number
 }
 
 interface UsageRow {
@@ -129,9 +143,26 @@ function rowToApproval(row: ApprovalRow): Approval {
     actionHash: row.action_hash,
     artifactId: row.artifact_id,
     decision: row.decision,
+    ...(row.always_allow_scope ? {
+      alwaysAllowScope: row.always_allow_scope,
+      alwaysAllowLabel: row.always_allow_label ?? null,
+      alwaysAllowSchedules: row.always_allow_schedules === 1,
+    } : {}),
     createdAt: row.created_at,
     decidedAt: row.decided_at,
     expiresAt: row.expires_at,
+  }
+}
+
+function rowToApprovalRule(row: ApprovalRuleRow): ApprovalRule {
+  return {
+    id: row.id,
+    scopeKey: row.scope_key,
+    kind: row.kind,
+    label: row.label,
+    allowInSchedules: row.allow_in_schedules === 1,
+    createdBy: row.created_by,
+    createdAt: row.created_at,
   }
 }
 
@@ -221,10 +252,24 @@ export function createTimeline(options: {
     WHERE id = ?
   `)
   const insertApproval = db.prepare(`
-    INSERT INTO approvals (id, job_id, kind, title, target, summary, action_hash, artifact_id, decision, created_at, decided_at, expires_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)
+    INSERT INTO approvals (id, job_id, kind, title, target, summary, action_hash, artifact_id, decision, always_allow_scope, always_allow_label, always_allow_schedules, created_at, decided_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?)
   `)
   const updateApprovalDecision = db.prepare('UPDATE approvals SET decision = ?, decided_at = ? WHERE id = ?')
+  const selectApprovalRuleByScope = db.prepare('SELECT * FROM approval_rules WHERE scope_key = ?')
+  const listApprovalRulesStmt = db.prepare('SELECT * FROM approval_rules ORDER BY created_at DESC')
+  const upsertApprovalRuleStmt = db.prepare(`
+    INSERT INTO approval_rules (id, scope_key, kind, label, allow_in_schedules, created_by, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(scope_key) DO UPDATE SET
+      kind = excluded.kind,
+      label = excluded.label,
+      allow_in_schedules = excluded.allow_in_schedules,
+      created_by = excluded.created_by,
+      created_at = excluded.created_at
+  `)
+  const deleteApprovalRuleStmt = db.prepare('DELETE FROM approval_rules WHERE id = ?')
+  const deleteAllApprovalRulesStmt = db.prepare('DELETE FROM approval_rules')
 
   interface ActiveJobState {
     job: Job
@@ -442,6 +487,24 @@ export function createTimeline(options: {
   }
 
   function createApproval(job: Job, request: ActionRequest): Promise<boolean> {
+    const scopeKey = request.alwaysAllow?.scopeKey?.trim() || null
+    const scopeLabel = request.alwaysAllow?.label?.trim() || null
+    const allowInSchedules = request.alwaysAllow?.allowInSchedules === true
+
+    if (scopeKey) {
+      const rule = selectApprovalRuleByScope.get(scopeKey) as unknown as ApprovalRuleRow | undefined
+      if (rule && (job.source !== 'schedule' || rule.allow_in_schedules === 1)) {
+        recordAudit(db, 'system', 'approval.auto_allowed_by_rule', {
+          ruleId: rule.id,
+          scopeKey: rule.scope_key,
+          label: rule.label,
+          target: request.target,
+          source: job.source ?? 'user',
+        }, { jobId: job.id })
+        return Promise.resolve(true)
+      }
+    }
+
     const now = Date.now()
     const approvalId = randomUUID()
     let artifactId: string | null = null
@@ -460,6 +523,9 @@ export function createTimeline(options: {
       request.summary,
       request.actionHash,
       artifactId,
+      scopeKey,
+      scopeLabel,
+      allowInSchedules ? 1 : 0,
       now,
       expiresAt,
     )
@@ -474,6 +540,11 @@ export function createTimeline(options: {
       actionHash: request.actionHash,
       artifactId,
       decision: null,
+      ...(scopeKey && scopeLabel ? {
+        alwaysAllowScope: scopeKey,
+        alwaysAllowLabel: scopeLabel,
+        alwaysAllowSchedules: allowInSchedules,
+      } : {}),
       createdAt: now,
       decidedAt: null,
       expiresAt,
@@ -1101,7 +1172,7 @@ export function createTimeline(options: {
     }
   }
 
-  function decide(approvalId: string, decision: 'allow' | 'deny', actionHash: string, actor = 'owner') {
+  function decide(approvalId: string, decision: 'allow' | 'deny', actionHash: string, actor = 'owner', alwaysAllow = false) {
     const entry = pending.get(approvalId)
     const current = entry ? activeJobs.get(entry.approval.jobId) : undefined
     const job = current?.job
@@ -1118,7 +1189,29 @@ export function createTimeline(options: {
     entry.approval.decision = decision
     entry.approval.decidedAt = now
     updateApprovalDecision.run(decision, now, approvalId)
-    recordAudit(db, actor, 'approval.decided', { decision, target: entry.approval.target }, { jobId: job.id, approvalId })
+    let savedRuleScope: string | null = null
+    if (decision === 'allow' && alwaysAllow && entry.approval.alwaysAllowScope && entry.approval.alwaysAllowLabel) {
+      upsertApprovalRuleStmt.run(
+        randomUUID(),
+        entry.approval.alwaysAllowScope,
+        entry.approval.kind,
+        entry.approval.alwaysAllowLabel,
+        entry.approval.alwaysAllowSchedules ? 1 : 0,
+        actor,
+        now,
+      )
+      savedRuleScope = entry.approval.alwaysAllowScope
+      recordAudit(db, actor, 'approval.rule_created', {
+        scopeKey: entry.approval.alwaysAllowScope,
+        label: entry.approval.alwaysAllowLabel,
+        allowInSchedules: Boolean(entry.approval.alwaysAllowSchedules),
+      }, { jobId: job.id, approvalId })
+    }
+    recordAudit(db, actor, 'approval.decided', {
+      decision,
+      target: entry.approval.target,
+      ...(savedRuleScope ? { alwaysAllowScope: savedRuleScope } : {}),
+    }, { jobId: job.id, approvalId })
     emit({
       type: 'approval.decided',
       data: { jobId: job.id, approvalId, decision, decidedAt: now },
@@ -1128,6 +1221,28 @@ export function createTimeline(options: {
       transition(job, 'running', null)
     }
     entry.resolve(decision === 'allow')
+  }
+
+  function listApprovalRules(): ApprovalRule[] {
+    return (listApprovalRulesStmt.all() as unknown as ApprovalRuleRow[]).map(rowToApprovalRule)
+  }
+
+  function deleteApprovalRule(id: string, actor = 'owner'): boolean {
+    const info = deleteApprovalRuleStmt.run(id)
+    if (info.changes > 0) {
+      recordAudit(db, actor, 'approval.rule_revoked', { id })
+      return true
+    }
+    return false
+  }
+
+  function revokeAllApprovalRules(actor = 'owner'): number {
+    const info = deleteAllApprovalRulesStmt.run()
+    const count = Number(info.changes ?? 0)
+    if (count > 0) {
+      recordAudit(db, actor, 'approval.rules_revoked_all', { count })
+    }
+    return count
   }
 
   function eventsSince(afterId: number): NumberedStreamEvent[] | null {
@@ -1184,6 +1299,9 @@ export function createTimeline(options: {
     page,
     dailyIndex,
     listPendingApprovals,
+    listApprovalRules,
+    deleteApprovalRule,
+    revokeAllApprovalRules,
     getArtifact,
     saveMediaArtifact: (
       jobId: string,

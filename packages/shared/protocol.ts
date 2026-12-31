@@ -260,6 +260,16 @@ export type ToolActivity = {
 
 export type ApprovalDecision = 'allow' | 'deny' | 'expired'
 
+export type ApprovalRule = {
+  id: string
+  scopeKey: string
+  kind: ActionKind
+  label: string
+  allowInSchedules: boolean
+  createdBy: string
+  createdAt: number
+}
+
 export type Approval = {
   id: string
   jobId: string
@@ -270,6 +280,9 @@ export type Approval = {
   actionHash: string
   artifactId: string | null
   decision: ApprovalDecision | null
+  alwaysAllowScope?: string | null
+  alwaysAllowLabel?: string | null
+  alwaysAllowSchedules?: boolean
   createdAt: number
   decidedAt: number | null
   expiresAt: number

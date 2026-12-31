@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowDown, Check, CircleStop, Clock, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, RotateCcw, ShieldQuestion, X,
+  ArrowDown, Check, CircleStop, Clock, Code2, CornerDownRight, Download, Eye, FileText, Globe, History, RotateCcw, ShieldCheck, ShieldQuestion, X,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -10,6 +10,7 @@ import {
   computeTimelineBrowserPlan,
   extractHost,
   isJobActive,
+  shouldUseLiveBrowserFrame,
   type AggregatedBrowserCard,
   type TurnBrowserPlan,
 } from './browser-cards.ts'
@@ -95,7 +96,7 @@ export type OpenBrowserTarget = {
   openInNewTab?: boolean
 }
 
-function AggregatedBrowserCardView({ jobId, plan, active, liveFrame, isLiveStreaming, forceShowBrowserCard, multiActiveBrowsers, getArtifact, onOpenBrowserPreview }: {
+function AggregatedBrowserCardView({ jobId, plan, active, liveFrame, isLiveStreaming, forceShowBrowserCard, multiActiveBrowsers, allowUnboundLive, getArtifact, onOpenBrowserPreview }: {
   jobId: string
   plan: TurnBrowserPlan
   active: boolean
@@ -103,6 +104,7 @@ function AggregatedBrowserCardView({ jobId, plan, active, liveFrame, isLiveStrea
   isLiveStreaming?: boolean
   forceShowBrowserCard?: boolean
   multiActiveBrowsers?: boolean
+  allowUnboundLive?: boolean
   getArtifact: GetArtifact
   onOpenBrowserPreview?: (target?: OpenBrowserTarget) => void
 }) {
@@ -134,20 +136,32 @@ function AggregatedBrowserCardView({ jobId, plan, active, liveFrame, isLiveStrea
     }
     if (plan.cards[0]) return plan.cards[0]
     if (active && forceShowBrowserCard) {
-      const hasLiveUrl = !!(liveFrame && liveFrame.url && liveFrame.url !== 'about:blank')
+      if (allowUnboundLive && liveFrame && liveFrame.url && liveFrame.url !== 'about:blank') {
+        return {
+          key: `live:${liveFrame.tabId || jobId}`,
+          tabId: liveFrame.tabId ?? null,
+          pageUrl: liveFrame.url,
+          host: extractHost(liveFrame.url),
+          title: liveFrame.title || null,
+          artifact: null,
+          visitCount: 1,
+          lastVisitedAt: liveFrame.timestamp,
+        }
+      }
+      // Do NOT hijack a pre-existing tab from an earlier/parallel job before this job creates its own tab artifact.
       return {
-        key: `live:${liveFrame?.tabId || jobId}`,
-        tabId: hasLiveUrl ? (liveFrame!.tabId ?? null) : null,
-        pageUrl: hasLiveUrl ? liveFrame!.url : null,
-        host: hasLiveUrl ? extractHost(liveFrame!.url) : '',
-        title: hasLiveUrl ? (liveFrame!.title || null) : null,
+        key: `pending:${jobId}`,
+        tabId: null,
+        pageUrl: null,
+        host: '',
+        title: null,
         artifact: null,
-        visitCount: 1,
-        lastVisitedAt: hasLiveUrl ? liveFrame!.timestamp : 0,
+        visitCount: 0,
+        lastVisitedAt: 0,
       }
     }
     return null
-  }, [plan.cards, active, forceShowBrowserCard, liveFrame?.tabId, liveFrame?.url, liveFrame?.title, liveFrame?.timestamp, jobId])
+  }, [plan.cards, active, forceShowBrowserCard, allowUnboundLive, liveFrame?.tabId, liveFrame?.url, liveFrame?.title, liveFrame?.timestamp, jobId])
 
   const artifact = selected?.artifact ?? null
 
@@ -173,14 +187,14 @@ function AggregatedBrowserCardView({ jobId, plan, active, liveFrame, isLiveStrea
 
   if (!selected) return null
 
-  const liveMatchesTab = active
-    && !!liveFrame
-    && !!liveFrame.src
-    && liveFrame.url !== 'about:blank'
-    && (multiActiveBrowsers
-      ? (!!selected.tabId && !!liveFrame.tabId && liveFrame.tabId === selected.tabId)
-      : (!selected.tabId || !liveFrame.tabId || liveFrame.tabId === selected.tabId))
-  const useLive = liveMatchesTab && (!artifact || isLiveStreaming || liveFrame.timestamp >= artifact.createdAt)
+  const liveMatchesTab = shouldUseLiveBrowserFrame({
+    active,
+    selected,
+    liveFrame,
+    multiActiveBrowsers,
+    allowUnboundLive,
+  })
+  const useLive = liveMatchesTab && (!artifact || isLiveStreaming || liveFrame!.timestamp >= artifact.createdAt)
   const displaySrc = useLive ? liveFrame!.src : src
   const displayUrl = (useLive && liveFrame?.url) ? liveFrame.url : (selected.pageUrl || artifact?.pageUrl || null)
   const displayTitle = (useLive && liveFrame?.title)
@@ -254,7 +268,7 @@ function Permission({ item, waiting, post, getArtifact }: {
   const [content, setContent] = useState<string | null>(null)
   const [mimeType, setMimeType] = useState<string>('')
   const [loadingArtifact, setLoadingArtifact] = useState(false)
-  const decisionKeyRef = useRef<{ decision: 'allow' | 'deny'; key: string } | null>(null)
+  const decisionKeyRef = useRef<{ decision: 'allow' | 'deny'; alwaysAllow: boolean; key: string } | null>(null)
 
   const pending = waiting && !item.decision
   const result = item.decision === 'allow'
@@ -278,14 +292,18 @@ function Permission({ item, waiting, post, getArtifact }: {
     return () => { cancelled = true }
   }, [expanded, item.artifactId, content, getArtifact])
 
-  const decide = async (decision: 'allow' | 'deny') => {
+  const decide = async (decision: 'allow' | 'deny', alwaysAllow = false) => {
     setBusy(true)
-    if (!decisionKeyRef.current || decisionKeyRef.current.decision !== decision) {
-      decisionKeyRef.current = { decision, key: requestId() }
+    if (
+      !decisionKeyRef.current
+      || decisionKeyRef.current.decision !== decision
+      || decisionKeyRef.current.alwaysAllow !== alwaysAllow
+    ) {
+      decisionKeyRef.current = { decision, alwaysAllow, key: requestId() }
     }
     await post(
       '/approvals/' + item.id,
-      { decision, actionHash: item.actionHash },
+      { decision, actionHash: item.actionHash, ...(alwaysAllow ? { alwaysAllow: true } : {}) },
       decisionKeyRef.current.key,
     )
     setBusy(false)
@@ -295,6 +313,7 @@ function Permission({ item, waiting, post, getArtifact }: {
     || item.target.startsWith('credential://')
     || item.summary.includes('15 分钟')
   const allowLabel = isTimedGrant ? '允许 15 分钟' : '仅允许本次'
+  const canAlwaysAllow = Boolean(item.alwaysAllowScope && item.alwaysAllowLabel)
 
   return <details className="permission" open={pending}>
     <summary><ShieldQuestion size={17} />{pending ? '请确认 · ' : result + ' · '}<bdi>{item.title}</bdi></summary>
@@ -324,6 +343,11 @@ function Permission({ item, waiting, post, getArtifact }: {
     </div>}
     {pending && <div className="choices">
       <button disabled={busy} onClick={() => decide('deny')}><X size={15} />拒绝</button>
+      {canAlwaysAllow && (
+        <button className="secondary approval-always-inline" disabled={busy} onClick={() => decide('allow', true)}>
+          <ShieldCheck size={15} />{item.alwaysAllowLabel}
+        </button>
+      )}
       <button className="primary" disabled={busy} onClick={() => decide('allow')}><Check size={15} />{allowLabel}</button>
     </div>}
   </details>
@@ -453,7 +477,7 @@ function QuestionAttachments({ items }: { items: JobAttachment[] }) {
   </div>
 }
 
-const Turn = memo(function Turn({ job, annotation, highlighted, activities, steers, browserPlan, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard, multiActiveBrowsers }: {
+const Turn = memo(function Turn({ job, annotation, highlighted, activities, steers, browserPlan, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, isLiveStreaming, forceShowBrowserCard, multiActiveBrowsers, allowUnboundLive }: {
   job: Job
   annotation: TimelineTurnAnnotation
   highlighted: boolean
@@ -467,6 +491,7 @@ const Turn = memo(function Turn({ job, annotation, highlighted, activities, stee
   isLiveStreaming?: boolean
   forceShowBrowserCard?: boolean
   multiActiveBrowsers?: boolean
+  allowUnboundLive?: boolean
 }) {
   const [busy, setBusy] = useState(false)
   const [retrying, setRetrying] = useState(false)
@@ -548,6 +573,7 @@ const Turn = memo(function Turn({ job, annotation, highlighted, activities, stee
           isLiveStreaming={isLiveStreaming}
           forceShowBrowserCard={forceShowBrowserCard}
           multiActiveBrowsers={multiActiveBrowsers}
+          allowUnboundLive={allowUnboundLive}
           getArtifact={getArtifact}
           onOpenBrowserPreview={onOpenBrowserPreview}
         />
@@ -582,7 +608,7 @@ const FALLBACK_ANNOTATION: TimelineTurnAnnotation = {
   timeLabel: '',
 }
 
-export function Timeline({ jobs, userTimeZone, activities, steers, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobIds, focusTarget, detachedHistory, onBackToLatest }: {
+export function Timeline({ jobs, userTimeZone, activities, steers, hasMore, loadingMore, loadMore, post, getArtifact, onOpenBrowserPreview, liveBrowserFrame, browserStreaming, activeBrowserJobIds, interactionBrowserJobId, focusTarget, detachedHistory, onBackToLatest }: {
   jobs: Job[]
   userTimeZone?: string | null
   activities: Record<string, ToolActivity[]>
@@ -596,6 +622,7 @@ export function Timeline({ jobs, userTimeZone, activities, steers, hasMore, load
   liveBrowserFrame?: LiveBrowserFrame | null
   browserStreaming?: boolean
   activeBrowserJobIds?: ReadonlySet<string> | null
+  interactionBrowserJobId?: string | null
   focusTarget?: { jobId: string; nonce: number } | null
   detachedHistory?: boolean
   onBackToLatest?: () => void
@@ -664,6 +691,7 @@ export function Timeline({ jobs, userTimeZone, activities, steers, hasMore, load
             isLiveStreaming={!!activeBrowserJobIds?.has(job.id) && !!browserStreaming}
             forceShowBrowserCard={!!activeBrowserJobIds?.has(job.id)}
             multiActiveBrowsers={multiActiveBrowsers}
+            allowUnboundLive={interactionBrowserJobId === job.id}
           />
         ))}
       </div>

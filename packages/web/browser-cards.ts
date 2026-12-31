@@ -32,6 +32,31 @@ export function isJobActive(status: Job['status']): boolean {
   return status === 'queued' || status === 'running' || status === 'waiting'
 }
 
+/**
+ * Prevents stale tabs from earlier or parallel jobs (e.g. a leftover weibo.com tab from an earlier
+ * scheduled run) from bleeding into an active job's browser preview card before this job owns a tab.
+ */
+export function shouldUseLiveBrowserFrame(input: {
+  active: boolean
+  selected: Pick<AggregatedBrowserCard, 'tabId' | 'host'> | null
+  liveFrame?: { src?: string | null; url?: string | null; tabId?: string | null } | null
+  multiActiveBrowsers?: boolean
+  allowUnboundLive?: boolean
+}): boolean {
+  const { active, selected, liveFrame, multiActiveBrowsers, allowUnboundLive } = input
+  if (!active || !selected || !liveFrame || !liveFrame.src) return false
+  if (!liveFrame.url || liveFrame.url === 'about:blank') return false
+  if (allowUnboundLive) return true
+  if (selected.tabId && liveFrame.tabId) {
+    return selected.tabId === liveFrame.tabId
+  }
+  if (!multiActiveBrowsers && !selected.tabId && selected.host) {
+    const liveHost = extractHost(liveFrame.url)
+    return !!liveHost && liveHost === selected.host
+  }
+  return false
+}
+
 function isInternalErrorUrl(url?: string | null): boolean {
   return !!url && /^(chrome|chrome-error|devtools|edge):\/\//i.test(url.trim())
 }

@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import {
-  Archive, Brain, Check, Clock, Copy, ExternalLink, GitBranch, Loader2, Pause, Play, Plug, Plus, RefreshCw, ShieldAlert, Trash2, Zap,
+  Archive, Brain, Check, Clock, Copy, ExternalLink, GitBranch, Loader2, Pause, Play, Plug, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2, Zap,
 } from 'lucide-react'
 import type {
-  AccessLevel, CompactionRecord, ConnectorEntry, ConnectorTriggerEntry, GitHubDeviceFlowState, GitHubTriggerEventKind, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ScheduleEntry, ScheduleKind, ScheduleMisfirePolicy, SecretEntry,
+  AccessLevel, ApprovalRule, CompactionRecord, ConnectorEntry, ConnectorTriggerEntry, GitHubDeviceFlowState, GitHubTriggerEventKind, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ScheduleEntry, ScheduleKind, ScheduleMisfirePolicy, SecretEntry,
 } from '../shared/protocol.ts'
 import type { Post } from './client.ts'
 
@@ -190,6 +190,7 @@ export function ConnectorsView({ post, listVaultAndMcp, getGitHubDeviceFlow, emb
   listVaultAndMcp: () => Promise<{
     secrets: SecretEntry[]
     grants: LiveGrant[]
+    approvalRules?: ApprovalRule[]
     servers: McpServerEntry[]
     connectors?: ConnectorEntry[]
     triggers?: ConnectorTriggerEntry[]
@@ -200,6 +201,7 @@ export function ConnectorsView({ post, listVaultAndMcp, getGitHubDeviceFlow, emb
 }) {
   const [secretsList, setSecretsList] = useState<SecretEntry[]>([])
   const [grants, setGrants] = useState<LiveGrant[]>([])
+  const [approvalRules, setApprovalRules] = useState<ApprovalRule[]>([])
   const [servers, setServers] = useState<McpServerEntry[]>([])
   const [connectorsList, setConnectorsList] = useState<ConnectorEntry[]>([])
   const [triggersList, setTriggersList] = useState<ConnectorTriggerEntry[]>([])
@@ -252,6 +254,7 @@ export function ConnectorsView({ post, listVaultAndMcp, getGitHubDeviceFlow, emb
     const data = await listVaultAndMcp()
     setSecretsList(data.secrets)
     setGrants(data.grants)
+    setApprovalRules(data.approvalRules ?? [])
     setServers(data.servers)
     const nextConns = data.connectors ?? []
     setConnectorsList(nextConns)
@@ -775,6 +778,30 @@ export function ConnectorsView({ post, listVaultAndMcp, getGitHubDeviceFlow, emb
         </form>
       </section>
     )}
+
+    <section className="card" style={{ marginBottom: embedded ? 0 : 14 }}>
+      <div className="card-head">
+        <div>
+          <h3><ShieldCheck size={15} style={{ verticalAlign: -2, marginRight: 6 }} />永久信任规则（始终允许 · {approvalRules.length}）</h3>
+          <p className="tab-hint">在审批弹窗中点选「始终允许」后生效，仅覆盖精确作用域，可随时一键收回。</p>
+        </div>
+        {approvalRules.length > 0 && (
+          <button type="button" className="mini danger" onClick={async () => { await post('/approval-rules/revoke-all'); await load() }}>一键收回全部</button>
+        )}
+      </div>
+      <ul className="device-list" style={{ marginTop: 8 }}>
+        {approvalRules.length === 0 && <li><small>暂无永久信任规则。</small></li>}
+        {approvalRules.map(r => <li key={r.id}>
+          <div style={{ minWidth: 0 }}>
+            <strong>{r.label}</strong>
+            <small>
+              {r.scopeKey} · {r.allowInSchedules ? '对话与定时任务生效' : '仅交互对话生效（定时任务不继承）'} · {formatShortLocal(r.createdAt)}
+            </small>
+          </div>
+          <button type="button" className="mini danger" onClick={async () => { await post(`/approval-rules/${encodeURIComponent(r.id)}/delete`); await load() }}>收回</button>
+        </li>)}
+      </ul>
+    </section>
 
     <section className="card" style={{ marginBottom: embedded ? 0 : 14 }}>
       <div className="card-head">

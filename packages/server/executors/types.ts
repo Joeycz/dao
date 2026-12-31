@@ -9,6 +9,12 @@ export interface ActionRequest {
   artifactContent?: string
   artifactMimeType?: string
   actionHash: string
+  /** Optional server-defined scoped Always-Allow offer; client can never forge a scope. */
+  alwaysAllow?: {
+    scopeKey: string
+    label: string
+    allowInSchedules?: boolean
+  }
 }
 
 export interface ExecutorHooks {
