@@ -159,6 +159,7 @@ test('Web 配对、分页加载、断线重发、增量流式、懒加载审批�
   // Global approval modal pops up automatically + header pill reflects 1 pending approval.
   await t.waitFor(() => assert.ok(get('.approval-modal')))
   assert.match(get('.pending-approval-pill')?.textContent ?? '', /1 条待审核/)
+  assert.equal(get('.approval-modal-decisions .approval-always-btn'), null)
   // Minimize global modal without denying, verify pill persists and reopens modal cleanly.
   get('.approval-modal [aria-label="暂时收起"]').click()
   await t.waitFor(() => assert.ok(!get('.approval-modal')))
@@ -597,4 +598,93 @@ test('shouldUseLiveBrowserFrame prevents leftover tabs from earlier/parallel job
     liveFrame: localFrame,
     multiActiveBrowsers: false,
   }), true)
+})
+
+test('GlobalApprovalModal places Always Allow inside unified bottom decision bar and clicking it saves the rule', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dao-web-always-ui-'))
+  const config = configuration({ DAO_HOME: home, DEEPSEEK_API_KEY: 'test' })
+  const app = createApp(config, {
+    executor: {
+      id: 'pi',
+      displayName: 'Pi',
+      async run(_input, hooks) {
+        const ok = await hooks.approve({
+          kind: 'connector.action',
+          title: '推送分支到 GitHub · Joeycz/keyofsi',
+          target: 'github:git:push:Joeycz/keyofsi:main',
+          summary: '即将直接推送到默认分支 Joeycz/keyofsi@main',
+          actionHash: computeActionHash({ kind: 'connector.action', target: 'github:git:push:Joeycz/keyofsi:main', content: 'push' }),
+          alwaysAllow: {
+            scopeKey: 'github:push:joeycz/keyofsi:main',
+            label: '始终允许直推 Joeycz/keyofsi@main',
+            allowInSchedules: false,
+          },
+        })
+        hooks.onText(ok ? 'pushed' : 'denied')
+      },
+    },
+  })
+  const dist = join(import.meta.dirname, '../packages/web/dist')
+  const { window } = new JSDOM(readFileSync(join(dist, 'index.html'), 'utf8'), {
+    runScripts: 'outside-only', url: config.origin.href,
+  })
+  t.after(async () => {
+    window.close()
+    await app.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  let cookie = ''
+  async function request(url: string, options?: { method?: string; headers?: Record<string, string>; body?: string }) {
+    const result = await app.inject({
+      method: (options?.method as 'GET' | 'POST') ?? (options?.body ? 'POST' : 'GET'),
+      url,
+      headers: { ...options?.headers, host: config.origin.host, cookie },
+      payload: options?.body,
+    })
+    if (result.cookies.length) cookie = 'dao_session=' + result.cookies[0]!.value
+    return Response.json(result.json(), { status: result.statusCode })
+  }
+  let events: Stream
+  class Stream extends window.EventTarget {
+    url: string
+    constructor(url: string) { super(); this.url = url; events = this }
+    close() {}
+  }
+  Object.assign(window, { fetch: request, EventSource: Stream })
+  const get = (selector: string) => window.document.querySelector<HTMLElement>(selector)!
+  window.eval(readFileSync(join(dist, get('script').getAttribute('src')!), 'utf8'))
+  const type = (element: HTMLElement, value: string) => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value')!.set!.call(element, value)
+    element.dispatchEvent(new window.Event('input', { bubbles: true }))
+  }
+
+  await t.waitFor(() => assert.ok(get('#token')))
+  type(get('#token'), app.dao.auth.bootstrapCode!)
+  get('.pair button.primary').click()
+  await t.waitFor(() => assert.ok(get('textarea')))
+
+  type(get('textarea'), '推送更新')
+  get('.composer button').click()
+
+  let job: { id: string; approvals: { id: string }[] }
+  await t.waitFor(async () => {
+    const page = await (await request('/api/jobs?limit=30')).json()
+    job = page.jobs[0]
+    assert.equal(job?.approvals.length, 1)
+  })
+  events!.dispatchEvent(new window.MessageEvent('job.created', { data: JSON.stringify(job!) }))
+
+  await t.waitFor(() => assert.ok(get('.approval-modal-decisions .approval-always-btn')))
+  assert.equal(get('.approval-always-row'), null)
+  const decisionBtns = [...window.document.querySelectorAll('.approval-modal-decisions button')].map(b => b.textContent?.trim())
+  assert.deepEqual(decisionBtns, ['拒绝', '始终允许', '仅允许本次'])
+  assert.match(get('.approval-modal-footer .approval-scope-footnote')?.textContent ?? '', /直推 Joeycz\/keyofsi@main/)
+
+  get('.approval-modal-decisions .approval-always-btn').click()
+  await t.waitFor(async () => {
+    const rules = await (await request('/api/approval-rules')).json() as { rules: Array<{ scopeKey: string }> }
+    assert.equal(rules.rules.length, 1)
+    assert.equal(rules.rules[0]!.scopeKey, 'github:push:joeycz/keyofsi:main')
+  })
 })

@@ -1197,7 +1197,8 @@ summary svg { margin: 0 6px; vertical-align: middle; color: var(--accent) }
 .artifact-md .reply > :first-child { margin-top: 0 }
 .artifact-md .reply > :last-child { margin-bottom: 0 }
 .permission pre { max-height: 32dvh; white-space: pre-wrap; margin: 6px 0 }
-.choices { display: flex; gap: 6px; justify-content: flex-end; margin-top: 12px }
+.choices { display: flex; gap: 8px; justify-content: flex-end; align-items: center; flex-wrap: wrap; margin-top: 12px }
+.choices button { min-height: 36px; padding: 0 13px; border-radius: 10px }
 .load-more { display: flex; justify-content: center; padding: 6px 0 12px }
 .load-more button { background: var(--surface); border: 1px solid var(--line); font-size: 13px; color: var(--muted) }
 
@@ -1253,15 +1254,22 @@ dd { text-align: right; overflow-wrap: anywhere }
 .approval-modal-mode { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--primary); background: transparent; border: 0; padding: 4px 6px; border-radius: 6px; cursor: pointer }
 .approval-modal-toggle:hover,
 .approval-modal-mode:hover { background: var(--tint) }
-.approval-modal-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 6px; border-top: 1px solid var(--line); flex-wrap: wrap }
-.approval-modal-decisions { display: flex; align-items: center; gap: 8px; margin-left: auto }
-.approval-modal-decisions button { min-height: 38px; padding: 0 14px }
-.approval-always-row { display: flex; flex-direction: column; gap: 5px; padding-top: 6px; border-top: 1px dashed var(--line) }
-.approval-always-btn { width: 100%; justify-content: center; min-height: 38px; border-color: color-mix(in srgb, var(--primary) 38%, var(--line)); color: var(--primary); font-weight: 500 }
-.approval-always-btn:hover:not(:disabled) { background: var(--tint) }
-.approval-always-hint { font-size: 11.5px; color: var(--muted); line-height: 1.45 }
-.approval-always-inline { color: var(--primary); border-color: color-mix(in srgb, var(--primary) 38%, var(--line)) }
+.approval-modal-footer { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line) }
+.approval-modal-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+.approval-defer-btn { min-height: 36px; padding: 0 8px; font-size: 13px; color: var(--muted); background: transparent; border: 0; border-radius: 8px }
+.approval-defer-btn:enabled:hover { background: var(--tint); color: var(--ink) }
+.approval-modal-decisions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto }
+.approval-modal-decisions button { min-height: 38px; padding: 0 14px; border-radius: 10px; font-weight: 500; white-space: nowrap }
+.approval-modal-decisions button.primary,
+.approval-modal-decisions button.approval-always-btn,
+.choices button.primary,
+.choices button.approval-always-btn { font-weight: 600 }
+button.approval-always-btn { background: var(--tint); border: 1px solid color-mix(in srgb, var(--primary) 42%, var(--line)); color: var(--primary) }
+button.approval-always-btn:enabled:hover { background: color-mix(in srgb, var(--primary) 18%, var(--surface)); border-color: var(--primary) }
+.approval-scope-footnote { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.5; overflow-wrap: anywhere }
+.permission .approval-scope-footnote { margin-top: 8px }
 .danger-outline { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, var(--line)) }
+.danger-outline:enabled:hover { background: color-mix(in srgb, var(--warning) 10%, var(--surface)); border-color: var(--warning) }
 .pending-approval-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--warning); background: color-mix(in srgb, var(--warning) 11%, var(--surface)); border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--line)); border-radius: 999px; min-height: 30px; padding: 0 11px; cursor: pointer; white-space: nowrap }
 .pending-approval-pill:hover { background: color-mix(in srgb, var(--warning) 18%, var(--surface)) }
 .browser-modal { width: min(1340px, 96vw); max-height: 96dvh; padding: 14px 18px }

@@ -255,6 +255,12 @@ function AggregatedBrowserCardView({ jobId, plan, active, liveFrame, isLiveStrea
   </div>
 }
 
+export function formatAlwaysAllowScope(label?: string | null): string {
+  const clean = (label || '').trim()
+  if (!clean) return ''
+  return clean.replace(/^始终允许\s*/, '') || clean
+}
+
 function Permission({ item, waiting, post, getArtifact }: {
   item: Approval
   waiting: boolean
@@ -341,15 +347,31 @@ function Permission({ item, waiting, post, getArtifact }: {
               : <pre dir="ltr">{content}</pre>
       )}
     </div>}
-    {pending && <div className="choices">
-      <button disabled={busy} onClick={() => decide('deny')}><X size={15} />拒绝</button>
+    {pending && <>
+      <div className="choices">
+        <button type="button" className="secondary danger-outline" disabled={busy} onClick={() => decide('deny')}><X size={15} />拒绝</button>
+        {canAlwaysAllow && (
+          <button
+            type="button"
+            className="approval-always-btn"
+            title={item.alwaysAllowLabel ?? undefined}
+            disabled={busy}
+            onClick={() => decide('allow', true)}
+          >
+            <ShieldCheck size={15} />始终允许
+          </button>
+        )}
+        <button type="button" className="primary" disabled={busy} onClick={() => decide('allow')}><Check size={15} />{allowLabel}</button>
+      </div>
       {canAlwaysAllow && (
-        <button className="secondary approval-always-inline" disabled={busy} onClick={() => decide('allow', true)}>
-          <ShieldCheck size={15} />{item.alwaysAllowLabel}
-        </button>
+        <p className="approval-scope-footnote">
+          「始终允许」范围：{formatAlwaysAllowScope(item.alwaysAllowLabel)}
+          {item.alwaysAllowSchedules
+            ? ' · 可在「设置 → 扩展」随时收回'
+            : ' · 仅对你发起的对话生效（后台定时任务不继承），可在「设置 → 扩展」随时收回'}
+        </p>
       )}
-      <button className="primary" disabled={busy} onClick={() => decide('allow')}><Check size={15} />{allowLabel}</button>
-    </div>}
+    </>}
   </details>
 }
 

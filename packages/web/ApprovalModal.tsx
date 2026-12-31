@@ -4,7 +4,7 @@ import {
 } from 'lucide-react'
 import type { ActionKind, PendingApprovalItem } from '../shared/protocol.ts'
 import { requestId, type GetArtifact, type Post } from './client.ts'
-import { Reply } from './Timeline.tsx'
+import { formatAlwaysAllowScope, Reply } from './Timeline.tsx'
 
 const ACTION_KIND_LABELS: Record<ActionKind, string> = {
   'file.write': '文件写入',
@@ -201,51 +201,54 @@ export function GlobalApprovalModal({
           </div>
         )}
 
-        {canAlwaysAllow && (
-          <div className="approval-always-row">
+        <div className="approval-modal-footer">
+          <div className="approval-modal-actions">
             <button
               type="button"
-              className="secondary approval-always-btn"
+              className="approval-defer-btn"
               disabled={busy}
-              onClick={() => void decide('allow', true)}
+              onClick={() => onMinimize(items.map(x => x.id))}
             >
-              <ShieldCheck size={15} />{item.alwaysAllowLabel}
+              稍后处理
             </button>
-            <small className="approval-always-hint">
+            <div className="approval-modal-decisions">
+              <button
+                type="button"
+                className="secondary danger-outline"
+                disabled={busy}
+                onClick={() => void decide('deny')}
+              >
+                <X size={15} />拒绝
+              </button>
+              {canAlwaysAllow && (
+                <button
+                  type="button"
+                  className="approval-always-btn"
+                  title={item.alwaysAllowLabel ?? undefined}
+                  disabled={busy}
+                  onClick={() => void decide('allow', true)}
+                >
+                  <ShieldCheck size={15} />始终允许
+                </button>
+              )}
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide('allow')}
+              >
+                <Check size={15} />{busy ? '提交中…' : allowLabel}
+              </button>
+            </div>
+          </div>
+          {canAlwaysAllow && (
+            <p className="approval-scope-footnote">
+              「始终允许」范围：{formatAlwaysAllowScope(item.alwaysAllowLabel)}
               {item.alwaysAllowSchedules
-                ? '可在「设置 → 扩展 → 永久信任规则」随时收回。'
-                : '仅对你发起的对话生效，后台定时任务不会继承，可在「设置 → 扩展」随时收回。'}
-            </small>
-          </div>
-        )}
-
-        <div className="approval-modal-actions">
-          <button
-            type="button"
-            className="secondary"
-            disabled={busy}
-            onClick={() => onMinimize(items.map(x => x.id))}
-          >
-            稍后处理
-          </button>
-          <div className="approval-modal-decisions">
-            <button
-              type="button"
-              className="secondary danger-outline"
-              disabled={busy}
-              onClick={() => void decide('deny')}
-            >
-              <X size={15} />拒绝
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={busy}
-              onClick={() => void decide('allow')}
-            >
-              <Check size={15} />{busy ? '提交中…' : allowLabel}
-            </button>
-          </div>
+                ? ' · 可在「设置 → 扩展」随时收回'
+                : ' · 仅对你发起的对话生效（后台定时任务不继承），可在「设置 → 扩展」随时收回'}
+            </p>
+          )}
         </div>
       </div>
     </div>
