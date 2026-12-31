@@ -725,7 +725,7 @@ function resources(appendPrompt: string[], mode: ExecutionMode, isSubRun = false
       mode === 'autonomous'
         ? '你在工作区 /workspace 与隔离开发沙箱内拥有充分自主执行权限，可直接使用 ls、find、grep、read、write、edit、deliver_file、bash（可自由安装用户态依赖、编译、测试、运行脚本）、memory_*、web_search/web_fetch 与 sub_run 完成任务；仅涉及不可逆高危/资金/越权操作时才需用户审批。生成正式报告、图片或文档后请调用 deliver_file 交付给用户直接预览下载。'
         : '你可以在工作区 /workspace 内自由使用 ls、find、grep、read、memory_* 与 sub_run；文件修改和 bash 命令需经用户审批后执行。生成正式文档后可调用 deliver_file 交付。'
-    }${browserGuide}${scheduleGuide}${githubGuide}${consumerStyleGuide}相互独立的只读文件读取或检索可在同一轮合并发起多个工具调用以减少往返；执行多步骤工具调用期间保持简洁，无需逐句播报中间过程；所有步骤完成后直接给出结构清晰、排版整洁的中文最终结论。遇到值得跨轮次记住的用户偏好、常用事实或关键约定时，主动使用 memory_save 记住。尊重用户的拒绝决定，如实报告执行结果。`
+    }${browserGuide}${scheduleGuide}${githubGuide}${consumerStyleGuide}执行重复性或复杂多步骤任务前，可先用 memory_search 检索或查看工作区已沉淀的经验指南以复用高效方案；相互独立的只读文件读取或检索可在同一轮合并发起多个工具调用以减少往返，批量数据抓取与核验优先合并为单次脚本执行，复杂独立调研可派发给 sub_run 以保持主上下文精简；执行多步骤工具调用期间保持简洁，无需逐句播报中间过程；所有步骤完成后直接给出结构清晰、排版整洁的中文最终结论。遇到值得跨轮次记住的用户偏好、常用事实或关键约定时，主动使用 memory_save 记住。尊重用户的拒绝决定，如实报告执行结果。`
   return {
     getExtensions: () => ({ runtime, extensions: [], errors: [] }),
     getSkills: () => ({ skills: [], diagnostics: [] }),

@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import {
-  Archive, Brain, Check, Clock, Copy, ExternalLink, GitBranch, Loader2, Pause, Play, Plug, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2, Zap,
+  Archive, Brain, Check, Clock, Copy, ExternalLink, GitBranch, Loader2, Pause, Play, Plug, Plus, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Trash2, Zap,
 } from 'lucide-react'
 import type {
-  AccessLevel, ApprovalRule, CompactionRecord, ConnectorEntry, ConnectorTriggerEntry, GitHubDeviceFlowState, GitHubTriggerEventKind, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ScheduleEntry, ScheduleKind, ScheduleMisfirePolicy, SecretEntry,
+  AccessLevel, ApprovalRule, CompactionRecord, ConnectorEntry, ConnectorTriggerEntry, GitHubDeviceFlowState, GitHubTriggerEventKind, LiveGrant, McpServerEntry, McpTransport, MemoryCategory, MemoryItem, ReflectionState, ScheduleEntry, ScheduleKind, ScheduleMisfirePolicy, SecretEntry,
 } from '../shared/protocol.ts'
 import type { Post } from './client.ts'
 
@@ -81,23 +81,66 @@ function memoryHeading(m: MemoryItem): string {
   return firstLine.length > 42 ? `${firstLine.slice(0, 42)}…` : (firstLine || '已保存的记忆')
 }
 
-export function MemoryView({ post, listMemories }: {
+const REFLECTION_STATUS_LABELS: Record<string, string> = {
+  updated: '已提炼更新',
+  skipped_no_signal: '运行平稳 · 无需更新',
+  skipped_unconfigured: '未连接 AI 服务',
+  failed: '本次未完成',
+}
+
+export function MemoryView({ post, listMemories, getReflection }: {
   post: Post
   listMemories: () => Promise<{ memories: MemoryItem[]; compactions: CompactionRecord[] }>
+  getReflection?: () => Promise<ReflectionState | null>
 }) {
   const [memories, setMemories] = useState<MemoryItem[]>([])
   const [compactions, setCompactions] = useState<CompactionRecord[]>([])
+  const [reflection, setReflection] = useState<ReflectionState | null>(null)
+  const [reflectBusy, setReflectBusy] = useState(false)
+  const [reflectTime, setReflectTime] = useState('23:30')
   const [filter, setFilter] = useState<MemoryCategory | 'all'>('all')
   const [cat, setCat] = useState<MemoryCategory>('user')
   const [content, setContent] = useState('')
 
   async function load() {
-    const data = await listMemories()
+    const [data, refState] = await Promise.all([
+      listMemories(),
+      getReflection ? getReflection() : Promise.resolve(null),
+    ])
     setMemories(data.memories)
     setCompactions(data.compactions)
+    if (refState) {
+      setReflection(refState)
+      setReflectTime(`${pad2(refState.config.hour)}:${pad2(refState.config.minute)}`)
+    }
   }
 
   useEffect(() => { void load() }, [])
+
+  async function handleToggleReflection() {
+    if (!reflection || reflectBusy) return
+    setReflectBusy(true)
+    const res = await post('/reflection/config', { enabled: !reflection.config.enabled })
+    if (res.status === 'ok') await load()
+    setReflectBusy(false)
+  }
+
+  async function handleReflectionTimeChange(nextVal: string) {
+    setReflectTime(nextVal)
+    const [hRaw, mRaw] = nextVal.split(':')
+    const hour = Math.max(0, Math.min(23, Number(hRaw) || 0))
+    const minute = Math.max(0, Math.min(59, Number(mRaw) || 0))
+    await post('/reflection/config', { hour, minute })
+    await load()
+  }
+
+  async function handleRunReflection() {
+    if (reflectBusy) return
+    setReflectBusy(true)
+    await post('/reflection/run', { force: true })
+    await load()
+    setReflectBusy(false)
+  }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault()
@@ -166,6 +209,94 @@ export function MemoryView({ post, listMemories }: {
             <button type="submit" className="primary full-btn"><Plus size={15} />记住这条信息</button>
           </form>
         </section>
+
+        {reflection && (
+          <section className="card">
+            <div className="card-head">
+              <h3><Sparkles size={15} style={{ verticalAlign: -2, marginRight: 6 }} />每日自省与经验沉淀</h3>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  type="button"
+                  className="mini"
+                  disabled={reflectBusy}
+                  onClick={() => void handleToggleReflection()}
+                >
+                  {reflection.config.enabled ? <><Pause size={12} />暂停</> : <><Play size={12} />开启</>}
+                </button>
+                <button
+                  type="button"
+                  className="mini primary"
+                  disabled={reflectBusy || reflection.running}
+                  onClick={() => void handleRunReflection()}
+                >
+                  {reflectBusy || reflection.running ? <><Loader2 size={12} className="spin" />复盘中…</> : <><RefreshCw size={12} />立即自省</>}
+                </button>
+              </div>
+            </div>
+            <p className="tab-hint" style={{ marginTop: 4 }}>
+              每天定时复盘近 24 小时失败、高步数与同类任务快慢对照，覆写精炼通用执行纪律，并按领域沉淀可检索经验（自动排除偶发网络限流，{reflection.config.staleDays} 天无更新自动清理）。
+            </p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8, flexWrap: 'wrap', fontSize: 12.5, color: 'var(--muted)' }}>
+              <span>状态：<strong style={{ color: 'var(--ink)' }}>{reflection.config.enabled ? '已开启' : '已暂停'}</strong></span>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                每日复盘时间
+                <input
+                  type="time"
+                  value={reflectTime}
+                  disabled={reflectBusy}
+                  onChange={e => void handleReflectionTimeChange(e.target.value)}
+                  style={{ border: '1px solid var(--line)', borderRadius: 6, padding: '2px 6px', fontSize: 12.5, background: 'var(--paper)', color: 'var(--ink)' }}
+                />
+              </label>
+            </div>
+            {reflection.lastRun && (
+              <div style={{ marginTop: 10, padding: '9px 11px', borderRadius: 10, background: 'var(--paper)', border: '1px solid var(--line)', fontSize: 12.5, lineHeight: 1.55 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <strong>上次复盘：{REFLECTION_STATUS_LABELS[reflection.lastRun.status] ?? reflection.lastRun.status}</strong>
+                  <span style={{ color: 'var(--muted)' }}>
+                    {formatShortLocal(reflection.lastRun.ranAt)} · 样本 {reflection.lastRun.analyzedJobs}（异常/对照 {reflection.lastRun.outlierCount}）
+                  </span>
+                </div>
+                <p style={{ marginTop: 4, color: 'var(--ink)' }}>{reflection.lastRun.summary}</p>
+                {reflection.lastRun.error && (
+                  <p style={{ marginTop: 3, color: 'var(--warning)' }}>{reflection.lastRun.error}</p>
+                )}
+                {reflection.lastRun.digestPreview && (
+                  <details style={{ marginTop: 6 }}>
+                    <summary style={{ fontSize: 12, color: 'var(--primary)' }}>查看当日体检摘要</summary>
+                    <pre style={{ marginTop: 6, fontSize: 11.5, maxHeight: 180, whiteSpace: 'pre-wrap' }}>{reflection.lastRun.digestPreview}</pre>
+                  </details>
+                )}
+              </div>
+            )}
+            {(reflection.generalPlaybook || reflection.domainPlaybooks.length > 0) && (
+              <ul className="device-list" style={{ marginTop: 10, maxHeight: 200 }}>
+                {reflection.generalPlaybook && (
+                  <li>
+                    <div>
+                      <strong>通用执行纪律（常驻核心）</strong>
+                      <small>{reflection.generalPlaybook.content}</small>
+                    </div>
+                    <button type="button" className="mini danger" onClick={() => void handleForget(reflection.generalPlaybook!.slug)}>
+                      <Trash2 size={13} />清除
+                    </button>
+                  </li>
+                )}
+                {reflection.domainPlaybooks.map(dp => (
+                  <li key={dp.slug}>
+                    <div>
+                      <strong>领域经验 · {dp.slug.replace(/^playbook-/, '')}</strong>
+                      <small>{dp.content}</small>
+                    </div>
+                    <button type="button" className="mini danger" onClick={() => void handleForget(dp.slug)}>
+                      <Trash2 size={13} />删除
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
 
         {compactions.length > 0 && (
           <section className="card">

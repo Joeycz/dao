@@ -32,6 +32,7 @@ import type {
   ProviderApi,
   ProviderEntry,
   ProviderStatus,
+  ReflectionState,
   ScheduleEntry,
   SecretEntry,
   SessionInfo,
@@ -762,6 +763,20 @@ export function useServer() {
     }
   }, [])
 
+  const getReflection = useCallback(async (): Promise<ReflectionState | null> => {
+    try {
+      const response = await fetch('/api/reflection', {
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!response.ok) return null
+      return await response.json() as ReflectionState
+    } catch {
+      return null
+    }
+  }, [])
+
   const listVaultAndMcp = useCallback(async (): Promise<{
     secrets: SecretEntry[]
     grants: LiveGrant[]
@@ -1044,7 +1059,7 @@ export function useServer() {
     state, phase, error, setError, post, loadMore, loadingMore, getArtifact,
     detachedHistory, getTimelineIndex, jumpToJob, reloadLatest,
     uploadFile, discoverModels, listOAuthProviders, getOAuthFlow,
-    listSessions, listMemories, listVaultAndMcp, getGitHubDeviceFlow, listSchedules, listAudit, applyProvider,
+    listSessions, listMemories, getReflection, listVaultAndMcp, getGitHubDeviceFlow, listSchedules, listAudit, applyProvider,
   }
 }
 

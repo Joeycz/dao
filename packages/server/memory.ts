@@ -82,7 +82,8 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
         const clean = scrubSecrets(r.content, getExtraSecrets()).trim()
         if (!clean) return ''
         if (r.category === 'archive') return clean
-        return `- [${r.category}] (${r.slug}) ${clean.replace(/\s+/g, ' ').slice(0, 220)}`
+        const maxLen = r.slug === 'daily-reflection-playbook' ? 400 : 220
+        return `- [${r.category}] (${r.slug}) ${clean.replace(/\s+/g, ' ').slice(0, maxLen)}`
       })
       .filter(Boolean)
   }

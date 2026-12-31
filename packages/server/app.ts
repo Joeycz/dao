@@ -44,6 +44,7 @@ import {
   resolveProviderEndpointUrl,
 } from './provider.ts'
 import { probeSandboxHealth } from './sandbox-worker.ts'
+import { createReflectionEngine, type ReflectionLlmTarget } from './reflection.ts'
 import { runStorageRetention } from './retention.ts'
 import { scrubSecrets } from './scrub.ts'
 import { createScheduleTools } from './schedule-tools.ts'
@@ -108,6 +109,8 @@ const HUMAN_ONLY_POST_PATHS = [
   /^\/api\/approval-rules\/revoke-all$/,
   /^\/api\/memories$/,
   /^\/api\/memories\/[^/]+\/forget$/,
+  /^\/api\/reflection\/config$/,
+  /^\/api\/reflection\/run$/,
   /^\/api\/secrets$/,
   /^\/api\/secrets\/[^/]+\/delete$/,
   /^\/api\/grants\/[^/]+\/revoke$/,
@@ -624,6 +627,36 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     isSandboxHealthy: () => (config.sandboxSocket ? sandboxHealthy : false),
   })
   schedulerRef = scheduler
+
+  const reflection = createReflectionEngine({
+    db,
+    dataDir,
+    memory,
+    resolveProvider: (): ReflectionLlmTarget | null => {
+      const candidates = [
+        ...provider.resolveRole('fast'),
+        ...provider.resolveRole('primary'),
+      ]
+      const picked = candidates.find(c =>
+        c.authType !== 'oauth'
+        && Boolean(c.apiKey)
+        && (c.api === 'anthropic-messages' || c.api === 'openai-completions'),
+      )
+      if (!picked) return null
+      return {
+        baseUrl: picked.baseUrl,
+        apiKey: picked.apiKey,
+        model: picked.model,
+        api: picked.api,
+        locality: picked.locality,
+      }
+    },
+    getTimeZone: () => scheduler.getUserTimeZone(),
+    hasActiveJobs: () => Boolean(
+      db.prepare("SELECT 1 FROM jobs WHERE status IN ('running', 'queued', 'waiting_approval') LIMIT 1").get(),
+    ),
+    getExtraSecrets: allSecrets,
+  })
 
   const triggerEngine = createConnectorTriggerEngine({
     db,
@@ -1813,7 +1846,39 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     api.post('/memories/:slug/forget', async req => {
       const { slug } = z.object({ slug: z.string().trim().min(1).max(64) }).parse(req.params)
       if (!memory.forgetMemory(slug)) throw new RequestError(404, '记忆条目不存在')
+      reflection.onMemoryForgotten(slug)
       return ok
+    })
+
+    // --- Evidence-Based Daily Self-Reflection & Experience Distillation ---
+    api.get('/reflection', async () => reflection.getStatus())
+
+    api.post('/reflection/config', async req => {
+      const session = reqSessions.get(req)!
+      const body = z.object({
+        enabled: z.boolean().optional(),
+        hour: z.number().int().min(0).max(23).optional(),
+        minute: z.number().int().min(0).max(59).optional(),
+        maxDomainPlaybooks: z.number().int().min(1).max(20).optional(),
+        staleDays: z.number().int().min(3).max(90).optional(),
+      }).parse(req.body ?? {})
+      const next = reflection.updateConfig(body, session.deviceName)
+      return { ok: true, config: next }
+    })
+
+    api.post('/reflection/run', async req => {
+      const session = reqSessions.get(req)!
+      const key = req.headers['idempotency-key'] as string
+      const body = z.object({ force: z.boolean().optional() }).parse(req.body ?? {})
+      const result = await timeline.runIdempotentAsync('reflection:run', key, body, async () => {
+        const lastRun = await reflection.runNow({
+          trigger: 'manual',
+          actor: session.deviceName,
+          force: body.force ?? true,
+        })
+        return { ok: true, ...reflection.getStatus(), lastRun }
+      })
+      return result.body
     })
 
     api.get('/timeline/index', async req => {
@@ -2237,6 +2302,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     await refreshSandboxHealth(true)
     void mcpHost.syncAll().catch(() => {})
     scheduler.start()
+    reflection.start()
     githubAuth.start()
     triggerEngine.start()
     timeline.start()
@@ -2261,6 +2327,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       retentionIntervalTimer = null
     }
     scheduler.stop()
+    reflection.stop()
     githubAuth.stop()
     triggerEngine.stop()
     for (const client of Array.from(clients)) closeClient(client)
@@ -2276,5 +2343,5 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     db.close()
   })
 
-  return Object.assign(app, { dao: { auth, browser, browserInteractions, connectors, db, deviceChannel, githubAuth, llmProxy, mcpHost, memory, oauth, provider, runRetentionSweep, scheduler, secrets, timeline, triggerEngine, uploads } })
+  return Object.assign(app, { dao: { auth, browser, browserInteractions, connectors, db, deviceChannel, githubAuth, llmProxy, mcpHost, memory, oauth, provider, reflection, runRetentionSweep, scheduler, secrets, timeline, triggerEngine, uploads } })
 }

@@ -404,6 +404,39 @@ export type MemoryItem = {
   updatedAt: number
 }
 
+export type ReflectionConfig = {
+  enabled: boolean
+  hour: number
+  minute: number
+  maxDomainPlaybooks: number
+  staleDays: number
+}
+
+export type ReflectionRunStatus = 'updated' | 'skipped_no_signal' | 'skipped_unconfigured' | 'failed'
+
+export type ReflectionRunState = {
+  dayKey: string
+  ranAt: number
+  trigger: 'daily' | 'manual'
+  status: ReflectionRunStatus
+  analyzedJobs: number
+  outlierCount: number
+  updatedGeneralPlaybook: boolean
+  updatedDomainSlugs: string[]
+  prunedSlugs: string[]
+  digestPreview: string
+  summary: string
+  error?: string | null
+}
+
+export type ReflectionState = {
+  config: ReflectionConfig
+  lastRun: ReflectionRunState | null
+  generalPlaybook: MemoryItem | null
+  domainPlaybooks: MemoryItem[]
+  running: boolean
+}
+
 export type BlindInputFieldKind = 'username' | 'password' | 'otp' | 'text'
 
 export type BlindInputField = {

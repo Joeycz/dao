@@ -774,7 +774,7 @@ function App() {
     state, phase, post, error, setError, loadMore, loadingMore, getArtifact,
     detachedHistory, getTimelineIndex, jumpToJob, reloadLatest,
     uploadFile, discoverModels, listOAuthProviders, getOAuthFlow,
-    listSessions, listMemories, listVaultAndMcp, getGitHubDeviceFlow, listSchedules, listAudit, applyProvider,
+    listSessions, listMemories, getReflection, listVaultAndMcp, getGitHubDeviceFlow, listSchedules, listAudit, applyProvider,
   } = useServer()
 
   const [activeView, setActiveView] = useState<ActiveView>('chat')
@@ -1152,7 +1152,7 @@ function App() {
               />
             </div>
           ) : activeView === 'memory' ? (
-            <MemoryView post={post} listMemories={listMemories} />
+            <MemoryView post={post} listMemories={listMemories} getReflection={getReflection} />
           ) : activeView === 'schedules' ? (
             <SchedulesView post={post} listSchedules={listSchedules} />
           ) : (

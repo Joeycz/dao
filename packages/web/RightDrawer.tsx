@@ -92,6 +92,16 @@ function describeAuditEvent(ev: AuditEvent): { title: string; detail: string } |
         title: `定时任务已触发 · ${String(d.name || '')}`,
         detail: '已开始处理',
       }
+    case 'reflection.completed':
+      return {
+        title: `每日自省复盘 · ${d.status === 'updated' ? '已沉淀经验' : d.status === 'skipped_no_signal' ? '运行平稳已跳过' : '未完成'}`,
+        detail: String(d.summary || ''),
+      }
+    case 'reflection.config_updated':
+      return {
+        title: `每日自省设置已更新 · ${d.enabled ? '已开启' : '已暂停'}`,
+        detail: `操作者：${ev.actor}`,
+      }
     default:
       return null
   }
