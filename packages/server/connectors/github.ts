@@ -298,7 +298,7 @@ export function createGitHubToolsFactory(options: {
     const githubRead = defineTool({
       name: 'github_read',
       label: 'github_read',
-      description: 'Read-only GitHub API query tool (repositories, issues, pull requests, diffs, GitHub Actions workflow runs/jobs, notifications, repository files, and code search).',
+      description: 'Read-only GitHub API query tool (list_repos returns installed/authorized repositories in GitHub App mode; also supports issues, pull requests, diffs, GitHub Actions workflow runs/jobs, notifications, repository files, and code search).',
       parameters: Type.Object({
         action: Type.Union([
           Type.Literal('list_repos'),
@@ -337,20 +337,81 @@ export function createGitHubToolsFactory(options: {
         let text = ''
 
         if (params.action === 'list_repos') {
-          const res = await githubApiRequest<Array<{
-            full_name: string; private: boolean; description?: string; default_branch?: string; open_issues_count?: number; updated_at?: string; html_url?: string
-          }>>({
-            apiBaseUrl,
-            token,
-            path: `/user/repos?sort=updated&direction=desc&per_page=${perPage}`,
-            allowPrivateHttp,
-            signal: ctx.hooks.signal,
-          })
-          if (!res.ok) throw new Error(res.errorText || '获取仓库列表失败')
-          const list = (res.data || []).filter(r => isRepoAllowed(conn.config, r.full_name))
-          text = list.length === 0
-            ? '未找到可访问的仓库。'
-            : list.map(r => `- ${r.full_name} [${r.private ? '私有' : '公开'}] (默认分支 ${r.default_branch || 'main'}, Open Issues: ${r.open_issues_count ?? 0}) ${r.description ? `— ${r.description}` : ''}`).join('\n')
+          type RepoSummary = {
+            full_name: string
+            private: boolean
+            description?: string
+            default_branch?: string
+            open_issues_count?: number
+            updated_at?: string
+            html_url?: string
+          }
+          const formatRepoLine = (r: RepoSummary) =>
+            `- ${r.full_name} [${r.private ? '私有' : '公开'}] (默认分支 ${r.default_branch || 'main'}, Open Issues: ${r.open_issues_count ?? 0})${r.description ? ` — ${r.description}` : ''}`
+
+          if (conn.authMode === 'github_app') {
+            const instRes = await githubApiRequest<{
+              installations?: Array<{ id: number; repository_selection?: string; account?: { login?: string } }>
+            }>({
+              apiBaseUrl,
+              token,
+              path: '/user/installations?per_page=100',
+              allowPrivateHttp,
+              signal: ctx.hooks.signal,
+            })
+            if (!instRes.ok) throw new Error(instRes.errorText || '获取 GitHub App 安装列表失败')
+            const installations = instRes.data?.installations || []
+            const byName = new Map<string, RepoSummary>()
+            let allRepoSelection = false
+            for (const inst of installations) {
+              if (inst.repository_selection === 'all') allRepoSelection = true
+              for (let page = 1; page <= 5; page++) {
+                const reposRes = await githubApiRequest<{ total_count?: number; repositories?: RepoSummary[] }>({
+                  apiBaseUrl,
+                  token,
+                  path: `/user/installations/${inst.id}/repositories?per_page=100&page=${page}`,
+                  allowPrivateHttp,
+                  signal: ctx.hooks.signal,
+                })
+                if (!reposRes.ok) throw new Error(reposRes.errorText || '获取 GitHub App 授权仓库列表失败')
+                const batch = reposRes.data?.repositories || []
+                for (const r of batch) {
+                  if (r?.full_name) byName.set(r.full_name.toLowerCase(), r)
+                }
+                const totalForInst = typeof reposRes.data?.total_count === 'number' ? reposRes.data.total_count : batch.length
+                if (batch.length < 100 || page * 100 >= totalForInst) break
+              }
+            }
+            const rawRepos = Array.from(byName.values())
+            const allowedList = rawRepos
+              .filter(r => isRepoAllowed(conn.config, r.full_name))
+              .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
+            const repoLimit = Math.max(1, Math.min(100, Math.floor(params.limit ?? 50)))
+            const shown = allowedList.slice(0, repoLimit)
+            const slugLabel = conn.config.appSlug || 'dao-agents'
+            if (rawRepos.length === 0) {
+              text = `当前 GitHub App（${slugLabel}）尚未在任何仓库上完成安装授权（0 个仓库）。请前往「设置 → 扩展 → 在 GitHub 管理授权仓库」挑选允许 Dao 访问的仓库。`
+            } else if (allowedList.length === 0) {
+              text = `GitHub App（${slugLabel}）已安装授权 ${rawRepos.length} 个仓库，但均不在连接器额外白名单（${(conn.config.allowedRepos ?? []).join(', ')}）内。`
+            } else {
+              const scopeNote = allRepoSelection ? '已授权账号下全部仓库' : `仅勾选授权了以下 ${allowedList.length} 个仓库`
+              const header = `当前为 GitHub App（${slugLabel}）仓库级授权，${scopeNote}${shown.length < allowedList.length ? `（展示前 ${shown.length} 个）` : ''}。权限边界：仅这些已授权仓库支持按连接器权限读写与访问私有仓库；未勾选的私有仓库完全不可见；其余公网公开仓库仅支持公开只读、不可写入。`
+              text = `${header}\n${shown.map(formatRepoLine).join('\n')}`
+            }
+          } else {
+            const res = await githubApiRequest<RepoSummary[]>({
+              apiBaseUrl,
+              token,
+              path: `/user/repos?sort=updated&direction=desc&per_page=${perPage}`,
+              allowPrivateHttp,
+              signal: ctx.hooks.signal,
+            })
+            if (!res.ok) throw new Error(res.errorText || '获取仓库列表失败')
+            const list = (res.data || []).filter(r => isRepoAllowed(conn.config, r.full_name))
+            text = list.length === 0
+              ? '未找到可访问的仓库。'
+              : list.map(formatRepoLine).join('\n')
+          }
         } else if (params.action === 'list_notifications') {
           const res = await githubApiRequest<Array<{
             id: string; reason: string; unread: boolean; updated_at: string; repository?: { full_name?: string }; subject?: { type?: string; title?: string; url?: string }

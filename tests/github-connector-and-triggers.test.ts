@@ -474,12 +474,32 @@ test('GitHub App Device Flow login, secret redaction, automatic refresh_token re
     }
     if (req.method === 'GET' && url.pathname === '/user/installations') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ installations: [{ id: 901 }] }))
+      res.end(JSON.stringify({ installations: [{ id: 901, repository_selection: 'selected' }] }))
       return
     }
     if (req.method === 'GET' && url.pathname === '/user/installations/901/repositories') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ total_count: 2, repositories: [{ full_name: 'joey/dao' }] }))
+      res.end(JSON.stringify({
+        total_count: 2,
+        repositories: [
+          { full_name: 'joey/dao', private: false, default_branch: 'main', open_issues_count: 1, updated_at: '2026-12-31T01:00:00Z' },
+          { full_name: 'joey/keyofsi', private: true, default_branch: 'main', open_issues_count: 0, updated_at: '2026-12-30T01:00:00Z' },
+        ],
+      }))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/user/repos') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify([
+        { full_name: 'joey/unselected-public', private: false, default_branch: 'main', open_issues_count: 0 },
+      ]))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/repos/other/public-oss/issues') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify([
+        { number: 42, title: 'Public OSS issue', state: 'open', user: { login: 'alice' }, labels: [], html_url: 'https://github.com/other/public-oss/issues/42' },
+      ]))
       return
     }
     res.writeHead(404, { 'Content-Type': 'application/json' })
@@ -637,6 +657,39 @@ test('GitHub App Device Flow login, secret redaction, automatic refresh_token re
   assert.equal(tested.ok, true)
   assert.equal(tested.connector?.accountLogin, 'joey')
   assert.equal(tested.connector?.installedReposCount, 2)
+
+  // 4b) github_read(list_repos) in GitHub App mode queries /user/installations/:id/repositories (ONLY selected repos),
+  // while explicitly reading a public repository by name still works read-only.
+  const ghTools = createGitHubToolsFactory({
+    db: app.dao.db,
+    store: app.dao.connectors,
+    resolveToken: id => app.dao.githubAuth.refreshGitHubAppToken(id),
+    allowPrivateHttp: true,
+  })({
+    jobId: 'job-gh-app-list',
+    source: 'user',
+    workspaceRoot: join(dataDir, 'workspace'),
+    dataDir,
+    hooks: {
+      signal: AbortSignal.timeout(5000),
+      onText() {},
+      onActivity() {},
+      onCheckpoint() {},
+      approve: async () => true,
+    },
+    onSideEffect() {},
+    getSecrets: () => [],
+  })
+  const ghReadApp = ghTools.find(x => x.name === 'github_read')!
+  const listReposRes = await ghReadApp.execute('r1', { action: 'list_repos' }, AbortSignal.timeout(5000), undefined, {} as never)
+  const listReposText = (listReposRes.content[0] as { text: string }).text
+  assert.match(listReposText, /仓库级授权/)
+  assert.match(listReposText, /joey\/dao/)
+  assert.match(listReposText, /joey\/keyofsi \[私有\]/)
+  assert.ok(!listReposText.includes('unselected-public'), 'list_repos in GitHub App mode must not leak unselected public repos from /user/repos')
+
+  const publicReadRes = await ghReadApp.execute('r2', { action: 'list_issues', repo: 'other/public-oss' }, AbortSignal.timeout(5000), undefined, {} as never)
+  assert.match((publicReadRes.content[0] as { text: string }).text, /#42.*Public OSS issue/)
 
   // 5) Cancel an in-flight Device Flow cleanly
   alwaysPending = true
