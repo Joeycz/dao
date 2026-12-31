@@ -8,6 +8,7 @@ export interface LlmProxyTarget {
   baseUrl: string
   apiKey: string
   api?: ProviderApi
+  onActivity?: () => void
 }
 
 export interface LlmProxyLease {
@@ -55,7 +56,7 @@ export function createLlmProxy(provider: ProviderStore): LlmProxy {
         return
       }
 
-      const target = matchedTarget ?? (() => {
+      const target: LlmProxyTarget | null = matchedTarget ?? (() => {
         const p = provider.get()
         return p.apiKey ? { baseUrl: p.baseUrl, apiKey: p.apiKey, api: p.api } : null
       })()
@@ -115,6 +116,7 @@ export function createLlmProxy(provider: ProviderStore): LlmProxy {
         if (ct) outHeaders['Content-Type'] = ct
         const cc = upstreamRes.headers.get('cache-control')
         if (cc) outHeaders['Cache-Control'] = cc
+        target.onActivity?.()
         res.writeHead(upstreamRes.status, outHeaders)
 
         if (!upstreamRes.body) {
@@ -122,6 +124,7 @@ export function createLlmProxy(provider: ProviderStore): LlmProxy {
           return
         }
         const nodeStream = Readable.fromWeb(upstreamRes.body as unknown as import('node:stream/web').ReadableStream)
+        nodeStream.on('data', () => target.onActivity?.())
         nodeStream.on('error', () => { if (!res.writableEnded) res.end() })
         nodeStream.pipe(res)
       } catch (err) {

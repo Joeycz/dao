@@ -928,7 +928,21 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     return Array.from(out)
   }
 
-  async function buildRuntimeForCandidate(candidate: ResolvedProvider) {
+  function attachRuntimeStreamHeartbeat(runtime: ModelRuntime, onActivity?: () => void) {
+    if (!onActivity) return
+    const origStreamSimple = runtime.streamSimple.bind(runtime)
+    runtime.streamSimple = ((model, context, options) => {
+      const stream = origStreamSimple(model, context, options)
+      const origPush = stream.push.bind(stream)
+      stream.push = (event => {
+        onActivity()
+        return origPush(event)
+      }) as typeof stream.push
+      return stream
+    }) as typeof runtime.streamSimple
+  }
+
+  async function buildRuntimeForCandidate(candidate: ResolvedProvider, onActivity?: () => void) {
     if (candidate.authType === 'oauth' && candidate.oauthProvider) {
       let creds
       if (config.providerStore) {
@@ -945,6 +959,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
         credentials: creds,
         refreshOnCreate: false,
       })
+      attachRuntimeStreamHeartbeat(runtime, onActivity)
       const model = runtime.getModel(candidate.oauthProvider, candidate.model)
       if (!model) {
         await runtime.dispose().catch(() => {})
@@ -954,13 +969,19 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     }
 
     const lease = config.llmProxy
-      ? await config.llmProxy.issueLease({ baseUrl: candidate.baseUrl, apiKey: candidate.apiKey, api: candidate.api })
+      ? await config.llmProxy.issueLease({
+          baseUrl: candidate.baseUrl,
+          apiKey: candidate.apiKey,
+          api: candidate.api,
+          onActivity,
+        })
       : null
     const runtime = await ModelRuntime.create({
       modelsPath: null,
       credentials: new InMemoryCredentialStore(),
       refreshOnCreate: false,
     })
+    attachRuntimeStreamHeartbeat(runtime, onActivity)
     try {
       const model = await configureApiKeyModel(runtime, {
         model: candidate.model,
@@ -1009,7 +1030,10 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
           ?? options.parentCandidate
         if (!candidate) throw new Error('未找到可用的子任务模型')
 
-        const { runtime: subRuntime, model: subModel, lease } = await buildRuntimeForCandidate(candidate)
+        const { runtime: subRuntime, model: subModel, lease } = await buildRuntimeForCandidate(
+          candidate,
+          () => options.hooks.onActivity(),
+        )
         let outputText = ''
         try {
           const activeTz = options.timeZone ?? config.getTimeZone?.() ?? undefined
@@ -1193,7 +1217,10 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
     })
 
     try {
-      const { runtime: modelRuntime, model: selectedModel, lease } = await buildRuntimeForCandidate(candidate)
+      const { runtime: modelRuntime, model: selectedModel, lease } = await buildRuntimeForCandidate(
+        candidate,
+        () => hooks.onActivity(),
+      )
       activePiRuns++
       try {
         const getSecrets = () => collectSecrets([candidate.apiKey, candidate.oauthCredential?.access, candidate.oauthCredential?.refresh])
@@ -1346,6 +1373,7 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
       const toolSummaries = new Map<string, string>()
       const beforeEntryCount = session.sessionManager.getEntryCount()
       const pendingNativeCompactions: Array<{ summary: string; tokensBefore?: number; estimatedTokensAfter?: number }> = []
+      let activeCompactionToolId: string | null = null
       const STREAM_LOOKAHEAD_CHARS = 80
       const STREAM_LOOKAHEAD_STRUCT_MIN_CHARS = 24
       const STREAM_STRUCT_MARKER_RE = /\n\s*\n|\n\s*(?:[-*+]|\d+\.|#{1,6}\s|\||```)/
@@ -1473,12 +1501,35 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
                 commitLiveOutput()
               }
             }
+          } else if (event.type === 'compaction_start') {
+            if (!signal.aborted) {
+              activeCompactionToolId = `compaction-${randomUUID().slice(0, 8)}`
+              hooks.onToolEvent?.({
+                id: activeCompactionToolId,
+                tool: 'context_compact',
+                summary: '正在整理上下文…',
+                status: 'running',
+                at: Date.now(),
+              })
+            }
+            if (event.reason === 'overflow') {
+              // Pi SDK omitted a failed/truncated assistant message for overflow recovery:
+              // discard any buffered or already-streamed partial text so it never concatenates onto the recovered reply.
+              const hadStreamed = streamingToOutput
+              pendingTextChunks = []
+              textInCurrentMsg = ''
+              lastPromotedText = ''
+              hasToolCallInMsg = false
+              streamingToOutput = false
+              promotedCurrentMsg = false
+              if (hadStreamed && !signal.aborted) {
+                if (hooks.onPromoteOutputToThinking) hooks.onPromoteOutputToThinking()
+                else hooks.onOutputReset?.()
+              }
+            }
           } else if (
-            (event.type === 'entry_appended' && event.entry.type === 'context_edit' && event.entry.replacement === null)
-            || (event.type === 'compaction_start' && event.reason === 'overflow')
+            event.type === 'entry_appended' && event.entry.type === 'context_edit' && event.entry.replacement === null
           ) {
-            // Pi SDK omitted a failed/truncated assistant message for overflow recovery:
-            // discard any buffered or already-streamed partial text so it never concatenates onto the recovered reply.
             const hadStreamed = streamingToOutput
             pendingTextChunks = []
             textInCurrentMsg = ''
@@ -1491,6 +1542,16 @@ export function createPiAdapter(config: PiAdapterConfig): ExecutorAdapter {
               else hooks.onOutputReset?.()
             }
           } else if (event.type === 'compaction_end') {
+            if (activeCompactionToolId && !signal.aborted) {
+              hooks.onToolEvent?.({
+                id: activeCompactionToolId,
+                tool: 'context_compact',
+                summary: event.aborted ? '上下文整理已中断' : '已整理上下文',
+                status: event.aborted ? 'error' : 'done',
+                at: Date.now(),
+              })
+            }
+            activeCompactionToolId = null
             // Invalidate per-job read dedup because older read results may have been compacted away.
             readDedup.clear()
             if (!isScheduled && !event.aborted && event.result?.summary) {

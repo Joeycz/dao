@@ -348,6 +348,7 @@ function runningStatusText(activities: ToolActivity[]): string {
   if (name === 'deliver_file') return '正在准备文件'
   if (name === 'write' || name === 'edit') return '正在整理内容'
   if (name === 'read' || name === 'ls' || name === 'find' || name === 'grep') return '正在查看资料'
+  if (name === 'context_compact') return '正在整理上下文'
   if (name === 'sub_run') return '正在并行分析'
   return statusLabels.running
 }

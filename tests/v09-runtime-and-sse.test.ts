@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { createServer, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -408,6 +408,213 @@ test('Silence watchdog: long quiet bash command (e.g. sleep) heartbeats activity
     assert.match(doneJob!.output, /bash-ok:awake/)
   } finally {
     await app.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Silence watchdog: streaming auto-compaction heartbeats via llm-proxy & runtime without false timeout, while truly stalled upstream still times out', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dao-compact-hb-'))
+  let mode: 'compact-stream' | 'hang' = 'compact-stream'
+  let reqCount = 0
+  let sawCompactionRequest = false
+
+  const writeSse = (res: ServerResponse, event: string, data: object) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+  }
+
+  const upstream = createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    reqCount += 1
+
+    if (mode === 'hang') {
+      // Truly stalled upstream: never sends response headers or chunks until aborted.
+      await new Promise<void>(resolve => {
+        req.on('close', resolve)
+        res.on('close', resolve)
+      })
+      return
+    }
+
+    const parsed = JSON.parse(raw) as { system?: unknown; messages?: Array<{ content?: unknown }> }
+    const systemText = JSON.stringify(parsed.system ?? '')
+    const isCompactionCall = /summariz/i.test(systemText) && systemText.length < 2500
+
+    if (!isCompactionCall) {
+      // Return high token usage above the 200k-40k=160k compaction threshold so Pi triggers auto-compaction
+      // once turn 2 finishes (with > keepRecentTokens in turn 1 to summarize).
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+      const isSecondTurn = reqCount >= 2
+      writeSse(res, 'message_start', {
+        type: 'message_start',
+        message: {
+          id: `m-${reqCount}`,
+          type: 'message',
+          role: 'assistant',
+          model: 'auto/deepseek-v4.1-flash',
+          content: [],
+          stop_reason: null,
+          usage: { input_tokens: isSecondTurn ? 175000 : 30000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 },
+        },
+      })
+      writeSse(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+      const replyText = isSecondTurn
+        ? '落地页已构建完成。'
+        : `背景资料已收到：${'Next.js landing page detail line.\n'.repeat(1600)}`
+      writeSse(res, 'content_block_delta', {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: replyText },
+      })
+      writeSse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 })
+      writeSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 20 } })
+      writeSse(res, 'message_stop', { type: 'message_stop' })
+      res.end()
+      return
+    }
+
+    // Slow streaming compaction call (~600ms total, > 2x silenceTimeoutMs=280ms):
+    // Pi SDK swallows these deltas internally, so only llm-proxy + runtime stream heartbeats keep the job alive.
+    sawCompactionRequest = true
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+    writeSse(res, 'message_start', {
+      type: 'message_start',
+      message: {
+        id: `c-${reqCount}`,
+        type: 'message',
+        role: 'assistant',
+        model: 'auto/deepseek-v4.1-flash',
+        content: [],
+        stop_reason: null,
+        usage: { input_tokens: 4000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 },
+      },
+    })
+    writeSse(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+    for (let i = 0; i < 8; i++) {
+      await new Promise(r => setTimeout(r, 75))
+      if (res.writableEnded || res.destroyed) return
+      writeSse(res, 'content_block_delta', {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: `## 摘要段 ${i + 1}\n已完成核心页面改造。\n` },
+      })
+    }
+    writeSse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 })
+    writeSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 80 } })
+    writeSse(res, 'message_stop', { type: 'message_stop' })
+    res.end()
+  })
+
+  await new Promise<void>(done => upstream.listen(0, '127.0.0.1', done))
+  const upAddr = upstream.address()
+  assert(upAddr && typeof upAddr !== 'string')
+
+  const cfg = configuration({
+    DAO_HOME: home,
+    DAO_LOCAL_CALLERS: '0',
+    DAO_SILENCE_TIMEOUT_MS: '280',
+    DEEPSEEK_API_KEY: 'sk-test-compact-hb',
+    DAO_BASE_URL: `http://127.0.0.1:${upAddr.port}`,
+    DAO_MODEL: 'auto/deepseek-v4.1-flash',
+    DAO_API_PROTOCOL: 'anthropic-messages',
+  })
+  const app = createApp(cfg, { allowPrivateWebFetch: true })
+
+  try {
+    const host = '127.0.0.1:5370'
+    const pair = await app.inject({
+      method: 'POST',
+      url: '/api/pair',
+      headers: { host, 'x-dao-client': 'test', 'idempotency-key': randomUUID() },
+      payload: { token: app.dao.auth.bootstrapCode!, mode: 'bearer' },
+    })
+    const authHdr = { host, authorization: `Bearer ${pair.json().accessToken}`, 'x-dao-client': 'test' }
+    app.dao.timeline.start()
+
+    // 0. Seed a large turn 1 (> keepRecentTokens=10k) so turn 2 has real history to compact
+    const seedRes = await app.inject({
+      method: 'POST',
+      url: '/api/jobs',
+      headers: { ...authHdr, 'idempotency-key': randomUUID() },
+      payload: { prompt: '先记录项目上下文与文件结构' },
+    })
+    assert.equal(seedRes.statusCode, 200)
+    const seedJobId = (seedRes.json() as { id: string }).id
+    for (let i = 0; i < 60; i++) {
+      const page = (await app.inject({ method: 'GET', url: '/api/jobs', headers: authHdr })).json()
+      const j = page.jobs.find((x: { id: string }) => x.id === seedJobId)
+      if (j && ['completed', 'failed', 'cancelled'].includes(j.status)) {
+        assert.equal(j.status, 'completed')
+        break
+      }
+      await new Promise(r => setTimeout(r, 25))
+    }
+
+    // 1. Streaming compaction lasting ~600ms (> 280ms silence timeout) MUST succeed and emit context_compact activity
+    const runRes = await app.inject({
+      method: 'POST',
+      url: '/api/jobs',
+      headers: { ...authHdr, 'idempotency-key': randomUUID() },
+      payload: { prompt: '请帮我搭建个人落地页并把小工具放到子页面' },
+    })
+    assert.equal(runRes.statusCode, 200)
+    const runJobId = (runRes.json() as { id: string }).id
+    let job1: { id: string; status: string; output: string; error: string | null } | undefined
+    for (let i = 0; i < 80; i++) {
+      const page = (await app.inject({ method: 'GET', url: '/api/jobs', headers: authHdr })).json()
+      const j = page.jobs.find((x: { id: string }) => x.id === runJobId)
+      if (j && ['completed', 'failed', 'cancelled'].includes(j.status)) {
+        job1 = j
+        break
+      }
+      await new Promise(r => setTimeout(r, 30))
+    }
+    assert.ok(job1)
+    assert.equal(job1!.status, 'completed', `expected completed, got ${job1!.status}: ${job1!.error}`)
+    assert.match(job1!.output, /落地页已构建完成/)
+    assert.equal(sawCompactionRequest, true, 'expected Pi auto-compaction request to run')
+    const events = app.dao.timeline.eventsSince(0) ?? []
+    const compactStart = events.find(ev =>
+      ev.type === 'job.tool'
+      && (ev.data as { activity?: { tool?: string; status?: string } }).activity?.tool === 'context_compact'
+      && (ev.data as { activity?: { status?: string } }).activity?.status === 'running',
+    )
+    const compactDone = events.find(ev =>
+      ev.type === 'job.tool'
+      && (ev.data as { activity?: { tool?: string; status?: string } }).activity?.tool === 'context_compact'
+      && (ev.data as { activity?: { status?: string } }).activity?.status === 'done',
+    )
+    assert.ok(compactStart, 'expected context_compact running activity during compaction')
+    assert.ok(compactDone, 'expected context_compact done activity after compaction')
+
+    // 2. Truly hung upstream (zero headers/bytes for > 280ms) MUST still trigger job.silence_timeout
+    mode = 'hang'
+    const hangRes = await app.inject({
+      method: 'POST',
+      url: '/api/jobs',
+      headers: { ...authHdr, 'idempotency-key': randomUUID() },
+      payload: { prompt: '测试真实卡死请求' },
+    })
+    const hangJobId = (hangRes.json() as { id: string }).id
+    let job2: { id: string; status: string; error: string | null } | undefined
+    for (let i = 0; i < 60; i++) {
+      const page = (await app.inject({ method: 'GET', url: '/api/jobs', headers: authHdr })).json()
+      const j = page.jobs.find((x: { id: string }) => x.id === hangJobId)
+      if (j && ['completed', 'failed', 'cancelled'].includes(j.status)) {
+        job2 = j
+        break
+      }
+      await new Promise(r => setTimeout(r, 30))
+    }
+    assert.ok(job2)
+    assert.equal(job2!.status, 'failed')
+    assert.match(job2!.error ?? '', /长时间无响应/)
+    const audits = listAuditEvents(app.dao.db, 20)
+    assert.ok(audits.some(a => a.eventType === 'job.silence_timeout' && a.jobId === job2!.id))
+  } finally {
+    await app.close()
+    upstream.close()
+    upstream.closeAllConnections()
     rmSync(home, { recursive: true, force: true })
   }
 })
