@@ -189,8 +189,14 @@ test('HTTP API /api/reflection GET, config toggle, and manual run work end-to-en
   mkdirSync(join(dataDir, 'workspace'), { recursive: true })
 
   // Mock OpenAI-compatible reflection endpoint
+  let seenMaxTokens = 0
   const mockLlm = createServer(async (req, res) => {
-    for await (const _ of req) { /* drain */ }
+    let raw = ''
+    for await (const chunk of req) raw += String(chunk)
+    try {
+      const parsed = JSON.parse(raw) as { max_tokens?: number }
+      seenMaxTokens = Number(parsed.max_tokens ?? 0)
+    } catch { /* ignore */ }
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({
       choices: [{
@@ -270,4 +276,5 @@ test('HTTP API /api/reflection GET, config toggle, and manual run work end-to-en
   assert.equal(runBody.lastRun.status, 'updated')
   assert.equal(runBody.lastRun.updatedGeneralPlaybook, true)
   assert.match(runBody.generalPlaybook.content, /优先脚本批量处理/)
+  assert.ok(seenMaxTokens >= 4096, `reflection max_tokens must leave room for reasoning models, got ${seenMaxTokens}`)
 })

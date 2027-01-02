@@ -270,13 +270,13 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
           },
           body: JSON.stringify({
             model: target.model,
-            max_tokens: 450,
+            max_tokens: 2048,
             temperature: 0.1,
             system: systemPrompt,
             messages: [{ role: 'user', content: userContent }],
           }),
           redirect: 'manual',
-          signal: AbortSignal.timeout(8_000),
+          signal: AbortSignal.timeout(25_000),
         })
         if (res.status >= 300 && res.status < 400) {
           res.body?.cancel().catch(() => {})
@@ -302,14 +302,14 @@ export function createMemoryStore(db: DatabaseSync, dataDir: string, getExtraSec
         body: JSON.stringify({
           model: target.model,
           temperature: 0.1,
-          max_tokens: 450,
+          max_tokens: 2048,
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userContent },
           ],
         }),
         redirect: 'manual',
-        signal: AbortSignal.timeout(8_000),
+        signal: AbortSignal.timeout(25_000),
       })
       if (res.status >= 300 && res.status < 400) {
         res.body?.cancel().catch(() => {})

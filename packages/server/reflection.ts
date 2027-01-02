@@ -31,7 +31,8 @@ const HIGH_ROUND_THRESHOLD = 45
 const VARIANCE_MIN_ROUNDS = 35
 const VARIANCE_MIN_RATIO = 1.4
 const TICK_INTERVAL_MS = 15 * 60 * 1000
-const LLM_TIMEOUT_MS = 45_000
+const LLM_TIMEOUT_MS = 90_000
+const REFLECTION_MAX_TOKENS = 4096
 
 export const DEFAULT_REFLECTION_CONFIG: ReflectionConfig = {
   enabled: true,
@@ -351,7 +352,7 @@ async function defaultCallReflectionLlm(
       },
       body: JSON.stringify({
         model: target.model,
-        max_tokens: 1100,
+        max_tokens: REFLECTION_MAX_TOKENS,
         temperature: 0.15,
         system: systemPrompt,
         messages: [{ role: 'user', content: safeUser }],
@@ -367,13 +368,21 @@ async function defaultCallReflectionLlm(
       const txt = await res.text().catch(() => '')
       throw new Error(`自省模型调用失败（HTTP ${res.status}）：${txt.slice(0, 160)}`)
     }
-    const json = await res.json() as { content?: Array<{ type?: string; text?: string }> }
+    const json = await res.json() as {
+      stop_reason?: string | null
+      content?: Array<{ type?: string; text?: string }>
+    }
     const text = (json.content ?? [])
       .filter(b => b.type === 'text' && typeof b.text === 'string')
       .map(b => b.text!)
       .join('\n')
       .trim()
-    if (!text) throw new Error('自省模型返回空内容')
+    if (!text) {
+      throw new Error(json.stop_reason === 'max_tokens' ? '自省模型输出达到 max_tokens 上限被截断' : '自省模型返回空内容')
+    }
+    if (json.stop_reason === 'max_tokens' && !text.includes('}')) {
+      throw new Error('自省模型输出达到 max_tokens 上限被截断')
+    }
     return scrubSecrets(text, extraSecrets)
   }
 
@@ -387,7 +396,7 @@ async function defaultCallReflectionLlm(
     body: JSON.stringify({
       model: target.model,
       temperature: 0.15,
-      max_tokens: 1100,
+      max_tokens: REFLECTION_MAX_TOKENS,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: safeUser },
@@ -404,9 +413,17 @@ async function defaultCallReflectionLlm(
     const txt = await res.text().catch(() => '')
     throw new Error(`自省模型调用失败（HTTP ${res.status}）：${txt.slice(0, 160)}`)
   }
-  const json = await res.json() as { choices?: Array<{ message?: { content?: string } }> }
-  const text = json.choices?.[0]?.message?.content?.trim()
-  if (!text) throw new Error('自省模型返回空内容')
+  const json = await res.json() as {
+    choices?: Array<{ finish_reason?: string | null; message?: { content?: string } }>
+  }
+  const firstChoice = json.choices?.[0]
+  const text = firstChoice?.message?.content?.trim()
+  if (!text) {
+    throw new Error(firstChoice?.finish_reason === 'length' ? '自省模型输出达到 max_tokens 上限被截断' : '自省模型返回空内容')
+  }
+  if (firstChoice?.finish_reason === 'length' && !text.includes('}')) {
+    throw new Error('自省模型输出达到 max_tokens 上限被截断')
+  }
   return scrubSecrets(text, extraSecrets)
 }
 
