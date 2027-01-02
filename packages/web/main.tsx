@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createRoot } from 'react-dom/client'
 import {
   ArrowRight, ArrowUp, Brain, Check, Clock, Eye, EyeOff,
-  FilePenLine, FileText, GitFork, Globe, KeyRound, Laptop, ListChecks, Loader2, MessageSquare, PanelLeft, PanelRight, Paperclip, Settings, ShieldCheck, ShieldQuestion, UserCheck, WifiOff, X,
+  FilePenLine, FileText, Globe, KeyRound, Laptop, ListChecks, Loader2, MessageSquare, PanelLeft, PanelRight, Paperclip, Settings, ShieldCheck, ShieldQuestion, Square, UserCheck, WifiOff, X,
 } from 'lucide-react'
 import type { JobAttachment, ProviderApi, ProviderStatus } from '../shared/protocol.ts'
 import { GlobalApprovalModal } from './ApprovalModal.tsx'
@@ -461,6 +461,7 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
   const [dragActive, setDragActive] = useState(false)
   const [retrying, setRetrying] = useState(false)
+  const [stopping, setStopping] = useState(false)
   const input = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const fileInputId = `dao-attach-${state.instanceId}`
@@ -482,7 +483,9 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
     .map(a => a.uploaded?.id)
     .filter((id): id is string => Boolean(id))
   const hasUploading = attachments.some(a => a.uploading)
-  const canSend = (Boolean(draft.trim()) || readyAttachmentIds.length > 0) && !hasUploading && !pending && state.configured
+  const hasContent = Boolean(draft.trim()) || readyAttachmentIds.length > 0
+  const canSend = hasContent && !hasUploading && !pending && state.configured
+  const showStopAction = Boolean(activeUserJob) && !hasContent && !pending && !hasUploading
 
   const enqueueFiles = useCallback((fileList: FileList | File[]) => {
     const incoming = Array.from(fileList)
@@ -530,9 +533,9 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
     })
   }, [])
 
-  function submit(options: { parallel?: boolean } = {}) {
+  function submit() {
     if (!canSend) return
-    const shouldInterruptAndMerge = !options.parallel && Boolean(activeUserJob)
+    const shouldInterruptAndMerge = Boolean(activeUserJob)
     const message: Pending = {
       prompt: draft.trim(),
       key: requestId(),
@@ -544,6 +547,13 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
       localStorage.setItem(storageKey, JSON.stringify(message))
     } catch { /* Keep the in-memory copy if persistent storage is disabled. */ }
     setPending(message)
+  }
+
+  async function stopActiveUserJob() {
+    if (!activeUserJob || stopping) return
+    setStopping(true)
+    await post('/jobs/' + activeUserJob.id + '/cancel', {})
+    setStopping(false)
   }
 
   useEffect(() => {
@@ -674,7 +684,7 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
           </div>
         )}
         <textarea aria-label="消息" ref={input} rows={2} readOnly={!!pending} maxLength={16000}
-          value={draft} placeholder={activeUserJob ? '输入补充或纠偏，回车将先停止当前任务并合并重发；或点「并行新任务」…' : empty ? '把任务交给 Dao，或拖入文件/粘贴图片…' : '继续对话，或拖入附件…'}
+          value={draft} placeholder={activeUserJob ? '补充要求或调整方向…' : empty ? '把任务交给 Dao，或拖入文件/粘贴图片…' : '继续对话，或拖入附件…'}
           onChange={event => setDraft(event.target.value)}
           onPaste={event => {
             const files = event.clipboardData?.files
@@ -728,25 +738,27 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
             </span>
           </div>
           <div className="toolbar-actions">
-            {activeUserJob && (
+            {showStopAction ? (
               <button
                 type="button"
-                className="parallel-btn"
-                disabled={!canSend}
-                onClick={() => submit({ parallel: true })}
-                title="不停止当前任务，另开一个独立并行任务"
+                className="primary send-btn stop-btn"
+                aria-label="停止当前任务"
+                title="停止当前任务"
+                disabled={stopping}
+                onClick={() => void stopActiveUserJob()}
               >
-                <GitFork size={14} />并行新任务
+                <Square size={14} fill="currentColor" />
+              </button>
+            ) : (
+              <button
+                className="primary send-btn"
+                aria-label="发送"
+                title={activeUserJob ? '停止当前任务并合并发送' : '发送'}
+                disabled={!canSend}
+              >
+                <ArrowUp size={22} />
               </button>
             )}
-            <button
-              className="primary send-btn"
-              aria-label={activeUserJob ? '停止当前任务并合并重发' : '发送'}
-              title={activeUserJob ? '停止当前任务并合并这条补充重发' : '发送'}
-              disabled={!canSend}
-            >
-              <ArrowUp size={22} />
-            </button>
           </div>
         </div>
       </form>
