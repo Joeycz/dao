@@ -532,8 +532,8 @@ export function useServer() {
 
       events.addEventListener('job.status', event => {
         alive(event)
-        const { jobId, status, waitingReason, error: jobError, updatedAt } = JSON.parse((event as MessageEvent).data) as {
-          jobId: string; status: JobStatus; waitingReason?: WaitingReason | null; error: string | null; updatedAt: number
+        const { jobId, status, waitingReason, supersededByJobId, error: jobError, updatedAt } = JSON.parse((event as MessageEvent).data) as {
+          jobId: string; status: JobStatus; waitingReason?: WaitingReason | null; supersededByJobId?: string | null; error: string | null; updatedAt: number
         }
         setState(current => {
           if (!current) return current
@@ -552,6 +552,7 @@ export function useServer() {
               ...target,
               status,
               waitingReason: status === 'waiting' ? (waitingReason ?? target.waitingReason ?? null) : null,
+              supersededByJobId: supersededByJobId ?? target.supersededByJobId ?? null,
               error: jobError,
               updatedAt,
             }),

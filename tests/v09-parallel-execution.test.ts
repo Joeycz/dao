@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { createApp } from '../packages/server/app.ts'
 import { configuration } from '../packages/server/config.ts'
 import { openDatabase } from '../packages/server/db.ts'
 import { createPiAdapter } from '../packages/server/executors/pi.ts'
@@ -15,7 +16,7 @@ import { createBrowserTools } from '../packages/server/browser/tools.ts'
 import { createMemoryStore } from '../packages/server/memory.ts'
 import { createAuditNotificationSink } from '../packages/server/notify.ts'
 import { createSecretsVault } from '../packages/server/secrets.ts'
-import { createTimeline } from '../packages/server/timeline.ts'
+import { buildMergedInterjectionPrompt, createTimeline } from '../packages/server/timeline.ts'
 import { computeTimelineBrowserPlan } from '../packages/web/browser-cards.ts'
 import type { Job } from '../packages/shared/protocol.ts'
 
@@ -461,4 +462,175 @@ test('computeTimelineBrowserPlan keeps parallel active schedule and user browser
   assert.equal(plan.get('u1')?.mode, 'card')
   assert.equal(plan.get('s1')?.cards[0]?.tabId, 'tab-1')
   assert.equal(plan.get('u1')?.cards[0]?.tabId, 'tab-2')
+})
+
+test('Interjection interrupt-and-merge cancels active user jobs, chains prompts cleanly, preserves background schedules, and survives retry', async t => {
+  // 1. Unit check: chained interjections stay flat (no nested boilerplate headers)
+  const merged1 = buildMergedInterjectionPrompt(['梳理美伊新闻并做信息图'], '改成用 google 搜索')
+  assert.match(merged1, /原任务要求：\n梳理美伊新闻并做信息图/)
+  assert.match(merged1, /1\. 改成用 google 搜索/)
+  const merged2 = buildMergedInterjectionPrompt([merged1], '加上微博、头条和 X 的信息')
+  assert.equal((merged2.match(/\[延续并修正上一条被用户打断的任务\]/g) ?? []).length, 1, 'chained merges must never nest header')
+  assert.match(merged2, /1\. 改成用 google 搜索\n2\. 加上微博、头条和 X 的信息/)
+
+  // 2. End-to-end HTTP + Timeline interrupt-and-merge
+  const home = mkdtempSync(join(tmpdir(), 'dao-interject-merge-'))
+  const config = configuration({
+    DAO_HOME: home,
+    DAO_ORIGIN: 'http://127.0.0.1:5384',
+    DAO_LOCAL_CALLERS: 'off',
+    DEEPSEEK_API_KEY: 'sk-test-merge',
+  })
+  const receivedPrompts = new Map<string, string>()
+  const abortedIds = new Set<string>()
+  const releases = new Map<string, () => void>()
+  const startedOrder: string[] = []
+  let failOnceOnJobId: string | null = null
+
+  const app = createApp(config, {
+    executor: {
+      id: 'mock-merge',
+      displayName: 'MockMerge',
+      async run(input, hooks) {
+        receivedPrompts.set(input.jobId, input.prompt)
+        startedOrder.push(input.jobId)
+        if (failOnceOnJobId === input.jobId) {
+          failOnceOnJobId = null
+          throw new Error('模拟执行失败')
+        }
+        await new Promise<void>(resolve => {
+          releases.set(input.jobId, resolve)
+          hooks.signal.addEventListener('abort', () => {
+            abortedIds.add(input.jobId)
+            // Small teardown delay to verify supersedeAndEnqueue waits cleanly before starting merged job
+            setTimeout(resolve, 40)
+          }, { once: true })
+        })
+        if (!hooks.signal.aborted) {
+          hooks.onText(`completed:${input.jobId}`)
+        }
+      },
+    },
+  })
+  await app.ready()
+  t.after(async () => {
+    for (const r of releases.values()) r()
+    await app.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  const pairRes = await app.inject({
+    method: 'POST',
+    url: '/api/pair',
+    headers: { 'x-dao-client': 'web', 'idempotency-key': randomUUID(), origin: 'http://127.0.0.1:5384', host: '127.0.0.1:5384' },
+    payload: { token: app.dao.auth.bootstrapCode!, deviceName: 'merge-web', mode: 'bearer' },
+  })
+  const { accessToken } = pairRes.json() as { accessToken: string }
+  const auth = () => ({
+    authorization: `Bearer ${accessToken}`,
+    'x-dao-client': 'web',
+    'idempotency-key': randomUUID(),
+    origin: 'http://127.0.0.1:5384',
+    host: '127.0.0.1:5384',
+  })
+
+  // Start a background schedule job s1 AND an interactive user job u1
+  const schedJob = app.dao.timeline.enqueue(randomUUID(), '定时巡场', undefined, {
+    source: 'schedule',
+    scheduleId: 'sc-1',
+    scheduleName: '巡场 12:00',
+  })
+  const u1Res = await app.inject({
+    method: 'POST',
+    url: '/api/jobs',
+    headers: auth(),
+    payload: { prompt: '梳理美伊最新局势并生成信息图' },
+  })
+  assert.equal(u1Res.statusCode, 200)
+  const u1Id = (u1Res.json() as { id: string }).id
+  await waitUntil(() => startedOrder.includes(schedJob.id) && startedOrder.includes(u1Id))
+
+  // First interjection (interruptActiveUserJob: true) -> cancels u1 cleanly, preserves schedJob, merges prompts
+  const u2Res = await app.inject({
+    method: 'POST',
+    url: '/api/jobs',
+    headers: auth(),
+    payload: { prompt: '改成用 google 搜索', interruptActiveUserJob: true },
+  })
+  assert.equal(u2Res.statusCode, 200)
+  const u2Body = u2Res.json() as { id: string; supersededJobIds: string[] }
+  assert.deepEqual(u2Body.supersededJobIds, [u1Id])
+  await waitUntil(() => startedOrder.includes(u2Body.id))
+  assert.equal(abortedIds.has(u1Id), true, 'u1 must be aborted before merged u2 starts')
+  assert.equal(abortedIds.has(schedJob.id), false, 'background schedule MUST stay untouched when user interjects')
+
+  const u2Prompt = receivedPrompts.get(u2Body.id) ?? ''
+  assert.match(u2Prompt, /梳理美伊最新局势并生成信息图/)
+  assert.match(u2Prompt, /1\. 改成用 google 搜索/)
+
+  // Second rapid interjection -> cancels u2, chains BOTH original + interjection 1 + interjection 2
+  const u3Res = await app.inject({
+    method: 'POST',
+    url: '/api/jobs',
+    headers: auth(),
+    payload: { prompt: '补充整理微博、头条和 X', interruptActiveUserJob: true },
+  })
+  assert.equal(u3Res.statusCode, 200)
+  const u3Body = u3Res.json() as { id: string; supersededJobIds: string[] }
+  assert.deepEqual(u3Body.supersededJobIds, [u2Body.id])
+  await waitUntil(() => startedOrder.includes(u3Body.id))
+  assert.equal(abortedIds.has(u2Body.id), true)
+  const u3Prompt = receivedPrompts.get(u3Body.id) ?? ''
+  assert.match(u3Prompt, /梳理美伊最新局势并生成信息图/)
+  assert.match(u3Prompt, /1\. 改成用 google 搜索/)
+  assert.match(u3Prompt, /2\. 补充整理微博、头条和 X/)
+
+  // Explicit parallel user job (without interruptActiveUserJob) runs alongside u3 without cancelling u3
+  const uParRes = await app.inject({
+    method: 'POST',
+    url: '/api/jobs',
+    headers: auth(),
+    payload: { prompt: '顺便查一下明天天气' },
+  })
+  assert.equal(uParRes.statusCode, 200)
+  const uParId = (uParRes.json() as { id: string }).id
+  await waitUntil(() => startedOrder.includes(uParId))
+  assert.equal(abortedIds.has(u3Body.id), false, 'explicit parallel job must not cancel u3')
+
+  // Verify DB metadata (supersededByJobId, mergedFromJobId, clean display prompt)
+  const page = (await app.inject({ method: 'GET', url: '/api/jobs?limit=20', headers: auth() })).json() as { jobs: Job[] }
+  const j1 = page.jobs.find(j => j.id === u1Id)!
+  const j2 = page.jobs.find(j => j.id === u2Body.id)!
+  const j3 = page.jobs.find(j => j.id === u3Body.id)!
+  assert.equal(j1.status, 'cancelled')
+  assert.equal(j1.supersededByJobId, u2Body.id)
+  assert.equal(j2.status, 'cancelled')
+  assert.equal(j2.supersededByJobId, u3Body.id)
+  assert.equal(j2.mergedFromJobId, u1Id)
+  assert.equal(j3.prompt, '补充整理微博、头条和 X', 'display prompt stays crisp without boilerplate')
+  assert.equal(j3.mergedFromJobId, u2Body.id)
+
+  // Release remaining active jobs so they complete cleanly
+  releases.get(schedJob.id)?.()
+  releases.get(u3Body.id)?.()
+  releases.get(uParId)?.()
+  await waitUntil(() => {
+    const p = app.dao.timeline.page({ limit: 20 }).jobs
+    return p.every(j => j.status === 'completed' || j.status === 'cancelled')
+  })
+
+  // Retrying a merged job preserves its full merged effective_prompt!
+  const retryRes = await app.inject({
+    method: 'POST',
+    url: `/api/jobs/${u3Body.id}/retry`,
+    headers: auth(),
+    payload: {},
+  })
+  assert.equal(retryRes.statusCode, 200)
+  const retryId = (retryRes.json() as { id: string }).id
+  await waitUntil(() => startedOrder.includes(retryId))
+  const retryPrompt = receivedPrompts.get(retryId) ?? ''
+  assert.match(retryPrompt, /梳理美伊最新局势并生成信息图/)
+  assert.match(retryPrompt, /2\. 补充整理微博、头条和 X/)
+  releases.get(retryId)?.()
 })

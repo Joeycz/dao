@@ -521,7 +521,8 @@ const Turn = memo(function Turn({ job, annotation, highlighted, activities, stee
   const cancelKeyRef = useRef<string | null>(null)
   const retryKeyRef = useRef<string | null>(null)
   const active = isJobActive(job.status)
-  const retryable = job.status === 'failed' || job.status === 'cancelled'
+  const isSuperseded = job.status === 'cancelled' && Boolean(job.supersededByJobId)
+  const retryable = job.status === 'failed' || (job.status === 'cancelled' && !isSuperseded)
   const cancel = async () => {
     setBusy(true)
     cancelKeyRef.current ??= requestId()
@@ -540,11 +541,13 @@ const Turn = memo(function Turn({ job, annotation, highlighted, activities, stee
     }
   }
 
-  const statusText = job.status === 'running'
-    ? runningStatusText(activities)
-    : job.status === 'waiting' && job.waitingReason
-      ? waitingReasonLabels[job.waitingReason]
-      : statusLabels[job.status]
+  const statusText = isSuperseded
+    ? '已合并到新任务'
+    : job.status === 'running'
+      ? runningStatusText(activities)
+      : job.status === 'waiting' && job.waitingReason
+        ? waitingReasonLabels[job.waitingReason]
+        : statusLabels[job.status]
 
   const isScheduled = job.source === 'schedule'
   const scheduleTitle = job.scheduleName?.trim() || '定时任务'
@@ -565,6 +568,12 @@ const Turn = memo(function Turn({ job, annotation, highlighted, activities, stee
             <span>定时执行 · {scheduleTitle}</span>
           </div>
         : <div className="question-stack">
+            {job.mergedFromJobId && (
+              <div className="merged-interjection-pill">
+                <CornerDownRight size={12} aria-hidden="true" />
+                <span>已停止上一条任务并合并继续</span>
+              </div>
+            )}
             {(job.attachments?.length ?? 0) > 0 && <QuestionAttachments items={job.attachments!} />}
             {job.prompt && <div className="question">{job.prompt}</div>}
           </div>}

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  ArrowRight, ArrowUp, Brain, Check, Clock, CornerDownRight, Eye, EyeOff,
-  FilePenLine, FileText, Globe, KeyRound, Laptop, ListChecks, Loader2, MessageSquare, PanelLeft, PanelRight, Paperclip, Settings, ShieldCheck, ShieldQuestion, UserCheck, WifiOff, X,
+  ArrowRight, ArrowUp, Brain, Check, Clock, Eye, EyeOff,
+  FilePenLine, FileText, GitFork, Globe, KeyRound, Laptop, ListChecks, Loader2, MessageSquare, PanelLeft, PanelRight, Paperclip, Settings, ShieldCheck, ShieldQuestion, UserCheck, WifiOff, X,
 } from 'lucide-react'
 import type { JobAttachment, ProviderApi, ProviderStatus } from '../shared/protocol.ts'
 import { GlobalApprovalModal } from './ApprovalModal.tsx'
@@ -410,7 +410,7 @@ const starters = [
   { Icon: FilePenLine, title: '整理资料生成文档', prompt: '帮我整理现有的资料，提炼核心结论并生成一份可下载的正式文档。' },
 ]
 
-type Pending = { prompt: string; key: string; providerId?: string; attachmentIds?: string[] }
+type Pending = { prompt: string; key: string; providerId?: string; attachmentIds?: string[]; interruptActiveUserJob?: boolean }
 
 type ComposerAttachment = {
   localId: string
@@ -461,16 +461,16 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
   const [dragActive, setDragActive] = useState(false)
   const [retrying, setRetrying] = useState(false)
-  const [steering, setSteering] = useState(false)
   const input = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const fileInputId = `dao-attach-${state.instanceId}`
   const attachmentsRef = useRef<ComposerAttachment[]>([])
   attachmentsRef.current = attachments
   const empty = !state.jobs.length
-  // Prefer steering the latest active user chat task so users never accidentally steer a background schedule.
-  const runningJob = state.jobs.findLast(j => j.status === 'running' && j.source !== 'schedule')
-    ?? state.jobs.findLast(j => j.status === 'running')
+  // Track the latest active/queued user chat job (strictly excluding background schedules so cron runs stay parallel).
+  const activeUserJob = state.jobs.findLast(
+    j => j.source !== 'schedule' && (j.status === 'running' || j.status === 'waiting' || j.status === 'queued'),
+  )
 
   useEffect(() => () => {
     for (const item of attachmentsRef.current) {
@@ -530,26 +530,20 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
     })
   }, [])
 
-  function submit() {
+  function submit(options: { parallel?: boolean } = {}) {
     if (!canSend) return
+    const shouldInterruptAndMerge = !options.parallel && Boolean(activeUserJob)
     const message: Pending = {
       prompt: draft.trim(),
       key: requestId(),
       ...(readyAttachmentIds.length > 0 ? { attachmentIds: readyAttachmentIds } : {}),
       ...(selectedProviderId ? { providerId: selectedProviderId } : {}),
+      ...(shouldInterruptAndMerge ? { interruptActiveUserJob: true } : {}),
     }
     try {
       localStorage.setItem(storageKey, JSON.stringify(message))
     } catch { /* Keep the in-memory copy if persistent storage is disabled. */ }
     setPending(message)
-  }
-
-  async function submitSteer() {
-    if (!runningJob || !draft.trim() || steering) return
-    setSteering(true)
-    const res = await post(`/jobs/${runningJob.id}/steer`, { note: draft.trim() })
-    setSteering(false)
-    if (res.status === 'ok') setDraft('')
   }
 
   useEffect(() => {
@@ -561,6 +555,7 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
         prompt: pending.prompt,
         ...(pending.attachmentIds?.length ? { attachmentIds: pending.attachmentIds } : {}),
         ...(pending.providerId ? { providerId: pending.providerId } : {}),
+        ...(pending.interruptActiveUserJob ? { interruptActiveUserJob: true } : {}),
       }
       const result = await post('/jobs', payload, pending.key)
       if (closed) return
@@ -679,7 +674,7 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
           </div>
         )}
         <textarea aria-label="消息" ref={input} rows={2} readOnly={!!pending} maxLength={16000}
-          value={draft} placeholder={runningJob ? '可直接回车并行处理新任务，或点「插话」补充当前任务…' : empty ? '把任务交给 Dao，或拖入文件/粘贴图片…' : '继续对话，或拖入附件…'}
+          value={draft} placeholder={activeUserJob ? '输入补充或纠偏，回车将先停止当前任务并合并重发；或点「并行新任务」…' : empty ? '把任务交给 Dao，或拖入文件/粘贴图片…' : '继续对话，或拖入附件…'}
           onChange={event => setDraft(event.target.value)}
           onPaste={event => {
             const files = event.clipboardData?.files
@@ -733,18 +728,23 @@ function Chat({ state, online, inkMood, post, uploadFile, loadMore, loadingMore,
             </span>
           </div>
           <div className="toolbar-actions">
-            {runningJob && (
+            {activeUserJob && (
               <button
                 type="button"
-                className="steer-btn"
-                disabled={!draft.trim() || steering}
-                onClick={() => void submitSteer()}
-                title="中途补充要求，不用打断当前任务"
+                className="parallel-btn"
+                disabled={!canSend}
+                onClick={() => submit({ parallel: true })}
+                title="不停止当前任务，另开一个独立并行任务"
               >
-                <CornerDownRight size={14} />{steering ? '发送中' : '插话'}
+                <GitFork size={14} />并行新任务
               </button>
             )}
-            <button className="primary send-btn" aria-label="发送" title="发送" disabled={!canSend}>
+            <button
+              className="primary send-btn"
+              aria-label={activeUserJob ? '停止当前任务并合并重发' : '发送'}
+              title={activeUserJob ? '停止当前任务并合并这条补充重发' : '发送'}
+              disabled={!canSend}
+            >
               <ArrowUp size={22} />
             </button>
           </div>

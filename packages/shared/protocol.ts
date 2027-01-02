@@ -369,6 +369,8 @@ export type Job = {
   source?: JobSource
   scheduleId?: string | null
   scheduleName?: string | null
+  supersededByJobId?: string | null
+  mergedFromJobId?: string | null
   status: JobStatus
   waitingReason?: WaitingReason | null
   thinking?: string
@@ -707,7 +709,7 @@ export type StreamEventPayload =
   | { type: 'job.steered'; data: { jobId: string; note: string; at: number } }
   | { type: 'job.usage'; data: { jobId: string; usage: JobUsage } }
   | { type: 'job.artifact'; data: { jobId: string; artifact: JobMediaArtifact } }
-  | { type: 'job.status'; data: { jobId: string; status: JobStatus; waitingReason?: WaitingReason | null; error: string | null; updatedAt: number } }
+  | { type: 'job.status'; data: { jobId: string; status: JobStatus; waitingReason?: WaitingReason | null; supersededByJobId?: string | null; error: string | null; updatedAt: number } }
   | { type: 'approval.created'; data: PendingApprovalItem }
   | { type: 'approval.decided'; data: { jobId: string; approvalId: string; decision: ApprovalDecision; decidedAt: number } }
   | { type: 'compaction.created'; data: CompactionRecord }

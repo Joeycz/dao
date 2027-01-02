@@ -203,7 +203,7 @@ test('scheduler: default catch-up (run_once) with zero duplicates, overlap skip,
       /5 分钟/,
     )
     // One-shot schedule created cleanly without approval
-    const futureStr = '2027-01-01 20:30'
+    const futureStr = `${new Date().getUTCFullYear() + 1}-01-01 20:30`
     const resOnce = await upsertTool.execute('c2', { name: '元旦动态', kind: 'once', runAt: futureStr, prompt: '新年快乐' }, undefined, undefined, undefined as never)
     assert.match((resOnce.content[0] as { text: string }).text, /已保存定时任务/)
     assert.equal(sideEffects, 1)

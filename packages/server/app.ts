@@ -2149,12 +2149,14 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
     })
 
     api.post('/jobs', async req => {
+      const session = reqSessions.get(req)!
       const key = req.headers['idempotency-key'] as string
       const body = z.object({
         prompt: z.string().trim().max(16000).optional().default(''),
         attachmentIds: z.array(z.uuidv4()).max(10).optional(),
         providerId: z.string().trim().min(1).max(64).optional(),
         allowFailover: z.boolean().optional(),
+        interruptActiveUserJob: z.boolean().optional(),
       }).parse(req.body)
       if (!body.prompt && (!body.attachmentIds || body.attachmentIds.length === 0)) {
         throw new RequestError(400, '请输入内容或添加附件')
@@ -2166,6 +2168,17 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         } catch (err) {
           throw new RequestError(400, err instanceof Error ? err.message : '附件校验失败')
         }
+      }
+      if (body.interruptActiveUserJob) {
+        const result = await timeline.runIdempotentAsync('jobs:create', key, body, async () => {
+          const { job, supersededJobIds } = await timeline.supersedeAndEnqueue(key, body.prompt, body.providerId, {
+            allowFailover: body.allowFailover,
+            attachments,
+            actor: session.deviceName,
+          })
+          return { ok: true, id: job.id, supersededJobIds }
+        })
+        return result.body
       }
       const result = timeline.runIdempotent('jobs:create', key, body, () => {
         const job = timeline.enqueue(key, body.prompt, body.providerId, {
@@ -2206,13 +2219,14 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
       const { id } = z.object({ id: z.uuidv4() }).parse(req.params)
       const result = await timeline.runIdempotentAsync(`jobs:retry:${id}`, key, { id }, async () => {
         const row = db.prepare(`
-          SELECT id, prompt, attachments_json, source, schedule_id, schedule_name, status,
+          SELECT id, prompt, effective_prompt, attachments_json, source, schedule_id, schedule_name, status,
                  requested_provider_id, allow_failover, time_zone
           FROM jobs
           WHERE id = ?
         `).get(id) as {
           id: string
           prompt: string
+          effective_prompt?: string | null
           attachments_json: string | null
           source: 'user' | 'schedule' | null
           schedule_id: string | null
@@ -2253,6 +2267,7 @@ export function createApp(config: Config, options: CreateAppOptions = {}) {
         const retriedJob = timeline.enqueue(randomUUID(), row.prompt, row.requested_provider_id ?? undefined, {
           allowFailover: row.allow_failover !== 0,
           attachments,
+          effectivePrompt: row.effective_prompt ?? null,
           timeZone: row.time_zone ?? undefined,
           source: row.source === 'schedule' ? 'schedule' : 'user',
           scheduleId: row.schedule_id ?? null,

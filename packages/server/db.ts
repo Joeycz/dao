@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AuditEvent } from '../shared/protocol.ts'
 
-export const SCHEMA_VERSION = 15
+export const SCHEMA_VERSION = 16
 
 function migrateToV1(db: DatabaseSync) {
   // Handle upgrade from pre-v1 prototype schema (single JSON blob jobs / minimal sessions).
@@ -600,6 +600,21 @@ function migrateToV15(db: DatabaseSync) {
   }
 }
 
+function migrateToV16(db: DatabaseSync) {
+  const jobCols = new Set(
+    (db.prepare('PRAGMA table_info(jobs)').all() as { name: string }[]).map(r => r.name),
+  )
+  if (!jobCols.has('effective_prompt')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN effective_prompt TEXT;')
+  }
+  if (!jobCols.has('superseded_by_job_id')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN superseded_by_job_id TEXT;')
+  }
+  if (!jobCols.has('merged_from_job_id')) {
+    db.exec('ALTER TABLE jobs ADD COLUMN merged_from_job_id TEXT;')
+  }
+}
+
 export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'dao.db'))
   // Standard WAL without locking_mode=EXCLUSIVE so online backup tools and CLI helpers work concurrently.
@@ -633,6 +648,7 @@ export function openDatabase(dataDir: string): DatabaseSync {
       if (currentVersion < 13) migrateToV13(db)
       if (currentVersion < 14) migrateToV14(db)
       if (currentVersion < 15) migrateToV15(db)
+      if (currentVersion < 16) migrateToV16(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       db.exec('COMMIT')
     } catch (err) {

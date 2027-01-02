@@ -32,7 +32,56 @@ const DELTA_FLUSH_MS = 120
 const OUTPUT_PERSIST_MS = 2000
 const MAX_SSE_THINKING_SYNC_CHARS = 4000
 const JOB_COLUMNS_WITHOUT_THINKING =
-  "seq, id, prompt, attachments_json, source, schedule_id, schedule_name, status, '' AS thinking, output, error, executor, requested_provider_id, allow_failover, execution_mode, time_zone, created_at, updated_at"
+  "seq, id, prompt, effective_prompt, superseded_by_job_id, merged_from_job_id, attachments_json, source, schedule_id, schedule_name, status, '' AS thinking, output, error, executor, requested_provider_id, allow_failover, execution_mode, time_zone, created_at, updated_at"
+
+const MERGED_INTERJECTION_HEADER = '[延续并修正上一条被用户打断的任务]'
+const MERGED_ORIGINAL_PREFIX = '原任务要求：\n'
+const MERGED_FOLLOWUPS_PREFIX = '\n\n用户中途插话补充/修正（按时间顺序，最新指令优先级最高）：\n'
+const MERGED_FOOTER = '\n\n执行要求：上一条执行中的任务已按用户意愿立即终止。请以原任务为目标，严格结合上述全部插话补充/修正重新完整执行并给出统一回复（可复用工作区中已落盘且仍有效的素材，但严格按最新修正执行，避免重复提交或重复发布相同的外部内容）。'
+
+/**
+ * Cleanly merge one or more interrupted user tasks with a new interjection without nesting boilerplate,
+ * preserving the original goal and every follow-up correction in chronological order.
+ */
+export function buildMergedInterjectionPrompt(previousPrompts: string[], newNote: string): string {
+  const originals: string[] = []
+  const followups: string[] = []
+
+  for (const raw of previousPrompts) {
+    const text = (raw || '').trim()
+    if (!text) continue
+    if (text.startsWith(MERGED_INTERJECTION_HEADER)) {
+      const footerIdx = text.indexOf('\n\n执行要求：')
+      const body = footerIdx >= 0 ? text.slice(0, footerIdx) : text
+      const origIdx = body.indexOf(MERGED_ORIGINAL_PREFIX)
+      const folIdx = body.indexOf(MERGED_FOLLOWUPS_PREFIX)
+      if (origIdx >= 0 && folIdx > origIdx) {
+        const origText = body.slice(origIdx + MERGED_ORIGINAL_PREFIX.length, folIdx).trim()
+        if (origText) originals.push(origText)
+        const folBlock = body.slice(folIdx + MERGED_FOLLOWUPS_PREFIX.length).trim()
+        for (const line of folBlock.split('\n')) {
+          const clean = line.replace(/^\d+\.\s*/, '').trim()
+          if (clean) followups.push(clean)
+        }
+        continue
+      }
+    }
+    originals.push(text)
+  }
+
+  const cleanNew = (newNote || '').trim()
+  if (cleanNew) followups.push(cleanNew)
+
+  if (originals.length === 0) {
+    return followups.join('\n')
+  }
+  const origBlock = originals.join('\n\n')
+  if (followups.length === 0) {
+    return origBlock
+  }
+  const numbered = followups.map((item, idx) => `${idx + 1}. ${item}`).join('\n')
+  return `${MERGED_INTERJECTION_HEADER}\n${MERGED_ORIGINAL_PREFIX}${origBlock}${MERGED_FOLLOWUPS_PREFIX}${numbered}${MERGED_FOOTER}`
+}
 
 export class RequestError extends Error {
   statusCode: number
@@ -52,6 +101,9 @@ interface JobRow {
   seq: number
   id: string
   prompt: string
+  effective_prompt?: string | null
+  superseded_by_job_id?: string | null
+  merged_from_job_id?: string | null
   attachments_json?: string | null
   source?: JobSource
   schedule_id?: string | null
@@ -203,9 +255,13 @@ export function createTimeline(options: {
   const { db, config, executor, memory, notify, isConfigured, getExecutionMode, onEvent, onJobDone } = options
 
   const insertJob = db.prepare(`
-    INSERT INTO jobs (id, prompt, attachments_json, source, schedule_id, schedule_name, status, output, error, executor, requested_provider_id, allow_failover, execution_mode, time_zone, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO jobs (id, prompt, effective_prompt, superseded_by_job_id, merged_from_job_id, attachments_json, source, schedule_id, schedule_name, status, output, error, executor, requested_provider_id, allow_failover, execution_mode, time_zone, created_at, updated_at)
+    VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?)
   `)
+  const markJobSuperseded = db.prepare('UPDATE jobs SET superseded_by_job_id = ?, updated_at = ? WHERE id = ?')
+  const selectActiveOrQueuedUserJobs = db.prepare(
+    "SELECT * FROM jobs WHERE source != 'schedule' AND status IN ('running', 'waiting', 'queued') ORDER BY seq ASC",
+  )
   const selectJobById = db.prepare('SELECT * FROM jobs WHERE id = ?')
   const selectNextQueuedUser = db.prepare("SELECT * FROM jobs WHERE status = 'queued' AND source != 'schedule' ORDER BY seq ASC LIMIT 1")
   const selectNextQueuedSchedule = db.prepare("SELECT * FROM jobs WHERE status = 'queued' AND source = 'schedule' ORDER BY seq ASC LIMIT 1")
@@ -418,6 +474,8 @@ export function createTimeline(options: {
       source: row.source === 'schedule' ? 'schedule' : 'user',
       scheduleId: row.schedule_id ?? null,
       scheduleName: row.schedule_name ?? null,
+      supersededByJobId: row.superseded_by_job_id ?? null,
+      mergedFromJobId: row.merged_from_job_id ?? null,
       status: row.status,
       waitingReason: activeState ? (activeState.job.waitingReason ?? null) : null,
       thinking: includeThinking
@@ -471,7 +529,14 @@ export function createTimeline(options: {
     updateJobState.run(job.status, job.output, job.thinking ?? '', job.error, now, job.id)
     emit({
       type: 'job.status',
-      data: { jobId: job.id, status: job.status, waitingReason: job.waitingReason ?? null, error: job.error, updatedAt: now },
+      data: {
+        jobId: job.id,
+        status: job.status,
+        waitingReason: job.waitingReason ?? null,
+        ...(job.supersededByJobId ? { supersededByJobId: job.supersededByJobId } : {}),
+        error: job.error,
+        updatedAt: now,
+      },
     })
     if (status === 'completed' || status === 'failed' || status === 'cancelled') {
       void Promise.resolve(notify.onJobFinished(job)).catch(() => {})
@@ -668,11 +733,13 @@ export function createTimeline(options: {
     activeJobs.set(job.id, state)
     transition(job, 'running', null)
 
+    const effectivePrompt = (row.effective_prompt && row.effective_prompt.trim()) ? row.effective_prompt : job.prompt
+
     state.promise = (async () => {
       try {
         await executor.run({
           jobId: job.id,
-          prompt: job.prompt,
+          prompt: effectivePrompt,
           source,
           scheduleName: job.scheduleName ?? null,
           attachments: job.attachments,
@@ -1113,6 +1180,8 @@ export function createTimeline(options: {
       scheduleId?: string | null
       scheduleName?: string | null
       attachments?: JobAttachment[]
+      effectivePrompt?: string | null
+      mergedFromJobId?: string | null
     } = {},
   ) {
     const existing = selectJobById.get(id) as unknown as JobRow | undefined
@@ -1128,11 +1197,115 @@ export function createTimeline(options: {
     const scheduleId = source === 'schedule' ? (opts.scheduleId ?? null) : null
     const scheduleName = source === 'schedule' ? (opts.scheduleName ?? null) : null
     const attachmentsJson = opts.attachments && opts.attachments.length > 0 ? JSON.stringify(opts.attachments) : null
-    insertJob.run(id, prompt, attachmentsJson, source, scheduleId, scheduleName, 'queued', executor.id, providerId ?? null, allowFailover, execMode, opts.timeZone ?? null, now, now)
+    const effectivePrompt = opts.effectivePrompt?.trim() || null
+    const mergedFromJobId = opts.mergedFromJobId ?? null
+    insertJob.run(id, prompt, effectivePrompt, mergedFromJobId, attachmentsJson, source, scheduleId, scheduleName, 'queued', executor.id, providerId ?? null, allowFailover, execMode, opts.timeZone ?? null, now, now)
     const created = toClientJob(hydrateJob(selectJobById.get(id) as unknown as JobRow))
     emit({ type: 'job.created', data: created })
     start()
     return created
+  }
+
+  /**
+   * Atomically stop all currently active/queued user chat jobs (never touching background schedules),
+   * await brief clean teardown so browser/session locks release, and enqueue a single merged task
+   * carrying the full original intent + interjection chain + attachments.
+   */
+  async function supersedeAndEnqueue(
+    id: string,
+    prompt: string,
+    providerId?: string,
+    opts: {
+      allowFailover?: boolean
+      timeZone?: string
+      attachments?: JobAttachment[]
+      actor?: string
+      teardownGraceMs?: number
+    } = {},
+  ): Promise<{ job: Job; supersededJobIds: string[] }> {
+    const existing = selectJobById.get(id) as unknown as JobRow | undefined
+    if (existing) {
+      if (existing.prompt !== prompt) throw new RequestError(422, '同一发送标识不能用于不同消息')
+      return { job: toClientJob(hydrateJob(existing)), supersededJobIds: existing.merged_from_job_id ? [existing.merged_from_job_id] : [] }
+    }
+    if (!isConfigured()) throw new RequestError(503, '请先配置模型 API Key')
+
+    const actor = opts.actor ?? 'owner'
+    const activeUserRows = selectActiveOrQueuedUserJobs.all() as unknown as JobRow[]
+    if (activeUserRows.length === 0) {
+      const created = enqueue(id, prompt, providerId, {
+        allowFailover: opts.allowFailover,
+        timeZone: opts.timeZone,
+        attachments: opts.attachments,
+      })
+      return { job: created, supersededJobIds: [] }
+    }
+
+    const previousPrompts: string[] = []
+    const mergedAttachments: JobAttachment[] = []
+    const seenAttIds = new Set<string>()
+    const appendAttachments = (list: JobAttachment[] | undefined) => {
+      if (!list) return
+      for (const att of list) {
+        if (!att?.id || seenAttIds.has(att.id) || mergedAttachments.length >= 10) continue
+        seenAttIds.add(att.id)
+        mergedAttachments.push(att)
+      }
+    }
+
+    const supersededJobIds: string[] = []
+    const settlePromises: Promise<unknown>[] = []
+    const now = Date.now()
+
+    for (const row of activeUserRows) {
+      const chainText = (row.effective_prompt && row.effective_prompt.trim()) ? row.effective_prompt : row.prompt
+      if (chainText.trim()) previousPrompts.push(chainText)
+      appendAttachments(parseAttachments(row.attachments_json))
+      supersededJobIds.push(row.id)
+
+      markJobSuperseded.run(id, now, row.id)
+      const current = activeJobs.get(row.id)
+      if (current) {
+        current.job.supersededByJobId = id
+        current.flushFinal?.()
+        current.controller.abort(new Error('user-superseded'))
+        transition(current.job, 'cancelled', null)
+        recordAudit(db, actor, 'job.superseded', { supersededByJobId: id, newPrompt: prompt.slice(0, 200) }, { jobId: row.id })
+        if (current.promise) settlePromises.push(current.promise)
+      } else {
+        const queuedJob = hydrateJob(row)
+        queuedJob.supersededByJobId = id
+        transition(queuedJob, 'cancelled', null)
+        recordAudit(db, actor, 'job.superseded', { supersededByJobId: id, newPrompt: prompt.slice(0, 200) }, { jobId: row.id })
+        if (onJobDone) {
+          void Promise.resolve(onJobDone(queuedJob)).catch(() => {})
+        }
+      }
+    }
+
+    appendAttachments(opts.attachments)
+
+    if (settlePromises.length > 0) {
+      const graceMs = Math.max(50, Math.min(5_000, opts.teardownGraceMs ?? 2_500))
+      await Promise.race([
+        Promise.allSettled(settlePromises),
+        new Promise<void>(resolve => {
+          const t = setTimeout(resolve, graceMs)
+          t.unref?.()
+        }),
+      ])
+    }
+
+    const effectivePrompt = buildMergedInterjectionPrompt(previousPrompts, prompt)
+    const lastSupersededId = supersededJobIds[supersededJobIds.length - 1] ?? null
+    const created = enqueue(id, prompt, providerId, {
+      allowFailover: opts.allowFailover,
+      timeZone: opts.timeZone,
+      attachments: mergedAttachments.length > 0 ? mergedAttachments : undefined,
+      effectivePrompt,
+      mergedFromJobId: lastSupersededId,
+    })
+    return { job: created, supersededJobIds }
   }
 
   async function steer(id: string, note: string, actor = 'owner') {
@@ -1310,6 +1483,7 @@ export function createTimeline(options: {
       meta: { title?: string; tabId?: string | null; pageUrl?: string | null } = {},
     ) => saveArtifact(jobId, content, mimeType, meta),
     enqueue,
+    supersedeAndEnqueue,
     steer,
     cancel,
     decide,
